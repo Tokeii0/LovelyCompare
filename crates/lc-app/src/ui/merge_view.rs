@@ -21,13 +21,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_core::{SessionProfile, VfsUri};
 use lc_diff::{
-    ConflictRegion, LineEnding, MergeOrigin, MergeRegion, MergeResult, ResolveChoice,
-    TextEncoding, decode_bytes, encode_text, merge_three_way,
+    ConflictRegion, LineEnding, MergeOrigin, MergeRegion, MergeResult, ResolveChoice, SyntaxSpan,
+    TextEncoding, decode_bytes, detect_language, encode_text, highlight_text, merge_three_way,
 };
 use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
 use crate::theme::DiffThemeColors;
+use crate::ui::syntax_render::{build_styled_code_line, language_display_name};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
 
@@ -49,6 +50,12 @@ pub struct MergeView {
     right_text: String,
     output_encoding: TextEncoding,
     output_eol: LineEnding,
+
+    syntax_enabled: bool,
+    language_id: String,
+    left_syntax: Vec<Vec<SyntaxSpan>>,
+    base_syntax: Vec<Vec<SyntaxSpan>>,
+    right_syntax: Vec<Vec<SyntaxSpan>>,
 
     active_conflict_id: Option<usize>,
     dirty: bool,
@@ -153,7 +160,7 @@ impl MergeView {
             }
         });
 
-        let view = Self {
+        let mut view = Self {
             tab_id,
             profile,
             rt,
@@ -169,6 +176,11 @@ impl MergeView {
             right_text,
             output_encoding: encoding,
             output_eol: eol,
+            syntax_enabled: true,
+            language_id: "plain".into(),
+            left_syntax: Vec::new(),
+            base_syntax: Vec::new(),
+            right_syntax: Vec::new(),
             active_conflict_id: first_conflict,
             dirty: false,
             confirm_save_with_conflicts: false,
@@ -178,6 +190,7 @@ impl MergeView {
             is_sample,
             _subscriptions: vec![sub_output, sub_l, sub_b, sub_r],
         };
+        view.recompute_syntax();
 
         cx.spawn(async move |this, cx| {
             let _ = this.update(cx, |this, cx| {
@@ -337,6 +350,7 @@ impl MergeView {
         let rendered = merge.render_output();
         self.active_conflict_id = merge.next_unresolved_conflict(None);
         self.last_merge = Some(merge);
+        self.recompute_syntax();
         self.dirty = false;
         self.confirm_save_with_conflicts = false;
         self.sync_output_editor_now(rendered, window, cx);
@@ -355,6 +369,40 @@ impl MergeView {
         self.output_editor
             .update(cx, |s, cx| s.set_value(text, window, cx));
         self.suppress_editor_change.set(false);
+    }
+
+    fn detect_merge_language(&self) -> String {
+        if self.is_sample {
+            return "rust".into();
+        }
+        let path_hint = self
+            .profile
+            .left
+            .as_ref()
+            .or(self.profile.base.as_ref())
+            .or(self.profile.right.as_ref())
+            .or(self.profile.output.as_ref())
+            .and_then(VfsUri::file_name);
+        let first_line = self
+            .left_text
+            .lines()
+            .next()
+            .or_else(|| self.base_text.lines().next())
+            .or_else(|| self.right_text.lines().next());
+        detect_language(path_hint.as_deref(), first_line)
+    }
+
+    fn recompute_syntax(&mut self) {
+        self.language_id = self.detect_merge_language();
+        if self.syntax_enabled && self.language_id != "plain" {
+            self.left_syntax = highlight_text(&self.language_id, &self.left_text);
+            self.base_syntax = highlight_text(&self.language_id, &self.base_text);
+            self.right_syntax = highlight_text(&self.language_id, &self.right_text);
+        } else {
+            self.left_syntax.clear();
+            self.base_syntax.clear();
+            self.right_syntax.clear();
+        }
     }
 
     fn resolve_conflict(
@@ -784,6 +832,20 @@ impl MergeView {
                             .label(i18n.pick("下一冲突", "Next"))
                             .disabled(stats.total_conflicts == 0)
                             .on_click(cx.listener(|this, _, _, cx| this.jump_conflict(true, cx))),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
+                    .child(
+                        Button::new("mv-syntax-lang")
+                            .map(|b| if self.syntax_enabled { b.secondary() } else { b.ghost() })
+                            .xsmall()
+                            .icon(IconName::Code)
+                            .label(language_display_name(&self.language_id))
+                            .tooltip(i18n.t("text.syntax_highlight"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.syntax_enabled = !this.syntax_enabled;
+                                this.recompute_syntax();
+                                cx.notify();
+                            })),
                     ),
             )
             .child(
@@ -1083,15 +1145,28 @@ impl MergeView {
                     .and_then(|idx| right_src.get(idx).copied())
                     .unwrap_or("");
 
+                let l_spans = l_ln
+                    .and_then(|idx| self.left_syntax.get(idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let b_spans = b_ln
+                    .and_then(|idx| self.base_syntax.get(idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let r_spans = r_ln
+                    .and_then(|idx| self.right_syntax.get(idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
                 h_flex()
                     .h(px(21.))
                     .w_full()
                     .items_center()
-                    .child(merge_code_col(l_ln, l_txt, left_bg, &c))
+                    .child(merge_code_col(l_ln, l_txt, l_spans, left_bg, &c))
                     .child(hairline_v(&c))
-                    .child(merge_code_col(b_ln, b_txt, base_bg, &c))
+                    .child(merge_code_col(b_ln, b_txt, b_spans, base_bg, &c))
                     .child(hairline_v(&c))
-                    .child(merge_code_col(r_ln, r_txt, right_bg, &c))
+                    .child(merge_code_col(r_ln, r_txt, r_spans, right_bg, &c))
             }))
     }
 
@@ -1339,6 +1414,19 @@ impl MergeView {
                 let b_txt = conflict.base_lines.get(i).map(String::as_str).unwrap_or("");
                 let r_txt = conflict.right_lines.get(i).map(String::as_str).unwrap_or("");
 
+                let l_spans = l_ln
+                    .and_then(|idx| self.left_syntax.get(idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let b_spans = b_ln
+                    .and_then(|idx| self.base_syntax.get(idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let r_spans = r_ln
+                    .and_then(|idx| self.right_syntax.get(idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
                 h_flex()
                     .h(px(22.))
                     .w_full()
@@ -1346,6 +1434,7 @@ impl MergeView {
                     .child(merge_code_col(
                         l_ln,
                         l_txt,
+                        l_spans,
                         if l_ln.is_some() {
                             c.del_bg
                         } else {
@@ -1357,6 +1446,7 @@ impl MergeView {
                     .child(merge_code_col(
                         b_ln,
                         b_txt,
+                        b_spans,
                         if b_ln.is_some() {
                             c.conflict_bg.opacity(0.6)
                         } else {
@@ -1368,6 +1458,7 @@ impl MergeView {
                     .child(merge_code_col(
                         r_ln,
                         r_txt,
+                        r_spans,
                         if r_ln.is_some() {
                             c.add_bg
                         } else {
@@ -1498,6 +1589,7 @@ impl Render for MergeView {
 fn merge_code_col(
     line_idx: Option<usize>,
     text: &str,
+    syntax_spans: &[SyntaxSpan],
     bg: Hsla,
     c: &DiffThemeColors,
 ) -> impl IntoElement {
@@ -1534,7 +1626,13 @@ fn merge_code_col(
                 .font_family("Cascadia Code")
                 .text_xs()
                 .text_color(c.text_primary)
-                .child(text.to_string()),
+                .child(build_styled_code_line(
+                    text,
+                    syntax_spans,
+                    &[],
+                    c.text_primary,
+                    &c.syntax,
+                )),
         )
 }
 

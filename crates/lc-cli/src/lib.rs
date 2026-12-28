@@ -10,6 +10,7 @@ pub mod args;
 pub mod error;
 pub mod git_setup;
 pub mod merge_cmd;
+pub mod plagiarism_cmd;
 pub mod report_cmd;
 
 use std::ffi::OsString;
@@ -17,20 +18,22 @@ use std::io::{self, Write};
 
 pub use args::{
     CliCommand, CliInvocation, CliParseResult, CompareModeArg, DiffAlgoArg, GitSetupRequest,
-    HeadlessMergeRequest, LaunchRequest, ReportFormatArg, ReportModeArg, ReportRequest, ThemeArg,
+    HeadlessMergeRequest, LaunchRequest, LocaleArg, PlagiarismFormatArg, PlagiarismRequest,
+    PlagiarismScanMode, ReportFormatArg, ReportModeArg, ReportRequest, ThemeArg,
     infer_session_kind, normalize_legacy_args, parse_cli_args,
 };
 pub use error::{CliError, CliResult, EXIT_DIFFERENCES, EXIT_ERROR, EXIT_OK};
 pub use git_setup::{GitConfigEntry, GitSetupPlan, execute_git_setup};
 pub use lc_core::{ReportDocument, SessionKind, VfsUri};
 pub use merge_cmd::{HeadlessMergeOutput, execute_headless_merge};
+pub use plagiarism_cmd::{PlagiarismRunOutput, execute_plagiarism, run_plagiarism};
 pub use report_cmd::{ReportRunOutput, execute_report, generate_report};
 
 /// Crate identifier marker for workspace smoke checks.
 pub const CRATE_NAME: &str = "lc-cli";
 
 /// Top-level dispatch outcome returned by [`run_cli`] and [`run_cli_with_io`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum CliOutcome {
     /// Headless command, `--help`/`--version`, or error completed with this exit code.
@@ -69,6 +72,13 @@ pub fn run_cli_with_io(
     match parsed.command {
         CliCommand::LaunchGui(req) => CliOutcome::LaunchGui(req),
         CliCommand::Report(req) => match execute_report(&req, stdout, stderr) {
+            Ok(out) => CliOutcome::Exit(out.exit_code),
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                CliOutcome::Exit(EXIT_ERROR)
+            }
+        },
+        CliCommand::Plagiarism(req) => match execute_plagiarism(&req, stdout, stderr) {
             Ok(out) => CliOutcome::Exit(out.exit_code),
             Err(err) => {
                 let _ = writeln!(stderr, "error: {err}");

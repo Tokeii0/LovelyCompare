@@ -24,10 +24,12 @@ use lc_data::{
     StructuredFormat, StructuredNodeStatus, TableCompareOptions, TableCompareSession,
     TableDiffResult, TableFormat, TableSide, TableWorkbook, compare_structured_str,
 };
+use lc_diff::{SyntaxSpan, highlight_lines};
 use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
 use crate::theme::DiffThemeColors;
+use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
 
@@ -145,6 +147,8 @@ pub struct TableView {
     filtered_structured_rows: Vec<usize>,
     raw_left_lines: Vec<String>,
     raw_right_lines: Vec<String>,
+    raw_left_syntax: Vec<Vec<SyntaxSpan>>,
+    raw_right_syntax: Vec<Vec<SyntaxSpan>>,
     structured_scroll: UniformListScrollHandle,
     raw_scroll: UniformListScrollHandle,
 
@@ -265,6 +269,8 @@ impl TableView {
             filtered_structured_rows: Vec::new(),
             raw_left_lines: Vec::new(),
             raw_right_lines: Vec::new(),
+            raw_left_syntax: Vec::new(),
+            raw_right_syntax: Vec::new(),
             structured_scroll: UniformListScrollHandle::new(),
             raw_scroll: UniformListScrollHandle::new(),
             status_error: None,
@@ -513,6 +519,12 @@ impl TableView {
                     .collect();
                 self.raw_left_lines = res.left_pretty.lines().map(str::to_string).collect();
                 self.raw_right_lines = res.right_pretty.lines().map(str::to_string).collect();
+                let lang_id = structured_format_lang_id(self.structured_format);
+                let left_refs: Vec<&str> = self.raw_left_lines.iter().map(String::as_str).collect();
+                let right_refs: Vec<&str> =
+                    self.raw_right_lines.iter().map(String::as_str).collect();
+                self.raw_left_syntax = highlight_lines(lang_id, &left_refs);
+                self.raw_right_syntax = highlight_lines(lang_id, &right_refs);
                 self.last_structured_diff = Some(res);
                 if self.is_structured {
                     self.emit_active_status(cx);
@@ -1980,6 +1992,17 @@ impl TableView {
                 (None, None) => (c.surface_editor, c.surface_editor),
             };
 
+            let l_spans = self
+                .raw_left_syntax
+                .get(line_ix)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let r_spans = self
+                .raw_right_syntax
+                .get(line_ix)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
             out.push(
                 h_flex()
                     .h(px(22.))
@@ -1988,6 +2011,7 @@ impl TableView {
                     .child(
                         h_flex()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .bg(l_bg)
                             .items_center()
@@ -1995,6 +2019,7 @@ impl TableView {
                             .child(
                                 div()
                                     .w(px(44.))
+                                    .flex_shrink_0()
                                     .pr(px(8.))
                                     .text_right()
                                     .text_xs()
@@ -2005,17 +2030,26 @@ impl TableView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
                                     .text_xs()
                                     .font_family("Cascadia Code")
                                     .text_color(c.text_primary)
-                                    .truncate()
-                                    .child(l.unwrap_or("").to_string()),
+                                    .child(build_styled_code_line(
+                                        l.unwrap_or(""),
+                                        l_spans,
+                                        &[],
+                                        c.text_primary,
+                                        &c.syntax,
+                                    )),
                             ),
                     )
                     .child(hairline_v(&c))
                     .child(
                         h_flex()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .bg(r_bg)
                             .items_center()
@@ -2023,6 +2057,7 @@ impl TableView {
                             .child(
                                 div()
                                     .w(px(44.))
+                                    .flex_shrink_0()
                                     .pr(px(8.))
                                     .text_right()
                                     .text_xs()
@@ -2033,11 +2068,19 @@ impl TableView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
                                     .text_xs()
                                     .font_family("Cascadia Code")
                                     .text_color(c.text_primary)
-                                    .truncate()
-                                    .child(r.unwrap_or("").to_string()),
+                                    .child(build_styled_code_line(
+                                        r.unwrap_or(""),
+                                        r_spans,
+                                        &[],
+                                        c.text_primary,
+                                        &c.syntax,
+                                    )),
                             ),
                     )
                     .into_any_element(),
@@ -2282,6 +2325,15 @@ fn mode_pill(
                 })
                 .child(label),
         )
+}
+
+fn structured_format_lang_id(fmt: StructuredFormat) -> &'static str {
+    match fmt {
+        StructuredFormat::Json => "json",
+        StructuredFormat::Yaml => "yaml",
+        StructuredFormat::Toml => "toml",
+        StructuredFormat::Xml => "xml",
+    }
 }
 
 fn read_uri_text(router: &VfsRouter, uri: Option<&VfsUri>) -> Result<String, String> {

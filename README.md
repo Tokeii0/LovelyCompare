@@ -1,8 +1,8 @@
 # LovelyCompare
 
-> 基于 **Rust** 与 **GPUI Kit 1.1** 构建的高性能跨平台文件、代码、文件夹、表格、结构化数据、十六进制二进制与图像对比合并旗舰工作台。
+> 基于 **Rust** 与 **GPUI Kit 1.1** 构建的高性能跨平台文件、代码、文件夹、表格、结构化数据、十六进制二进制、图像对比合并以及 **代码抄袭取证 / Android APK 深度取证** 旗舰工作台。
 >
-> **English Summary:** LovelyCompare is a GPU-accelerated, cross-platform file, folder, text, 3-way merge, table (CSV/Excel), structured data (JSON/YAML/TOML/XML), binary/hex (`memmap2`), and image comparison & synchronization studio built with **Rust** and **GPUI Kit 1.1**, featuring Tree-sitter AST semantic diff, block move detection, native Git/ZIP/TAR/SFTP virtual filesystems, and privacy-first BYOK AI assistance.
+> **English Summary:** LovelyCompare is a GPU-accelerated, cross-platform file, folder, text, 3-way merge, table (CSV/Excel), structured data (JSON/YAML/TOML/XML), binary/hex (`memmap2`), image, **forensic code plagiarism (`lc-plagiarism`)**, and **pure-Rust Android APK forensic comparison (`lc-apk`)** studio built with **Rust** and **GPUI Kit 1.1**, featuring **93-language universal syntax highlighting**, Tree-sitter AST semantic diff, block move detection, native Git/ZIP/TAR/SFTP virtual filesystems, and privacy-first BYOK AI assistance.
 
 ---
 
@@ -14,6 +14,7 @@ LovelyCompare 采用 **Precision Graphite Studio（工业精工暗色/亮色）*
 | --- | --- | --- |
 | **渲染引擎与性能** | Rust 原生 + GPUI Kit 1.1 GPU 加速（120FPS），支持 `gpui-pre` / `gpui-fast` 后端切换 | 传统 CPU 桌面框架 |
 | **文本差异算法** | Myers / Patience / Histogram 三算法 + CJK 感知词/字符级行内差异 + 手动行对齐 | 专有行级算法 + 手动对齐 |
+| **全语言语法高亮（`lc-diff::syntax`）** | **93 种语言**（纯 Rust `syntect` 65 套 Sublime 语法 + 26 套有状态扩展词法器：Rust / TS / TSX / Kotlin / Swift / Dart / Go / Zig / Smali / TOML / Dockerfile / Protobuf / PowerShell / Vue / Svelte / SQL / Assembly 等），4 主题 WCAG AA 12 角色 `SyntaxPalette`，文本工具栏内置 93 语言实时搜索选择器，覆盖文本/三路合并/结构化 Raw/代码查重/APK 视图 | 有限基础语法规则着色，缺现代与取证语言 |
 | **Tree-sitter AST 语义对比** | 原生支持 Rust / TypeScript / TSX / JavaScript / Python / Go / JSON / C 语义大纲与注释/格式化噪音过滤 | 仅基于正则语法规则，无 AST 语义解析 |
 | **代码块移动检测（Move Detection）** | 原生识别剪切/重排代码块（含轻微修改的模糊移动），双栏与贝塞尔连接带独立着色 | 有限支持 |
 | **三路合并（3-Way Merge）** | 自动合并 + 冲突块 `Take Left/Right/Both/Base` + 可编辑 Output 区 + `git mergetool` 兼容 + 无头 `headless-merge` | 支持桌面三路合并 |
@@ -22,15 +23,19 @@ LovelyCompare 采用 **Precision Graphite Studio（工业精工暗色/亮色）*
 | **表格与结构化数据** | CSV/TSV/Excel（`.xlsx`/`.xls`/`.xlsb`/`.ods` 多 Sheet + 复合主键列对齐 + 数值容差 + 内联编辑）；JSON/YAML/TOML/XML 键序无关树形语义对比 + 显式类型变更警示 + Tree/Raw 一键切换 | 表格对比成熟，但无结构化树形语义对比与类型变更检测 |
 | **十六进制二进制对比** | `memmap2` O(1) 内存零拷贝虚拟滚动 + 窗口重同步（插入/删除对齐）+ 实时多端序 **Data Inspector**（`u8..f64` LE/BE + UTF-8/UTF-16）+ 稀疏补丁编辑/撤销 | 支持 Hex 对比，无内置实时多端序解析侧栏 |
 | **图片像素对比** | 7 种格式（PNG/JPEG/WebP/GIF/BMP/TIFF/ICO），4 种模式（并排、卷帘滑块、透明叠加、像素差异热力图）+ 容差调节 + **SSIM / PSNR / 差异像素占比** + EXIF 元数据对比 | 支持基础并排与容差差异图，无卷帘/SSIM/PSNR |
+| **取证抄袭鉴定与批量查重（`lc-plagiarism`）** | 支持**片段 vs 语料库**、**目录批量 N×M** 与**语料库两两 N×N** 三大工作流；抗变量重命名（`$ID`/`$STR`/`$NUM`）MOSS Winnowing + Tree-sitter AST Euler-tour 结构相似度 + 非对称包含度（Containment）；双 **SHA-256 + BLAKE3** 证据链取证报告（HTML/MD/JSON/CSV） | 无代码抄袭取证与批量相似性矩阵能力 |
+| **Android APK 深度取证对比（`lc-apk`）** | 100% 纯 Rust（零 OpenSSL、零 `apktool`/`aapt` 依赖）：二进制 AXML `AndroidManifest.xml` 解码（危险权限与导出组件警示）、Multi-DEX（`035..=041`）类/方法/操作码指纹差异与二次打包相似度、APK Sig Block v1/v2/v3/v3.1 + X.509 SHA-256 二次打包告警、`resources.arsc`、Native `.so` ABI 拆解与 `zip://` 一键钻取 | 仅能按普通 ZIP 压缩包查看文件，无法解析 AXML/DEX/签名 |
 | **AI 辅助（BYOK 隐私优先）** | OpenAI 兼容接口（差异摘要、冲突合并建议）；编译期强制手动触发（`ManualInvocation`）+ 本地密钥脱敏（`redact_secrets`）+ 发送前脱敏预览 | 无内置 AI 能力 |
-| **CLI 与报告导出** | 无头导出自包含 HTML（4 套主题）/ Markdown / JSON / Unified Patch + `git-setup` 一键配置 + Beyond Compare 参数兼容 | 支持脚本模式与报告导出 |
+| **CLI 与报告导出** | 无头导出自包含 HTML（4 套主题）/ Markdown / JSON / CSV / Unified Patch，支持 `report`（含 APK）、`plagiarism`、`apk`、`headless-merge`、`git-setup` + Beyond Compare 参数兼容 | 支持脚本模式与报告导出 |
 
-### 实测性能基准与测试覆盖（Release 验证）
+### 实测性能基准与测试覆盖
 
-- **全工作区测试套件**（`RUSTFLAGS="-D warnings" cargo test --workspace`）：**118 passed, 0 failed, 0 warnings**
-  - `lc-core` 18 / `lc-diff` 27 / `lc-vfs` 13 / `lc-data` 21 / `lc-ai` 18 / `lc-cli` 10 / `lc-app` 11
+- **9-Crate 工作区自动化测试套件**（`RUSTFLAGS="-D warnings" cargo test --workspace`）：**168 passed, 0 failed, 0 warnings**
+  - `lc-core` 19 / `lc-diff` 35（含 8 项全语言语法引擎测试）/ `lc-vfs` 13 / `lc-data` 21 / `lc-plagiarism` 19 / `lc-apk` 11 / `lc-ai` 18 / `lc-cli` 13 / `lc-app` 19
 - **100,000 行文本 Diff**（`cargo test --release`，200 处分散修改/增删差异块）：
   - Myers **67.9 ms** / Histogram **70.9 ms** / Patience **74.2 ms**
+- **10,000 行代码语法高亮**（Debug 实测）：
+  - 有状态扩展词法器（Rust）：**~15 ms** / `syntect` 语法引擎（JSON）：**~440 ms**
 - **10,000 组文件并行目录扫描**（`cargo test --release`，磁盘双侧共 20,000 文件）：
   - 时间戳 + 大小（`TimestampSize`）：**61 ms**
   - 流式 BLAKE3 校验（`BinaryBlake3`）：**538 ms**
@@ -38,11 +43,11 @@ LovelyCompare 采用 **Precision Graphite Studio（工业精工暗色/亮色）*
 
 ---
 
-## 2. 多 Crate 工作区架构
+## 2. 多 Crate 工作区架构（9 Crates）
 
 ```text
 LovelyCompare/
-├── Cargo.toml                                # Workspace 清单与统一依赖管理
+├── Cargo.toml                                # Workspace 清单与统一依赖管理（9 Crates）
 ├── README.md
 ├── docs/
 │   └── gpui-kit-api.md                       # 经编译验证的 GPUI Kit 1.1 API 速查
@@ -50,14 +55,45 @@ LovelyCompare/
 │   ├── register-windows-context-menu.ps1     # Windows 资源管理器右键菜单注册（HKCU，免管理员）
 │   └── unregister-windows-context-menu.ps1   # Windows 资源管理器右键菜单卸载
 └── crates/
-    ├── lc-core/   # 领域模型、VfsUri、4 套主题色板、中英 i18n、%APPDATA% 持久化、语法规则、HTML/MD/JSON/Patch 报告导出
-    ├── lc-diff/   # Myers/Patience/Histogram、词/字符行内差异、块移动检测、手动对齐、Tree-sitter AST 语义 Diff、三路合并、多编码/EOL
-    ├── lc-vfs/    # VfsProvider & VfsRouter（LocalFS+回收站 / ZipFs / TarFs / 纯 Rust SftpFs / gix GitFs）、并行 BLAKE3 扫描与 Dry-Run 同步引擎
-    ├── lc-data/   # Table（CSV/TSV/Excel 多 Sheet+主键+容差）、Structured（JSON/YAML/TOML/XML 树 Diff）、Hex（mmap+Data Inspector）、Image（4 模式+SSIM/PSNR+EXIF）
-    ├── lc-ai/     # BYOK OpenAI 兼容客户端（ureq 3 + rustls 纯 Rust TLS）、ManualInvocation 隐私守卫、redact_secrets 本地脱敏与预览
-    ├── lc-cli/    # Clap CLI、Beyond Compare / git difftool / git mergetool 兼容解析、无头报告导出、无头三路合并、git-setup
-    └── lc-app/    # GPUI Kit 1.1 主桌面应用（lovelycompare 二进制），集成全部 7 大旗舰视图、Dock 布局、Ctrl+K 命令面板与设置弹窗
+    ├── lc-core/       # 领域模型（10 会话模式）、VfsUri、4 套主题色板与 12 角色 SyntaxPalette、中英 i18n、持久化、报告导出
+    ├── lc-diff/       # Myers/Patience/Histogram、词/字符行内差异、块移动检测、手动对齐、Tree-sitter AST 语义 Diff、93 语言通用语法高亮引擎、三路合并、多编码/EOL
+    ├── lc-vfs/        # VfsProvider & VfsRouter（LocalFS+回收站 / ZipFs / TarFs / 纯 Rust SftpFs / gix GitFs）、并行 BLAKE3 扫描与 Dry-Run 同步引擎
+    ├── lc-data/       # Table（CSV/TSV/Excel 多 Sheet+主键+容差）、Structured（JSON/YAML/TOML/XML 树 Diff）、Hex（mmap+Data Inspector）、Image（4 模式+SSIM/PSNR+EXIF）
+    ├── lc-plagiarism/ # 取证抄袭鉴定与批量相似性引擎：SHA-256+BLAKE3 证据哈希、抗重命名规范化分词、MOSS Winnowing 倒排索引、AST 结构相似度、rayon 并行矩阵与取证报告
+    ├── lc-apk/        # 纯 Rust Android APK 深度取证引擎：二进制 AXML 解码、Multi-DEX 字节码/操作码指纹差异、v1/v2/v3/v3.1 X.509 签名告警、resources.arsc 与 Native .so ABI 拆解
+    ├── lc-ai/         # BYOK OpenAI 兼容客户端（ureq 3 + rustls 纯 Rust TLS）、ManualInvocation 隐私守卫、redact_secrets 本地脱敏与预览
+    ├── lc-cli/        # Clap CLI、Beyond Compare / git difftool / git mergetool 兼容解析、无头报告（含 APK）、plagiarism 子命令、apk 启动、无头三路合并、git-setup
+    └── lc-app/        # GPUI Kit 1.1 主桌面应用（lovelycompare 二进制），集成 10 张主页会话卡片与 9 大旗舰对比/取证视图、全语言语法渲染、Dock 布局、Ctrl+K 命令面板与设置弹窗
 ```
+
+| Crate | 核心职责 | 关键纯 Rust 能力 / 亮点 |
+| --- | --- | --- |
+| `lc-core` | 核心领域模型与视觉/本地化基石 | 10 种 `SessionKind`（含 `.apk`/`.aab`/`.xapk` 自动识别）、4 套主题 + 12 角色 WCAG AA `SyntaxPalette`、中英双语字典 |
+| `lc-diff` | 文本 Diff、三路合并与全语言语法高亮 | 3 种 Diff 算法、Tree-sitter AST、块移动检测、`lc_diff::syntax`（`syntect` 65 语法 + 26 有状态扩展词法器 = 93 语言条目） |
+| `lc-vfs` | 统一虚拟文件系统与目录同步 | `file://` / `zip://` / `tar://` / `sftp://` / `git://`、并行 BLAKE3、强制 Dry-Run + 回收站保护 |
+| `lc-data` | 表格、结构化、十六进制与图像对比 | 多 Sheet Excel/CSV、键序无关 JSON/YAML/TOML/XML、`memmap2` Hex + Data Inspector、4 模式图像 + SSIM/PSNR/EXIF |
+| `lc-plagiarism` | 取证抄袭鉴定与批量代码查重 | 抗变量重命名 `$ID`/`$STR`/`$NUM` + Winnowing + AST Euler-tour + 非对称包含度、SHA-256/BLAKE3 证据链 HTML/MD/JSON/CSV |
+| `lc-apk` | Android APK 深度取证对比 | 零外部依赖解析二进制 AXML、Multi-DEX (`035..=041`)、APK Sig Block v1/v2/v3/v3.1 + X.509 证书、`resources.arsc` 与 `.so` ABI |
+| `lc-ai` | BYOK 隐私优先 AI 辅助 | `ManualInvocation` 编译期防自动上传、`redact_secrets` 密钥脱敏与零网络预览 |
+| `lc-cli` | 桌面入口调度与无头自动化 CLI | Beyond Compare / Git 工具兼容、`report`（文本/目录/表格/结构化/APK）、`plagiarism`、`apk`、`headless-merge`、`git-setup` |
+| `lc-app` | GPUI Kit 1.1 桌面工作台 | 10 张主页卡片（2×5 均宽布局）、9 大原生 GPU 视图、共享 `syntax_render` 高亮引擎、双 Dock 与命令面板 |
+
+### 三大新增旗舰特性速览
+
+1. **全语言语法高亮（`lc-diff::syntax` + `lc-app::ui::syntax_render`）**
+   - 内置 **93 个语言条目**（`Auto`、`Plain Text`、纯 Rust `syntect` `default-fancy` 的 65 套 Sublime 语法，以及 26 套自研有状态扩展词法器，涵盖 Rust、TypeScript/TSX/JSX、Kotlin、Swift、Dart、Go、Zig、Smali/Dalvik、TOML、Dockerfile、Protobuf、PowerShell、Vue/Svelte、Nix、HCL/Terraform、GraphQL、SCSS/Less、INI/`.env`、Assembly、CMake、Gradle、JSONC）。
+   - 跨行保留多行注释与多行字符串状态（嵌套 `/* */`、`<!-- -->`、`"""..."""`、Rust `r#"..."#`、反引号模板、PowerShell `<# #>` 与 Here-String）；支持文件名（`Dockerfile`、`Makefile`、`AndroidManifest.xml`）与 Shebang（`#!/usr/bin/env python3`）自动识别。
+   - 12 语义角色映射到 4 套主题经过 WCAG AA 对比度校验的 `SyntaxPalette`，与行内词/字符级 Diff 背景无冲突叠加；在 `TextDiffView`（含 93 语言实时搜索选择器与底部字符放大镜）、`MergeView`、`TableView`（Structured Raw）、`PlagiarismView` 及 `ApkView`（Manifest/Smali）中统一生效。
+2. **取证抄袭鉴定与批量相似性对比（`lc-plagiarism` + `PlagiarismView`）**
+   - 三大取证工作流：**代码片段查重（Snippet vs Corpus）**、**批量目录矩阵（Batch N×M，可穿透跨目录文件改名/搬移）**、**语料库两两查重（Peer N×N）**，支持目录递归（遵循 `.gitignore`）与 `.zip` 压缩包直接扫描。
+   - 多信号取证算法：语言感知抗重命名规范化分词（保留关键字，将标识符/字符串/数字归一为 `$ID`/`$STR`/`$NUM`）+ MOSS 风格 Rabin-Karp Winnowing 倒排索引 + Tree-sitter AST Euler-tour 结构相似度 + 非对称包含度（`containment_left_in_right`，精准识别嵌入千行大文件中的数十行窃取代码）+ 精确匹配片段行号提取。
+   - 每个分析样本均生成 **SHA-256 + BLAKE3** 加密证据摘要，支持一键导出可审计的自包含取证报告（HTML / Markdown / JSON / CSV）。
+3. **Android APK 深度取证对比（`lc-apk` + `ApkView`）**
+   - **100% 纯 Rust**，无需安装 Java、`apktool`、`aapt` 或 OpenSSL，直接二进制解析 `.apk` / `.aab` / `.xapk`：
+     - **Manifest 与权限**：原生解码二进制 AXML（UTF-8/UTF-16LE 字符串池与全量 `Res_value`）并还原格式化 XML；高亮新增**危险权限**（如 `CAMERA`、`READ_SMS`、`SYSTEM_ALERT_WINDOW` 等）与 `exported=true` 导出组件变化。
+     - **Multi-DEX 字节码**：解析全部 `classes*.dex`（`035..=041`）类/方法/字段与 `code_item` Dalvik 操作码指纹，输出类与方法级增删改以及抗混淆字符串池/字节码相似度。
+     - **签名与二次打包告警**：扫描 `APK Sig Block 42`（v2/v3/v3.1）与 v1 JAR PKCS#7 提取 X.509 证书 Subject/Issuer/有效期/SHA-256 指纹，证书变更即时触发**二次打包告警（`repackaging_alert`）**。
+     - **体积、资源与 Native `.so`**：7 大分类体积变化条形图、`resources.arsc` 摘要、按 ABI（`arm64-v8a`/`armeabi-v7a`/`x86_64`/`x86`）+ ELF 架构拆解 `.so` 差异，并支持直接通过 `zip://` URI 钻取对比包内任意文件。
 
 ---
 
@@ -98,26 +134,31 @@ cargo build --release
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 对比完全一致 / 三路合并无冲突成功 / `git-setup` 或 `--help` 正常完成 |
-| `1` | 对比发现差异 / 无头三路合并存在未解决冲突 |
+| `0` | 对比完全一致 / 查重无命中 / 三路合并无冲突成功 / `git-setup` 或 `--help` 正常完成 |
+| `1` | 对比发现差异（含 APK 变更或二次打包告警）/ 查重命中达到阈值的相似对 / 无头三路合并存在未解决冲突 |
 | `2` | 参数错误、文件缺失、I/O 错误或外部 `git` 命令失败 |
 
-### 4.1 交互式对比与三路合并
+### 4.1 交互式对比、APK 对比与三路合并
 
 ```powershell
-# 启动主页（Home Launcher）
+# 启动主页（Home Launcher，10 张均宽会话卡片）
 lovelycompare
 
-# 双路径自动识别最佳对比模式（目录 / 文本 / CSV/Excel / JSON/YAML/TOML/XML / 图片 / Hex / 压缩包）
+# 双路径自动识别最佳对比模式（目录 / 文本 / CSV/Excel / JSON/YAML/TOML/XML / 图片 / Hex / APK / 压缩包）
 lovelycompare path\to\left.rs path\to\right.rs
 lovelycompare .\dir_old .\dir_new
 lovelycompare sales_q1.xlsx sales_q2.xlsx
 lovelycompare config_a.json config_b.json
 lovelycompare before.png after.png
+lovelycompare release_v1.apk release_v2.apk
 
-# 手动指定对比模式（auto | folder | sync | text | table | structured | hex | image）
+# 专用 APK 交互式对比子命令
+lovelycompare apk release_v1.apk release_v2.apk --left-title "Official 1.0" --right-title "Repack 1.1"
+
+# 手动指定对比模式（auto | folder | sync | text | table | structured | hex | image | plagiarism | apk）
 lovelycompare --mode hex a.dat b.dat
 lovelycompare --mode sync .\src_dir .\backup_dir
+lovelycompare --mode plagiarism .\project_a .\project_b
 
 # 自定义标题与只读模式
 lovelycompare --left-title "线上版本" --right-title "本地修改" --readonly a.toml b.toml
@@ -177,9 +218,32 @@ lovelycompare report .\release_v1 .\release_v2 --mode folder --format html --out
 # 表格（按主键列对齐）与结构化数据（忽略键序）报告
 lovelycompare report a.csv b.csv --mode table --key-column id --format md
 lovelycompare report prod.json staging.json --mode structured --format json
+
+# Android APK 深度取证报告（自动识别 .apk/.aab/.xapk 或显式 --mode apk；支持 html / md / json 与 --locale zh|en）
+lovelycompare report app_v1.apk app_v2.apk --format html --theme precision-dark --locale zh --output apk_audit.html
+lovelycompare report app_v1.apk app_v2.apk --mode apk --format md
+lovelycompare report app_v1.apk app_v2.apk --mode apk --format json
 ```
 
-### 4.5 无头三路合并（`headless-merge`）
+### 4.5 取证抄袭鉴定与批量查重（`plagiarism`）
+
+在终端或 CI/CD 审计流水线中无头运行三大查重工作流，存在达到阈值的命中时返回退出码 `1`，无命中返回 `0`：
+
+```powershell
+# 1. 代码片段查重（Snippet vs Corpus，--snippet 可传文件路径或原始代码字符串，--target 支持目录或 .zip）
+lovelycompare plagiarism --snippet suspect.rs --target .\repo_corpus .\archive.zip --threshold 0.30 --format html --locale zh --output snippet_audit.html
+
+# 2. 跨项目批量目录对比（Batch N×M，支持检测改名/跨目录搬移后的代码复用）
+lovelycompare plagiarism .\project_left .\project_right --threshold 0.35 --format md --locale zh --output batch_report.md
+
+# 3. 语料库两两查重（Peer N×N 矩阵，自动检测多份提交之间的互相抄袭）
+lovelycompare plagiarism --peer .\submissions_dir --threshold 0.40 --format csv --output peer_matrix.csv
+
+# 支持关闭变量重命名归一化（--no-canonical）、关闭 AST 结构分析（--no-ast）以及切换 4 套 HTML 主题
+lovelycompare plagiarism --peer .\submissions_dir --no-canonical --no-ast --format json --theme warm-paper
+```
+
+### 4.6 无头三路合并（`headless-merge`）
 
 ```powershell
 # 自动合并；无冲突返回退出码 0，存在冲突则写入标准 diff3 冲突标记并返回 1
@@ -227,7 +291,7 @@ LovelyCompare 将所有配置持久化于系统标准配置目录（Windows 为 
 
 启动桌面端时可通过环境变量临时覆盖默认首屏标签页、主题与语言（不影响持久化配置文件）：
 
-- `LOVELYCOMPARE_INITIAL_TAB`：`home` / `folder` / `sync` / `text` / `merge` / `table` / `structured` / `hex` / `image`
+- `LOVELYCOMPARE_INITIAL_TAB`：`home` / `folder` / `sync` / `text` / `merge` / `table` / `structured` / `hex` / `image` / `plagiarism` / `apk`
 - `LOVELYCOMPARE_INITIAL_THEME`：`precision-dark` / `precision-light` / `warm-paper` / `warm-charcoal`
 - `LOVELYCOMPARE_INITIAL_LOCALE`：`zh-cn`（`zh`） / `en-us`（`en`）
 

@@ -33,6 +33,10 @@ impl TempDirGuard {
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {
+        self.write_bytes(rel, content.as_bytes())
+    }
+
+    fn write_bytes(&self, rel: &str, content: &[u8]) -> PathBuf {
         let p = self.join(rel);
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");
@@ -749,4 +753,341 @@ fn structured_patch_auto_falls_back_to_text_and_headless_merge_missing_file_erro
     let (bad_merge, _, bad_merge_err) = invoke(&["lovelycompare", "--merge", "only_left.rs"]);
     assert_eq!(bad_merge, CliOutcome::Exit(EXIT_ERROR));
     assert!(bad_merge_err.contains("merge requires"));
+}
+
+#[test]
+fn apk_subcommand_and_positional_apk_launch_apk_compare() {
+    let (sub_out, _, sub_err) = invoke(&[
+        "lovelycompare",
+        "apk",
+        "E:/builds/app_v1.apk",
+        "E:/builds/app_v2.apk",
+        "--left-title",
+        "Release 1.0",
+        "--right-title",
+        "Repack 1.1",
+        "--readonly",
+    ]);
+    assert!(sub_err.is_empty(), "unexpected stderr: {sub_err}");
+    assert_eq!(
+        sub_out,
+        CliOutcome::LaunchGui(LaunchRequest::Compare {
+            kind: SessionKind::ApkCompare,
+            left: VfsUri::from_local_path("E:/builds/app_v1.apk"),
+            right: VfsUri::from_local_path("E:/builds/app_v2.apk"),
+            left_title: Some("Release 1.0".into()),
+            right_title: Some("Repack 1.1".into()),
+            left_readonly: true,
+            right_readonly: true,
+        })
+    );
+
+    // Positional `.apk` invocation auto-detects SessionKind::ApkCompare
+    let (pos_out, _, pos_err) = invoke(&["lovelycompare", "a.apk", "b.apk"]);
+    assert!(pos_err.is_empty(), "unexpected stderr: {pos_err}");
+    assert_eq!(
+        pos_out,
+        CliOutcome::LaunchGui(LaunchRequest::Compare {
+            kind: SessionKind::ApkCompare,
+            left: VfsUri::from_local_path("a.apk"),
+            right: VfsUri::from_local_path("b.apk"),
+            left_title: None,
+            right_title: None,
+            left_readonly: false,
+            right_readonly: false,
+        })
+    );
+}
+
+#[test]
+fn headless_apk_reports_html_md_json_exit_codes_and_errors() {
+    let tmp = TempDirGuard::new("apk-report");
+    let (left_bytes, right_bytes) = lc_apk::build_demo_apk_pair();
+    let left_apk = tmp.write_bytes("demo_v1.apk", &left_bytes);
+    let right_apk = tmp.write_bytes("demo_v2.apk", &right_bytes);
+    let left_copy = tmp.write_bytes("demo_v1_copy.apk", &left_bytes);
+
+    let l_str = left_apk.to_string_lossy().into_owned();
+    let r_str = right_apk.to_string_lossy().into_owned();
+    let c_str = left_copy.to_string_lossy().into_owned();
+
+    // 1. Auto-detected `.apk` HTML report (zh locale, precision-dark theme) -> EXIT_DIFFERENCES (1)
+    let html_path = tmp.join("out/apk_diff.html");
+    let (html_out, _, html_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &l_str,
+        &r_str,
+        "--format",
+        "html",
+        "--theme",
+        "precision-dark",
+        "--locale",
+        "zh",
+        "--output",
+        &html_path.to_string_lossy(),
+    ]);
+    assert_eq!(html_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(html_err.contains("differences found"), "stderr: {html_err}");
+    let html_body = fs::read_to_string(&html_path).expect("read apk html report");
+    assert!(html_body.contains("<!DOCTYPE html>"));
+    assert!(html_body.contains(&ThemeId::PrecisionDark.palette().window_bg.to_css()));
+
+    // 2. Explicit `--mode apk` Markdown report -> stdout, EXIT_DIFFERENCES (1)
+    let (md_out, md_text, md_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &l_str,
+        &r_str,
+        "--mode",
+        "apk",
+        "--format",
+        "md",
+    ]);
+    assert_eq!(md_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(md_err.is_empty(), "unexpected stderr: {md_err}");
+    assert!(md_text.contains("# Android APK Forensic Compare"));
+
+    // 3. JSON report parses cleanly as `lc_apk::ApkCompareReport` with repackaging_alert = true
+    let (json_out, json_text, json_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &l_str,
+        &r_str,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(json_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(json_err.is_empty(), "unexpected stderr: {json_err}");
+    let parsed: lc_apk::ApkCompareReport =
+        serde_json::from_str(&json_text).expect("valid ApkCompareReport JSON");
+    assert!(parsed.forensic_verdict.repackaging_alert);
+
+    // 4. Identical APKs -> EXIT_OK (0)
+    let (same_out, same_json, same_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &l_str,
+        &c_str,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(same_out, CliOutcome::Exit(EXIT_OK));
+    assert!(same_err.is_empty(), "unexpected stderr: {same_err}");
+    let same_parsed: lc_apk::ApkCompareReport =
+        serde_json::from_str(&same_json).expect("valid identical ApkCompareReport JSON");
+    assert!(!same_parsed.forensic_verdict.repackaging_alert);
+
+    // 5. Unsupported `--format patch` on APK -> EXIT_ERROR (2)
+    let (patch_out, _, patch_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &l_str,
+        &r_str,
+        "--mode",
+        "apk",
+        "--format",
+        "patch",
+    ]);
+    assert_eq!(patch_out, CliOutcome::Exit(EXIT_ERROR));
+    assert!(patch_err.contains("unified patch"));
+}
+
+#[test]
+fn plagiarism_cli_snippet_batch_and_peer_modes_across_all_formats() {
+    let tmp = TempDirGuard::new("plagiarism-cli");
+
+    let original_fn = r#"
+pub fn calculate_invoice_total(prices: &[f64], tax_rate: f64, discount: f64) -> f64 {
+    let mut subtotal = 0.0;
+    for &price in prices {
+        if price > 0.0 {
+            subtotal += price;
+        }
+    }
+    let discounted = (subtotal - discount).max(0.0);
+    let tax = discounted * tax_rate;
+    let grand_total = discounted + tax;
+    if grand_total > 10000.0 {
+        grand_total * 0.98
+    } else {
+        grand_total
+    }
+}
+"#;
+
+    // Renamed variables + reformatted + altered comments copy
+    let renamed_copy = r#"
+// Completely rewritten comment header
+pub fn compute_bill_sum(amounts: &[f64], vat: f64, rebate: f64) -> f64 {
+    let mut acc = 0.0;
+    for &item in amounts {
+        if item > 0.0 {
+            acc += item;
+        }
+    }
+    let after_rebate = (acc - rebate).max(0.0);
+    let duty = after_rebate * vat;
+    let final_amount = after_rebate + duty;
+    if final_amount > 10000.0 {
+        final_amount * 0.98
+    } else {
+        final_amount
+    }
+}
+"#;
+
+    let unrelated_fn = r#"
+pub struct RingBuffer<const N: usize> {
+    data: [u8; N],
+    head: usize,
+    tail: usize,
+}
+impl<const N: usize> RingBuffer<N> {
+    pub fn is_empty(&self) -> bool { self.head == self.tail }
+    pub fn capacity(&self) -> usize { N }
+}
+"#;
+
+    let snippet_file = tmp.write("suspect.rs", original_fn);
+    let corpus_dir = tmp.join("corpus");
+    tmp.write("corpus/copied_module.rs", renamed_copy);
+    tmp.write("corpus/ring_buffer.rs", unrelated_fn);
+
+    // 1. Snippet mode (file path) -> JSON, detects match -> EXIT_DIFFERENCES (1)
+    let (snip_out, snip_json, snip_err) = invoke(&[
+        "lovelycompare",
+        "plagiarism",
+        "--snippet",
+        &snippet_file.to_string_lossy(),
+        "--target",
+        &corpus_dir.to_string_lossy(),
+        "--threshold",
+        "0.30",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(snip_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(snip_err.is_empty(), "stderr: {snip_err}");
+    let snip_report: lc_plagiarism::BatchSimilarityReport =
+        serde_json::from_str(&snip_json).expect("valid plagiarism JSON report");
+    assert!(
+        !snip_report.matches.is_empty(),
+        "expected snippet scan to match renamed copy"
+    );
+    assert!(snip_report.matches[0].right_id.contains("copied_module.rs"));
+
+    // 2. Snippet mode (inline raw code) against unrelated file -> EXIT_OK (0)
+    let clean_dir = tmp.join("clean_only");
+    tmp.write("clean_only/ring_buffer.rs", unrelated_fn);
+    let (clean_out, clean_csv, clean_err) = invoke(&[
+        "lovelycompare",
+        "plagiarism",
+        "--snippet",
+        original_fn,
+        "--target",
+        &clean_dir.to_string_lossy(),
+        "--threshold",
+        "0.50",
+        "--format",
+        "csv",
+    ]);
+    assert_eq!(clean_out, CliOutcome::Exit(EXIT_OK));
+    assert!(clean_err.is_empty(), "stderr: {clean_err}");
+    assert!(clean_csv.starts_with("rank,risk,overall_score"));
+
+    // 3. Batch N×M directory mode -> HTML written to --output (zh locale, warm-paper theme)
+    let left_dir = tmp.join("project_a");
+    let right_dir = tmp.join("project_b");
+    tmp.write("project_a/billing.rs", original_fn);
+    tmp.write("project_b/nested/relocated_bill.rs", renamed_copy);
+    let html_out_file = tmp.join("reports/plag_batch.html");
+
+    let (batch_out, _, batch_err) = invoke(&[
+        "lovelycompare",
+        "plagiarism",
+        &left_dir.to_string_lossy(),
+        &right_dir.to_string_lossy(),
+        "--threshold",
+        "0.30",
+        "--format",
+        "html",
+        "--theme",
+        "warm-paper",
+        "--locale",
+        "zh",
+        "--output",
+        &html_out_file.to_string_lossy(),
+    ]);
+    assert_eq!(batch_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(batch_err.contains("match(es)"), "stderr: {batch_err}");
+    let batch_html = fs::read_to_string(&html_out_file).expect("read batch html");
+    assert!(batch_html.contains("<!DOCTYPE html>"));
+    assert!(batch_html.contains(&ThemeId::WarmPaper.palette().window_bg.to_css()));
+    assert!(batch_html.contains("代码查重与相似性取证审计报告"));
+
+    // 4. Peer N×N mode -> Markdown stdout + --no-canonical / --no-ast flags exercise
+    let peer_dir = tmp.join("submissions");
+    tmp.write("submissions/alice.rs", original_fn);
+    tmp.write("submissions/bob.rs", renamed_copy);
+    tmp.write("submissions/charlie.rs", unrelated_fn);
+
+    let (peer_out, peer_md, peer_err) = invoke(&[
+        "lovelycompare",
+        "plagiarism",
+        "--peer",
+        &peer_dir.to_string_lossy(),
+        "--threshold",
+        "0.30",
+        "--format",
+        "md",
+        "--locale",
+        "en",
+    ]);
+    assert_eq!(peer_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(peer_err.is_empty(), "stderr: {peer_err}");
+    assert!(peer_md.contains("# Forensic Code Plagiarism"));
+    assert!(peer_md.contains("alice.rs"));
+    assert!(peer_md.contains("bob.rs"));
+
+    // Verify `--no-canonical --no-ast` options parse & execute cleanly
+    let (strict_out, strict_json, strict_err) = invoke(&[
+        "lovelycompare",
+        "plagiarism",
+        "--peer",
+        &peer_dir.to_string_lossy(),
+        "--no-canonical",
+        "--no-ast",
+        "--threshold",
+        "0.95",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(strict_out, CliOutcome::Exit(EXIT_OK));
+    assert!(strict_err.is_empty(), "stderr: {strict_err}");
+    let strict_rep: lc_plagiarism::BatchSimilarityReport =
+        serde_json::from_str(&strict_json).expect("valid strict JSON");
+    assert!(!strict_rep.config.canonicalize_identifiers);
+    assert!(!strict_rep.config.enable_ast);
+
+    // 5. Validation errors -> EXIT_ERROR (2)
+    let (bad_thresh, _, bad_thresh_err) = invoke(&[
+        "lovelycompare",
+        "plagiarism",
+        &left_dir.to_string_lossy(),
+        &right_dir.to_string_lossy(),
+        "--threshold",
+        "1.5",
+    ]);
+    assert_eq!(bad_thresh, CliOutcome::Exit(EXIT_ERROR));
+    assert!(bad_thresh_err.contains("--threshold"));
+
+    let (missing_dir, _, missing_err) = invoke(&[
+        "lovelycompare",
+        "plagiarism",
+        "--peer",
+        "E:/nonexistent_plagiarism_corpus_xyz",
+    ]);
+    assert_eq!(missing_dir, CliOutcome::Exit(EXIT_ERROR));
+    assert!(!missing_err.is_empty());
 }

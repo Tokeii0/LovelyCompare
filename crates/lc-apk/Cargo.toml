@@ -9,4 +9,21 @@ description = "Android APK/AAB/XAPK forensic parser, manifest/DEX/native-lib/sig
 [dependencies]
 lc-core = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+chrono = { workspace = true }
+
+# Pure-Rust ZIP archive reader/writer (zero C/OpenSSL dependencies)
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1"
+
+# Pure-Rust cryptographic digests (chain-of-custody & certificate fingerprints)
+blake3 = "1"
+sha2 = "0.11"
+sha1 = "0.11"
+
+# Pure-Rust plain-text XML fallback parser for non-binary AndroidManifest.xml
+roxmltree = "0.21"
+
+[dev-dependencies]
+tempfile = "3"

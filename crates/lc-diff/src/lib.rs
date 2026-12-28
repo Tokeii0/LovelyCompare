@@ -11,6 +11,7 @@ pub mod inline;
 pub mod merge;
 pub mod moves;
 pub mod rules;
+pub mod syntax;
 pub mod text_diff;
 
 pub use lc_core::{
@@ -43,6 +44,10 @@ pub use merge::{
 };
 pub use moves::{MoveDetectionConfig, MoveId, MovedBlock, detect_moves};
 pub use rules::{DiffImportance, GrammarSpan, RuleEngine};
+pub use syntax::{
+    ExtendedLanguage, LanguageInfo, SyntaxRole, SyntaxSpan, detect_language,
+    highlight_document_for_path, highlight_lines, highlight_text, supported_languages,
+};
 pub use text_diff::{
     AlignedRow, DiffHunk, DiffOptions, DiffResult, DiffStats, ManualAlignment, diff_text,
     diff_text_default, diff_text_with_algorithm,

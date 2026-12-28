@@ -1,5 +1,5 @@
-//! Headless comparison report generator supporting Text, Folder, Table, and Structured diffs
-//! exported as HTML, Markdown, JSON, or Unified Patch.
+//! Headless comparison report generator supporting Text, Folder, Table, Structured, and APK
+//! diffs exported as HTML, Markdown, JSON, or Unified Patch.
 
 use std::fs;
 use std::io::Write;
@@ -7,9 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use lc_apk::{SignatureDiffStatus, compare_apk_files, export_apk_html, export_apk_json, export_apk_markdown};
 use lc_core::{
-    ComparisonMode, DiffAlgorithmKind, DiffKind, ItemStatus, ReportDiffLine, ReportDocument,
-    ReportSection, ReportSummary, ReportTextHunk, SessionKind, VfsUri,
+    ComparisonMode, DiffAlgorithmKind, DiffKind, ItemStatus, Locale, ReportDiffLine,
+    ReportDocument, ReportSection, ReportSummary, ReportTextHunk, SessionKind, ThemeId, VfsUri,
     export_html_report_with_theme, export_json_report, export_markdown_report,
     export_unified_patch,
 };
@@ -82,6 +83,16 @@ pub fn generate_report(req: &ReportRequest) -> CliResult<ReportRunOutput> {
     let effective_mode = resolve_report_mode(req.mode, req.format, &left_uri, &right_uri);
 
     let (document, has_differences) = match effective_mode {
+        ResolvedReportMode::Apk => {
+            return build_apk_report(
+                &left_uri,
+                &right_uri,
+                req.format,
+                req.theme,
+                req.locale,
+                req.title.as_deref(),
+            );
+        }
         ResolvedReportMode::Text => build_text_report(
             &left_uri,
             &right_uri,
@@ -135,6 +146,7 @@ enum ResolvedReportMode {
     Folder,
     Table,
     Structured,
+    Apk,
 }
 
 fn resolve_report_mode(
@@ -148,7 +160,16 @@ fn resolve_report_mode(
         ReportModeArg::Folder => ResolvedReportMode::Folder,
         ReportModeArg::Table => ResolvedReportMode::Table,
         ReportModeArg::Structured => ResolvedReportMode::Structured,
+        ReportModeArg::Apk => ResolvedReportMode::Apk,
         ReportModeArg::Auto => {
+            let both_apk = left.extension().as_deref().is_some_and(SessionKind::is_apk_extension)
+                && right
+                    .extension()
+                    .as_deref()
+                    .is_some_and(SessionKind::is_apk_extension);
+            if both_apk {
+                return ResolvedReportMode::Apk;
+            }
             let inferred = infer_session_kind(left, right);
             if matches!(inferred, SessionKind::FolderCompare | SessionKind::FolderSync) {
                 return ResolvedReportMode::Folder;
@@ -158,12 +179,104 @@ fn resolve_report_mode(
                 return ResolvedReportMode::Text;
             }
             match inferred {
+                SessionKind::ApkCompare => ResolvedReportMode::Apk,
                 SessionKind::TableCompare => ResolvedReportMode::Table,
                 SessionKind::StructuredCompare => ResolvedReportMode::Structured,
                 _ => ResolvedReportMode::Text,
             }
         }
     }
+}
+
+fn build_apk_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    format: ReportFormatArg,
+    theme: ThemeId,
+    locale: Locale,
+    custom_title: Option<&str>,
+) -> CliResult<ReportRunOutput> {
+    if format == ReportFormatArg::Patch {
+        return Err(CliError::Usage(
+            "APK forensic reports support --format html, md, or json (unified patch is not supported for binary APK packages)".into(),
+        ));
+    }
+
+    let left_path = require_local_path(left_uri, "APK forensic report")?;
+    let right_path = require_local_path(right_uri, "APK forensic report")?;
+    let apk_report = compare_apk_files(left_path, right_path)?;
+
+    let has_differences = apk_report.forensic_verdict.repackaging_alert
+        || apk_report.entry_summary.added > 0
+        || apk_report.entry_summary.removed > 0
+        || apk_report.entry_summary.modified > 0
+        || apk_report.manifest_diff.package_changed
+        || apk_report.manifest_diff.version_code_changed
+        || apk_report.manifest_diff.version_name_changed
+        || apk_report.manifest_diff.min_sdk_changed
+        || apk_report.manifest_diff.target_sdk_changed
+        || apk_report.manifest_diff.compile_sdk_changed
+        || apk_report.manifest_diff.debuggable_changed
+        || apk_report.manifest_diff.allow_backup_changed
+        || apk_report.manifest_diff.uses_cleartext_changed
+        || !apk_report.manifest_diff.added_permissions.is_empty()
+        || !apk_report.manifest_diff.removed_permissions.is_empty()
+        || !apk_report.manifest_diff.added_components.is_empty()
+        || !apk_report.manifest_diff.removed_components.is_empty()
+        || !apk_report.manifest_diff.modified_components.is_empty()
+        || !apk_report.dex_diff.added_classes.is_empty()
+        || !apk_report.dex_diff.removed_classes.is_empty()
+        || !apk_report.dex_diff.modified_classes.is_empty()
+        || !matches!(
+            apk_report.signature_diff.status,
+            SignatureDiffStatus::Identical | SignatureDiffStatus::Unsigned
+        )
+        || apk_report.left.sha256 != apk_report.right.sha256;
+
+    let rendered = match format {
+        ReportFormatArg::Html => export_apk_html(&apk_report, theme, locale),
+        ReportFormatArg::Md => export_apk_markdown(&apk_report),
+        ReportFormatArg::Json => export_apk_json(&apk_report)?,
+        ReportFormatArg::Patch => {
+            return Err(CliError::Usage(
+                "APK forensic reports support --format html, md, or json (unified patch is not supported for binary APK packages)".into(),
+            ));
+        }
+    };
+
+    let left_label = display_label(left_uri);
+    let right_label = display_label(right_uri);
+    let title = custom_title.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "APK Forensic Comparison: {} vs {}",
+            left_uri.display_short(),
+            right_uri.display_short()
+        )
+    });
+
+    let mut document = ReportDocument::new(title, SessionKind::ApkCompare, &left_label, &right_label);
+    document.summary = ReportSummary {
+        total_items: apk_report.entry_summary.total,
+        equal: apk_report.entry_summary.unchanged,
+        added: apk_report.entry_summary.added,
+        removed: apk_report.entry_summary.removed,
+        modified: apk_report.entry_summary.modified,
+        moved: 0,
+        conflicts: usize::from(apk_report.forensic_verdict.repackaging_alert),
+    };
+
+    let exit_code = if has_differences {
+        EXIT_DIFFERENCES
+    } else {
+        EXIT_OK
+    };
+
+    Ok(ReportRunOutput {
+        document,
+        rendered,
+        has_differences,
+        exit_code,
+    })
 }
 
 fn build_text_report(

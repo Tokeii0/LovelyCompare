@@ -47,6 +47,12 @@ pub enum CliError {
     #[error("data engine error: {0}")]
     Data(#[from] lc_data::DataError),
 
+    #[error("plagiarism engine error: {0}")]
+    Plagiarism(#[from] lc_plagiarism::PlagiarismError),
+
+    #[error("APK forensic engine error: {0}")]
+    Apk(#[from] lc_apk::ApkError),
+
     #[error("git command failed ({command}): {detail}")]
     GitCommandFailed { command: String, detail: String },
 }

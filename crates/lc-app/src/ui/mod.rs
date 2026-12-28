@@ -11,6 +11,7 @@ pub mod merge_view;
 pub mod plagiarism_view;
 pub mod settings_dialog;
 pub mod shell;
+pub mod syntax_render;
 pub mod table_view;
 pub mod text_diff_view;
 pub mod view_bridge;

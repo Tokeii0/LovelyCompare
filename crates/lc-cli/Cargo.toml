@@ -11,6 +11,8 @@ lc-core.workspace = true
 lc-diff.workspace = true
 lc-vfs.workspace = true
 lc-data.workspace = true
+lc-plagiarism = { workspace = true }
+lc-apk = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true

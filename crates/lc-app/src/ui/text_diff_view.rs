@@ -31,14 +31,18 @@ use lc_core::{
 use lc_diff::{
     AlignedRow, AstDiffOptions, AstDiffResult, DiffHunk, DiffImportance, DiffOptions, DiffResult,
     DiffSide, EditableTextDoc, InlineSpan, InlineTag, LineEnding, ManualAlignment,
-    SemanticDeltaKind, SymbolKind, TextEncoding, ast_diff_for_path, build_line_detail_strip,
-    copy_hunk_left_to_right, copy_hunk_right_to_left, delete_hunk, diff_text,
+    SemanticDeltaKind, SymbolKind, SyntaxSpan, TextEncoding, ast_diff_for_path,
+    build_line_detail_strip, copy_hunk_left_to_right, copy_hunk_right_to_left, delete_hunk,
+    detect_language, diff_text, highlight_lines,
 };
 use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
 use crate::state::{AstOutlineItem, FocusedLineDetail};
 use crate::theme::DiffThemeColors;
+use crate::ui::syntax_render::{
+    build_styled_code_line, cached_supported_languages, language_display_name,
+};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
 
@@ -86,6 +90,7 @@ pub struct TextDiffView {
     left_path_input: Entity<InputState>,
     right_path_input: Entity<InputState>,
     inline_edit_input: Entity<InputState>,
+    lang_filter_input: Entity<InputState>,
 
     editing_target: Option<(DiffSide, usize)>,
     last_edit_side: DiffSide,
@@ -95,6 +100,13 @@ pub struct TextDiffView {
     ast_semantic_mode: bool,
     ignore_whitespace: bool,
     ignore_comments: bool,
+
+    syntax_enabled: bool,
+    selected_language: String,
+    resolved_language: String,
+    lang_picker_open: bool,
+    left_syntax: Vec<Vec<SyntaxSpan>>,
+    right_syntax: Vec<Vec<SyntaxSpan>>,
 
     manual_align_mode: bool,
     manual_alignment: ManualAlignment,
@@ -150,6 +162,9 @@ impl TextDiffView {
         let inline_edit_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Edit selected line content and press Enter...")
         });
+        let lang_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter 90+ languages (rust, ts, smali...)")
+        });
 
         let sub_left = cx.subscribe_in(
             &left_path_input,
@@ -176,6 +191,28 @@ impl TextDiffView {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.apply_inline_edit(window, cx);
                 }
+            },
+        );
+        let sub_lang = cx.subscribe_in(
+            &lang_filter_input,
+            window,
+            |this, _, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = this.lang_filter_input.read(cx).value().trim().to_ascii_lowercase();
+                    let matched = cached_supported_languages().iter().find(|info| {
+                        query.is_empty()
+                            || info.id.contains(&query)
+                            || info.display_name.to_ascii_lowercase().contains(&query)
+                            || info.extensions.iter().any(|e| e.contains(&query))
+                    });
+                    if let Some(info) = matched {
+                        this.select_language(info.id.clone(), cx);
+                    }
+                }
+                _ => {}
             },
         );
 
@@ -209,6 +246,7 @@ impl TextDiffView {
             left_path_input,
             right_path_input,
             inline_edit_input,
+            lang_filter_input,
             editing_target: None,
             last_edit_side: DiffSide::Right,
             diff_filter: DiffRowFilter::All,
@@ -216,6 +254,12 @@ impl TextDiffView {
             ast_semantic_mode,
             ignore_whitespace,
             ignore_comments,
+            syntax_enabled: true,
+            selected_language: "auto".into(),
+            resolved_language: "rust".into(),
+            lang_picker_open: false,
+            left_syntax: Vec::new(),
+            right_syntax: Vec::new(),
             manual_align_mode: false,
             manual_alignment: ManualAlignment::new(),
             pending_left_anchor: None,
@@ -230,7 +274,7 @@ impl TextDiffView {
             minimap_bounds: Rc::new(Cell::new(Bounds::default())),
             is_sample,
             sample_filename: "auth_engine.rs".into(),
-            _subscriptions: vec![sub_left, sub_right, sub_edit],
+            _subscriptions: vec![sub_left, sub_right, sub_edit, sub_lang],
         };
 
         view.recompute_diff_internal();
@@ -455,6 +499,7 @@ impl TextDiffView {
         self.last_ast = ast_result;
         self.ast_noise_hidden = noise_hidden;
         self.last_diff = Some(diff);
+        self.recompute_syntax_internal();
         self.rebuild_visible_indices();
 
         if let Some(sel) = self.selected_row {
@@ -507,6 +552,39 @@ impl TextDiffView {
                 .find_map(|r_ix| self.row_to_visible.get(r_ix).copied().flatten());
             self.hunk_first_visible.push(first);
         }
+    }
+
+    fn recompute_syntax_internal(&mut self) {
+        self.resolved_language = if self.selected_language == "auto" {
+            let fname = self.effective_filename();
+            let first_line = self
+                .left_doc
+                .line(0)
+                .or_else(|| self.right_doc.line(0));
+            detect_language(Some(&fname), first_line)
+        } else {
+            self.selected_language.clone()
+        };
+
+        if self.syntax_enabled && self.resolved_language != "plain" {
+            let left_refs: Vec<&str> = self.left_doc.lines().iter().map(String::as_str).collect();
+            let right_refs: Vec<&str> = self.right_doc.lines().iter().map(String::as_str).collect();
+            self.left_syntax = highlight_lines(&self.resolved_language, &left_refs);
+            self.right_syntax = highlight_lines(&self.resolved_language, &right_refs);
+        } else {
+            self.left_syntax.clear();
+            self.right_syntax.clear();
+        }
+    }
+
+    fn select_language(&mut self, lang_id: String, cx: &mut Context<Self>) {
+        self.selected_language = lang_id;
+        if self.selected_language != "plain" {
+            self.syntax_enabled = true;
+        }
+        self.lang_picker_open = false;
+        self.recompute_syntax_internal();
+        cx.notify();
     }
 
     fn recompute_and_emit(&mut self, cx: &mut Context<Self>) {
@@ -687,6 +765,7 @@ impl TextDiffView {
             self.left_doc = EditableTextDoc::from_text(SAMPLE_AUTH_LEFT);
             self.right_doc = EditableTextDoc::from_text(SAMPLE_AUTH_RIGHT);
             self.is_sample = true;
+            self.selected_language = "auto".into();
             self.editing_target = None;
             self.manual_alignment.clear();
             self.recompute_and_emit(cx);
@@ -734,6 +813,7 @@ impl TextDiffView {
         self.left_doc = l_doc;
         self.right_doc = r_doc;
         self.is_sample = false;
+        self.selected_language = "auto".into();
         self.editing_target = None;
         self.manual_alignment.clear();
         self.selected_row = None;
@@ -1569,6 +1649,45 @@ impl TextDiffView {
                             })),
                     )
                     .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
+                    // Universal Syntax Highlighting toggle & language picker
+                    .child(
+                        Button::new("td-syntax-toggle")
+                            .map(|b| if self.syntax_enabled { b.secondary() } else { b.ghost() })
+                            .xsmall()
+                            .icon(IconName::Code)
+                            .tooltip(i18n.t("text.syntax_highlight"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.syntax_enabled = !this.syntax_enabled;
+                                this.recompute_syntax_internal();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("td-lang-picker")
+                            .map(|b| if self.lang_picker_open { b.primary() } else { b.ghost() })
+                            .xsmall()
+                            .label(if self.selected_language == "auto" {
+                                language_display_name(&self.resolved_language)
+                            } else {
+                                language_display_name(&self.selected_language)
+                            })
+                            .tooltip(format!(
+                                "{} ({})",
+                                i18n.t("text.language_auto"),
+                                language_display_name(&self.resolved_language)
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.lang_picker_open = !this.lang_picker_open;
+                                if this.lang_picker_open {
+                                    this.lang_filter_input.update(cx, |s, cx| {
+                                        s.set_value("", window, cx);
+                                        s.focus(window, cx);
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
                     // Manual Line Alignment toggle
                     .child(
                         Button::new("td-manual-align")
@@ -2141,8 +2260,21 @@ impl TextDiffView {
                                 ),
                         )
                     })
-                    // Code content with inline diff spans
-                    .child(render_code_cell(row, DiffSide::Left, is_unimportant, &c)),
+                    // Code content with syntax highlighting + inline word-diff spans
+                    .child(render_code_cell(
+                        row,
+                        DiffSide::Left,
+                        is_unimportant,
+                        if self.syntax_enabled {
+                            left_line_opt
+                                .and_then(|l| self.left_syntax.get(l))
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        },
+                        &c,
+                    )),
             )
             // CENTRAL 48px TRANSPARENT GUTTER (ribbons paint underneath; copy arrows sit on top)
             .child(
@@ -2251,7 +2383,20 @@ impl TextDiffView {
                                 ),
                         )
                     })
-                    .child(render_code_cell(row, DiffSide::Right, is_unimportant, &c)),
+                    .child(render_code_cell(
+                        row,
+                        DiffSide::Right,
+                        is_unimportant,
+                        if self.syntax_enabled {
+                            right_line_opt
+                                .and_then(|r| self.right_syntax.get(r))
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        },
+                        &c,
+                    )),
             )
             .into_any_element()
     }
@@ -2360,14 +2505,30 @@ impl TextDiffView {
                     .or_else(|| d.rows.first())
             });
 
-        let (left_ln, right_ln, left_txt, right_txt) = match row {
+        let (left_ln, right_ln, left_txt, right_txt, left_syn, right_syn) = match row {
             Some(r) => (
                 r.left_line.map(|n| format!("L{}", n + 1)).unwrap_or_else(|| "-".into()),
                 r.right_line.map(|n| format!("R{}", n + 1)).unwrap_or_else(|| "-".into()),
                 r.left_text.as_deref().unwrap_or(""),
                 r.right_text.as_deref().unwrap_or(""),
+                if self.syntax_enabled {
+                    r.left_line
+                        .and_then(|l| self.left_syntax.get(l))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                } else {
+                    &[]
+                },
+                if self.syntax_enabled {
+                    r.right_line
+                        .and_then(|ri| self.right_syntax.get(ri))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                } else {
+                    &[]
+                },
             ),
-            None => ("-".into(), "-".into(), "", ""),
+            None => ("-".into(), "-".into(), "", "", &[][..], &[][..]),
         };
 
         let strip = build_line_detail_strip(left_txt, right_txt);
@@ -2404,24 +2565,183 @@ impl TextDiffView {
                             )),
                     ),
             )
-            // Top row: Left characters highlighted by character diff
+            // Top row: Left characters highlighted with syntax + character diff
             .child(render_strip_line(
                 &left_ln,
+                left_txt,
+                left_syn,
                 &strip.left_spans,
                 c.del_bg,
                 c.del_gutter,
                 c.del_word,
                 &c,
             ))
-            // Bottom row: Right characters highlighted by character diff
+            // Bottom row: Right characters highlighted with syntax + character diff
             .child(render_strip_line(
                 &right_ln,
+                right_txt,
+                right_syn,
                 &strip.right_spans,
                 c.add_bg,
                 c.add_gutter,
                 c.add_word,
                 &c,
             ))
+    }
+
+    fn render_language_picker_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let query = self
+            .lang_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtered: Vec<_> = cached_supported_languages()
+            .iter()
+            .filter(|info| {
+                query.is_empty()
+                    || info.id.contains(&query)
+                    || info.display_name.to_ascii_lowercase().contains(&query)
+                    || info.extensions.iter().any(|e| e.contains(&query))
+            })
+            .collect();
+
+        div()
+            .id("td-lang-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.lang_picker_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("td-lang-picker-card")
+                    .absolute()
+                    .top(px(74.))
+                    .left(px(340.))
+                    .w(px(268.))
+                    .max_h(px(340.))
+                    .rounded(px(8.))
+                    .bg(c.surface_elevated)
+                    .border_1()
+                    .border_color(c.border_strong)
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .h(px(36.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .items_center()
+                            .child(icon_14(IconName::Search, c.text_muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.lang_filter_input).xsmall().appearance(false)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_muted)
+                                    .child(format!("{}", filtered.len())),
+                            ),
+                    )
+                    .child(hairline_h(&c))
+                    .child(
+                        v_flex()
+                            .id("td-lang-picker-list")
+                            .flex_1()
+                            .max_h(px(292.))
+                            .overflow_y_scroll()
+                            .p(px(4.))
+                            .gap(px(2.))
+                            .children(if filtered.is_empty() {
+                                vec![
+                                    div()
+                                        .py(px(16.))
+                                        .flex()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(c.text_muted)
+                                        .child(i18n.pick("未找到匹配语言", "No matching language"))
+                                        .into_any_element(),
+                                ]
+                            } else {
+                                filtered
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(ix, info)| {
+                                        let id_owned = info.id.clone();
+                                        let is_selected = self.selected_language == info.id;
+                                        let is_auto_resolved = self.selected_language == "auto"
+                                            && info.id == self.resolved_language
+                                            && info.id != "auto";
+                                        let ext_preview = if info.id == "auto" {
+                                            format!("→ {}", language_display_name(&self.resolved_language))
+                                        } else {
+                                            info.extensions
+                                                .iter()
+                                                .take(3)
+                                                .map(|e| format!(".{e}"))
+                                                .collect::<Vec<_>>()
+                                                .join(" ")
+                                        };
+
+                                        h_flex()
+                                            .id(("td-lang-opt", ix))
+                                            .h(px(26.))
+                                            .px(px(8.))
+                                            .rounded(px(4.))
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .bg(if is_selected {
+                                                c.accent_subtle
+                                            } else {
+                                                Hsla::transparent_black()
+                                            })
+                                            .hover(|s| s.bg(c.surface_hover))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_language(id_owned.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(if is_selected || is_auto_resolved {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if is_selected {
+                                                        c.accent
+                                                    } else {
+                                                        c.text_primary
+                                                    })
+                                                    .truncate()
+                                                    .child(info.display_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c.text_muted)
+                                                    .flex_shrink_0()
+                                                    .child(ext_preview),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .collect()
+                            }),
+                    ),
+            )
     }
 }
 
@@ -2431,6 +2751,7 @@ impl Render for TextDiffView {
         let visible_len = self.visible_row_indices.len();
 
         v_flex()
+            .relative()
             .size_full()
             .bg(c.surface_editor)
             .overflow_hidden()
@@ -2493,6 +2814,10 @@ impl Render for TextDiffView {
                 el.child(hairline_h(&c))
                     .child(self.render_line_detail_strip())
             })
+            // 8. Optional Compact 90+ Language Picker Popover
+            .when(self.lang_picker_open, |el| {
+                el.child(self.render_language_picker_popover(cx))
+            })
     }
 }
 
@@ -2538,52 +2863,43 @@ fn render_code_cell(
     row: &AlignedRow,
     side: DiffSide,
     unimportant: bool,
+    syntax_spans: &[SyntaxSpan],
     c: &DiffThemeColors,
 ) -> impl IntoElement {
-    let text_color = if unimportant && row.kind != DiffKind::Unchanged {
+    let muted_ast = unimportant && row.kind != DiffKind::Unchanged;
+    let text_color = if muted_ast {
         c.ast_comment_muted
     } else {
         c.text_primary
     };
 
-    let inline_spans = row.inline.as_ref().map(|inl| match side {
-        DiffSide::Left => (&inl.left_spans, c.del_word),
-        DiffSide::Right => (&inl.right_spans, c.add_word),
-    });
-
-    if let Some((spans, word_bg)) = inline_spans {
-        return h_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .px(px(8.))
-            .items_center()
-            .overflow_hidden()
-            .font_family("Cascadia Code")
-            .text_xs()
-            .text_color(text_color)
-            .children(spans.iter().map(|span| {
-                let highlight = matches!(span.tag, InlineTag::Delete | InlineTag::Insert);
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .when(highlight, |el| {
-                        el.bg(if unimportant {
-                            word_bg.opacity(0.35)
-                        } else {
-                            word_bg
-                        })
-                        .rounded(px(2.))
-                    })
-                    .child(span.text.clone())
-            }))
-            .into_any_element();
-    }
-
     let plain = match side {
-        DiffSide::Left => row.left_text.clone().unwrap_or_default(),
-        DiffSide::Right => row.right_text.clone().unwrap_or_default(),
+        DiffSide::Left => row.left_text.as_deref().unwrap_or(""),
+        DiffSide::Right => row.right_text.as_deref().unwrap_or(""),
     };
+
+    let word_highlights: Vec<(Range<usize>, Hsla)> = row
+        .inline
+        .as_ref()
+        .map(|inl| {
+            let (spans, word_bg) = match side {
+                DiffSide::Left => (&inl.left_spans, c.del_word),
+                DiffSide::Right => (&inl.right_spans, c.add_word),
+            };
+            let effective_bg = if unimportant {
+                word_bg.opacity(0.35)
+            } else {
+                word_bg
+            };
+            spans
+                .iter()
+                .filter(|s| matches!(s.tag, InlineTag::Delete | InlineTag::Insert))
+                .map(|s| (s.byte_range.clone(), effective_bg))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let active_syntax = if muted_ast { &[] } else { syntax_spans };
 
     div()
         .flex_1()
@@ -2597,18 +2913,33 @@ fn render_code_cell(
         .font_family("Cascadia Code")
         .text_xs()
         .text_color(text_color)
-        .child(plain)
+        .child(build_styled_code_line(
+            plain,
+            active_syntax,
+            &word_highlights,
+            text_color,
+            &c.syntax,
+        ))
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_strip_line(
     line_label: &str,
+    line_text: &str,
+    syntax_spans: &[SyntaxSpan],
     spans: &[InlineSpan],
     row_bg: Hsla,
     gutter_color: Hsla,
     highlight_bg: Hsla,
     c: &DiffThemeColors,
 ) -> impl IntoElement {
+    let word_highlights: Vec<(Range<usize>, Hsla)> = spans
+        .iter()
+        .filter(|s| s.tag != InlineTag::Equal)
+        .map(|s| (s.byte_range.clone(), highlight_bg))
+        .collect();
+
     h_flex()
         .h(px(24.))
         .w_full()
@@ -2630,22 +2961,23 @@ fn render_strip_line(
                 .child(line_label.to_string()),
         )
         .child(
-            h_flex()
+            div()
                 .flex_1()
                 .min_w_0()
+                .flex()
                 .items_center()
                 .overflow_hidden()
+                .whitespace_nowrap()
                 .font_family("Cascadia Code")
                 .text_xs()
                 .text_color(c.text_primary)
-                .children(spans.iter().map(|span| {
-                    let is_diff = span.tag != InlineTag::Equal;
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .when(is_diff, |el| el.bg(highlight_bg).rounded(px(2.)))
-                        .child(span.text.clone())
-                })),
+                .child(build_styled_code_line(
+                    line_text,
+                    syntax_spans,
+                    &word_highlights,
+                    c.text_primary,
+                    &c.syntax,
+                )),
         )
 }
 
@@ -2802,5 +3134,11 @@ mod tests {
         assert!(all.iter().any(|i| i.name == "verify_hmac_signature" && i.delta == SemanticDeltaKind::Moved));
         assert!(all.iter().any(|i| i.name == "rotate_signing_key" && i.delta == SemanticDeltaKind::Added));
         assert!(all.iter().any(|i| i.name == "deprecated_cookie_hash" && i.delta == SemanticDeltaKind::Removed));
+
+        let detected = lc_diff::detect_language(Some("auth_engine.rs"), SAMPLE_AUTH_LEFT.lines().next());
+        assert_eq!(detected, "rust");
+        let spans = lc_diff::highlight_text(&detected, SAMPLE_AUTH_LEFT);
+        assert_eq!(spans.len(), SAMPLE_AUTH_LEFT.lines().count());
+        assert!(spans.iter().any(|line| !line.is_empty()));
     }
 }

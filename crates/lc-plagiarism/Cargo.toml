@@ -8,5 +8,18 @@ description = "Forensic code plagiarism detection, AST/token canonicalization, a
 
 [dependencies]
 lc-core = { workspace = true }
+lc-diff = { path = "../lc-diff" }
+chrono = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+rayon = "1"
+sha2 = "0.11"
+blake3 = "1"
+ignore = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "time"] }
+tree-sitter = "0.25"
+
+[dev-dependencies]
+tempfile = "3"

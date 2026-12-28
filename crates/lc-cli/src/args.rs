@@ -4,12 +4,12 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use lc_core::{DiffAlgorithmKind, SessionKind, ThemeId, VfsUri};
+use lc_core::{DiffAlgorithmKind, Locale, SessionKind, ThemeId, VfsUri};
 
 use crate::error::{CliError, CliResult};
 
 /// Outcome of parsing raw CLI arguments before execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum CliParseResult {
     /// Successfully parsed into an actionable [`CliInvocation`].
@@ -19,19 +19,21 @@ pub enum CliParseResult {
 }
 
 /// Top-level parsed CLI invocation ready for dispatch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CliInvocation {
     pub command: CliCommand,
 }
 
 /// Actionable CLI command (either launching the desktop GUI or running a headless subcommand).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum CliCommand {
     /// Launch the GPUI desktop application with a specific initial session.
     LaunchGui(LaunchRequest),
     /// Run a headless comparison and export HTML, Markdown, JSON, or Unified Patch report.
     Report(ReportRequest),
+    /// Run a headless forensic plagiarism scan (snippet, batch N×M, or peer N×N) and export report.
+    Plagiarism(PlagiarismRequest),
     /// Output (and optionally apply) `git difftool` / `git mergetool` configuration.
     GitSetup(GitSetupRequest),
     /// Run a headless 3-way text merge and write the merged file.
@@ -119,6 +121,7 @@ pub enum ReportModeArg {
     Folder,
     Table,
     Structured,
+    Apk,
 }
 
 /// Output format for headless `report` export.
@@ -130,6 +133,36 @@ pub enum ReportFormatArg {
     Json,
     #[value(alias = "diff", alias = "unified")]
     Patch,
+}
+
+/// Output format for headless forensic `plagiarism` reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum PlagiarismFormatArg {
+    #[default]
+    Html,
+    #[value(alias = "markdown")]
+    Md,
+    Json,
+    Csv,
+}
+
+/// Locale flag for localized forensic HTML & Markdown reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum LocaleArg {
+    #[value(alias = "zh-cn", alias = "zh_cn", alias = "cn")]
+    Zh,
+    #[default]
+    #[value(alias = "en-us", alias = "en_us")]
+    En,
+}
+
+impl From<LocaleArg> for Locale {
+    fn from(value: LocaleArg) -> Self {
+        match value {
+            LocaleArg::Zh => Self::ZhCn,
+            LocaleArg::En => Self::EnUs,
+        }
+    }
 }
 
 /// Diff algorithm CLI flag mapping to [`lc_core::DiffAlgorithmKind`].
@@ -186,9 +219,42 @@ pub struct ReportRequest {
     pub mode: ReportModeArg,
     pub algo: DiffAlgorithmKind,
     pub theme: ThemeId,
+    pub locale: Locale,
     pub context_lines: usize,
     pub title: Option<String>,
     pub key_columns: Vec<String>,
+}
+
+/// Scan workflow mode for the headless `plagiarism` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlagiarismScanMode {
+    /// Scan a suspect code snippet (file path or inline code) against one or more target roots.
+    Snippet {
+        snippet: String,
+        targets: Vec<PathBuf>,
+    },
+    /// Cross-project N×M comparison between left and right directories/files/archives.
+    BatchDirectories {
+        left: PathBuf,
+        right: PathBuf,
+    },
+    /// All-pairs N×N peer plagiarism matrix within one or more corpus roots.
+    PeerCorpus {
+        roots: Vec<PathBuf>,
+    },
+}
+
+/// Parsed request for headless `plagiarism`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlagiarismRequest {
+    pub mode: PlagiarismScanMode,
+    pub threshold: f64,
+    pub canonicalize_identifiers: bool,
+    pub enable_ast: bool,
+    pub format: PlagiarismFormatArg,
+    pub output: Option<PathBuf>,
+    pub theme: ThemeId,
+    pub locale: Locale,
 }
 
 /// Parsed request for `git-setup`.
@@ -292,6 +358,10 @@ enum RawSubcommand {
     GitDiff(RawGitDiffArgs),
     /// Generate a headless comparison report (HTML, Markdown, JSON, or Unified Patch).
     Report(RawReportArgs),
+    /// Run a headless forensic code plagiarism scan (snippet, batch N×M, or peer N×N).
+    Plagiarism(RawPlagiarismArgs),
+    /// Open interactive Android APK forensic comparison (`<left.apk> <right.apk>`).
+    Apk(RawApkArgs),
     /// Print or apply `git difftool` and `git mergetool` configuration for LovelyCompare.
     #[command(name = "git-setup")]
     GitSetup(RawGitSetupArgs),
@@ -372,6 +442,9 @@ struct RawReportArgs {
     /// Visual theme used for HTML report CSS tokens.
     #[arg(long = "theme", value_enum, default_value_t = ThemeArg::PrecisionLight)]
     theme: ThemeArg,
+    /// Report language for localized HTML/Markdown reports.
+    #[arg(long = "locale", value_enum, default_value_t = LocaleArg::En)]
+    locale: LocaleArg,
     /// Context lines around text diff hunks.
     #[arg(long = "context-lines", default_value_t = 3)]
     context_lines: usize,
@@ -381,6 +454,76 @@ struct RawReportArgs {
     /// Primary key column name(s) or 0-based indices for table comparisons.
     #[arg(long = "key-column")]
     key_columns: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RawPlagiarismArgs {
+    /// Suspect code snippet file path or inline raw source code (Snippet vs Corpus mode).
+    #[arg(long = "snippet", value_name = "PATH_OR_CODE")]
+    snippet: Option<String>,
+
+    /// One or more target directories, files, or ZIP archives to scan in Snippet mode.
+    #[arg(long = "target", value_name = "PATH", num_args = 1..)]
+    targets: Vec<PathBuf>,
+
+    /// One or more corpus directories, files, or ZIP archives for N×N peer plagiarism mode.
+    #[arg(long = "peer", value_name = "PATH", num_args = 1..)]
+    peer: Vec<PathBuf>,
+
+    /// Minimum similarity threshold in `0.0..=1.0` required to report a match.
+    #[arg(long = "threshold", default_value_t = 0.30)]
+    threshold: f64,
+
+    /// Disable rename-resistant identifier/string/number canonicalization.
+    #[arg(long = "no-canonical")]
+    no_canonical: bool,
+
+    /// Disable Tree-sitter AST structural similarity analysis.
+    #[arg(long = "no-ast")]
+    no_ast: bool,
+
+    /// Forensic report output format.
+    #[arg(short = 'f', long = "format", value_enum, default_value_t = PlagiarismFormatArg::Html)]
+    format: PlagiarismFormatArg,
+
+    /// Write forensic report to file instead of stdout.
+    #[arg(short = 'o', long = "output")]
+    output: Option<PathBuf>,
+
+    /// Visual theme for HTML forensic reports.
+    #[arg(long = "theme", value_enum, default_value_t = ThemeArg::PrecisionLight)]
+    theme: ThemeArg,
+
+    /// Report language (`zh` or `en`).
+    #[arg(long = "locale", value_enum, default_value_t = LocaleArg::En)]
+    locale: LocaleArg,
+
+    /// Positional paths for Batch N×M mode (`<left-dir-or-file> <right-dir-or-file>`).
+    #[arg(value_name = "PATHS")]
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RawApkArgs {
+    /// Left APK / AAB / XAPK package path.
+    left: String,
+    /// Right APK / AAB / XAPK package path.
+    right: String,
+    /// Custom title for the left pane.
+    #[arg(long = "left-title")]
+    left_title: Option<String>,
+    /// Custom title for the right pane.
+    #[arg(long = "right-title")]
+    right_title: Option<String>,
+    /// Open both panes read-only.
+    #[arg(long = "readonly")]
+    readonly: bool,
+    /// Open left pane read-only.
+    #[arg(long = "left-readonly")]
+    left_readonly: bool,
+    /// Open right pane read-only.
+    #[arg(long = "right-readonly")]
+    right_readonly: bool,
 }
 
 #[derive(Debug, Args)]
@@ -583,10 +726,27 @@ fn build_invocation(raw: RawCli) -> CliResult<CliInvocation> {
                 mode: r.mode,
                 algo: r.algo.into(),
                 theme: r.theme.into(),
+                locale: r.locale.into(),
                 context_lines: r.context_lines,
                 title: r.title,
                 key_columns: r.key_columns,
             }),
+            RawSubcommand::Plagiarism(p) => {
+                CliCommand::Plagiarism(resolve_plagiarism_request(p)?)
+            }
+            RawSubcommand::Apk(a) => {
+                let left = parse_uri(&a.left)?;
+                let right = parse_uri(&a.right)?;
+                CliCommand::LaunchGui(LaunchRequest::Compare {
+                    kind: SessionKind::ApkCompare,
+                    left,
+                    right,
+                    left_title: a.left_title,
+                    right_title: a.right_title,
+                    left_readonly: a.readonly || a.left_readonly,
+                    right_readonly: a.readonly || a.right_readonly,
+                })
+            }
             RawSubcommand::GitSetup(s) => CliCommand::GitSetup(GitSetupRequest {
                 global: s.global,
                 apply: s.apply,
@@ -723,6 +883,70 @@ pub(crate) fn parse_uri(raw: &str) -> CliResult<VfsUri> {
     VfsUri::parse(raw).map_err(|err| CliError::InvalidUri {
         input: raw.to_string(),
         reason: err.to_string(),
+    })
+}
+
+fn resolve_plagiarism_request(raw: RawPlagiarismArgs) -> CliResult<PlagiarismRequest> {
+    if !raw.threshold.is_finite() || !(0.0..=1.0).contains(&raw.threshold) {
+        return Err(CliError::Usage(format!(
+            "invalid --threshold '{}': expected a number between 0.0 and 1.0",
+            raw.threshold
+        )));
+    }
+
+    let mode = if let Some(snippet) = raw.snippet {
+        if !raw.peer.is_empty() {
+            return Err(CliError::Usage(
+                "--snippet cannot be combined with --peer".into(),
+            ));
+        }
+        let mut targets = raw.targets;
+        targets.extend(raw.paths);
+        if targets.is_empty() {
+            return Err(CliError::Usage(
+                "snippet mode requires at least one --target <dir-or-zip>".into(),
+            ));
+        }
+        PlagiarismScanMode::Snippet { snippet, targets }
+    } else if !raw.peer.is_empty() {
+        if !raw.targets.is_empty() {
+            return Err(CliError::Usage(
+                "--peer cannot be combined with --target".into(),
+            ));
+        }
+        let mut roots = raw.peer;
+        roots.extend(raw.paths);
+        PlagiarismScanMode::PeerCorpus { roots }
+    } else {
+        if !raw.targets.is_empty() {
+            return Err(CliError::Usage(
+                "--target requires --snippet <path-or-raw-code>".into(),
+            ));
+        }
+        if raw.paths.len() != 2 {
+            return Err(CliError::Usage(
+                "plagiarism batch mode expects exactly two paths (<left-dir-or-file> <right-dir-or-file>), or use --snippet / --peer".into(),
+            ));
+        }
+        let mut iter = raw.paths.into_iter();
+        let left = iter.next().ok_or_else(|| {
+            CliError::Usage("missing left path for plagiarism batch comparison".into())
+        })?;
+        let right = iter.next().ok_or_else(|| {
+            CliError::Usage("missing right path for plagiarism batch comparison".into())
+        })?;
+        PlagiarismScanMode::BatchDirectories { left, right }
+    };
+
+    Ok(PlagiarismRequest {
+        mode,
+        threshold: raw.threshold,
+        canonicalize_identifiers: !raw.no_canonical,
+        enable_ast: !raw.no_ast,
+        format: raw.format,
+        output: raw.output,
+        theme: raw.theme.into(),
+        locale: raw.locale.into(),
     })
 }
 

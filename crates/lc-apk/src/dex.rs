@@ -1,0 +1,1417 @@
+//! Pure-Rust Multi-DEX (`classes*.dex`) structural parser, Dalvik opcode fingerprint extractor,
+//! forensic similarity comparator (String-Pool Jaccard + Opcode Multiset Jaccard), and DEX 035
+//! binary builder for tests and interactive demos.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+use sha1::Digest as _;
+
+use crate::{ApkError, ApkResult};
+
+const ENDIAN_CONSTANT: u32 = 0x1234_5678;
+const REVERSE_ENDIAN_CONSTANT: u32 = 0x7856_3412;
+const NO_INDEX: u32 = 0xFFFF_FFFF;
+
+/// Parsed header and structural counts of a single `classes*.dex` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexFileSummary {
+    pub file_name: String,
+    pub version: String,
+    pub file_size: u32,
+    pub checksum: u32,
+    pub checksum_valid: bool,
+    pub sha1_signature: String,
+    pub signature_valid: bool,
+    pub string_count: usize,
+    pub type_count: usize,
+    pub proto_count: usize,
+    pub field_count: usize,
+    pub method_count: usize,
+    pub class_count: usize,
+}
+
+/// Structural information about a Dalvik field declared on a class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexFieldInfo {
+    pub name: String,
+    pub field_type: String,
+    pub access_flags: u32,
+    pub is_static: bool,
+}
+
+/// Structural information and bytecode fingerprints for a Dalvik method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexMethodInfo {
+    pub name: String,
+    /// Human-readable signature, e.g. `(java.lang.String, int) -> boolean`.
+    pub signature: String,
+    pub access_flags: u32,
+    pub is_direct: bool,
+    pub registers_size: u16,
+    /// Number of 16-bit Dalvik code units (`code_item.insns_size`), `0` for abstract/native.
+    pub insns_size: u32,
+    /// BLAKE3 hex digest of the raw Dalvik `insns` bytes (exact method modification detection).
+    pub bytecode_hash: Option<String>,
+    /// BLAKE3 hex digest of the extracted Dalvik instruction opcode stream (obfuscation-resistant).
+    pub opcode_hash: Option<String>,
+}
+
+impl DexMethodInfo {
+    /// Canonical key uniquely identifying a method within its declaring class (`name + signature`).
+    pub fn key(&self) -> String {
+        format!("{}{}", self.name, self.signature)
+    }
+}
+
+/// Structural information about a Dalvik class parsed from a DEX `class_def_item`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexClassInfo {
+    pub name: String,
+    pub descriptor: String,
+    pub superclass: Option<String>,
+    pub interfaces: Vec<String>,
+    pub source_file: Option<String>,
+    pub access_flags: u32,
+    pub dex_file: String,
+    pub fields: Vec<DexFieldInfo>,
+    pub methods: Vec<DexMethodInfo>,
+}
+
+/// Aggregated multi-DEX structural summary across all `classes*.dex` files in an APK.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexSummary {
+    pub dex_files: Vec<DexFileSummary>,
+    pub dex_count: usize,
+    pub total_classes: usize,
+    pub total_methods: usize,
+    pub total_fields: usize,
+    pub total_strings: usize,
+    pub classes: BTreeMap<String, DexClassInfo>,
+    /// Deterministic bounded sample of interesting strings from DEX string pools for UI inspection.
+    pub string_pool_sample: Vec<String>,
+    /// Compact 64-bit truncated BLAKE3 hashes of all unique non-empty strings across all DEX files.
+    pub unique_string_hashes: BTreeSet<u64>,
+    /// Multiset of method opcode BLAKE3 fingerprints (`opcode_hash -> occurrence count`).
+    pub opcode_fingerprint_counts: BTreeMap<String, u32>,
+}
+
+/// Method-level modification details within a modified DEX class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexMethodModification {
+    pub method_key: String,
+    pub left_insns_size: u32,
+    pub right_insns_size: u32,
+    pub bytecode_changed: bool,
+    pub opcode_changed: bool,
+    pub access_flags_changed: bool,
+}
+
+/// Per-class delta between left and right DEX aggregations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexClassDiff {
+    pub class_name: String,
+    pub superclass_changed: bool,
+    pub left_superclass: Option<String>,
+    pub right_superclass: Option<String>,
+    pub added_methods: Vec<String>,
+    pub removed_methods: Vec<String>,
+    pub modified_methods: Vec<DexMethodModification>,
+    pub added_fields: Vec<String>,
+    pub removed_fields: Vec<String>,
+}
+
+/// Forensic DEX comparison summary including structural deltas and repackaging similarity scores.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DexDiff {
+    pub left_dex_count: usize,
+    pub right_dex_count: usize,
+    pub left_class_count: usize,
+    pub right_class_count: usize,
+    pub left_method_count: usize,
+    pub right_method_count: usize,
+    pub left_field_count: usize,
+    pub right_field_count: usize,
+    pub left_string_count: usize,
+    pub right_string_count: usize,
+    pub added_classes: Vec<String>,
+    pub removed_classes: Vec<String>,
+    pub modified_classes: Vec<DexClassDiff>,
+    pub unchanged_class_count: usize,
+    pub added_methods_total: usize,
+    pub removed_methods_total: usize,
+    pub modified_methods_total: usize,
+    /// Composite forensic DEX similarity in `[0.0, 1.0]`.
+    pub dex_similarity: f64,
+    /// DEX unique string-pool Jaccard similarity in `[0.0, 1.0]`.
+    pub string_similarity: f64,
+    /// Obfuscation-resistant Dalvik opcode fingerprint multiset Jaccard similarity in `[0.0, 1.0]`.
+    pub opcode_similarity: f64,
+    /// Class-name Jaccard similarity in `[0.0, 1.0]`.
+    pub class_similarity: f64,
+}
+
+/// Internal parsed result for a single DEX file before multi-DEX aggregation.
+#[derive(Debug, Clone)]
+pub struct ParsedDexFile {
+    pub summary: DexFileSummary,
+    pub classes: Vec<DexClassInfo>,
+    pub strings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DexEndian {
+    Little,
+    Big,
+}
+
+impl DexEndian {
+    fn read_u16(self, buf: &[u8], off: usize) -> ApkResult<u16> {
+        let s = buf
+            .get(off..off + 2)
+            .ok_or_else(|| ApkError::InvalidDex(format!("EOF reading u16 at 0x{off:x}")))?;
+        Ok(match self {
+            Self::Little => u16::from_le_bytes([s[0], s[1]]),
+            Self::Big => u16::from_be_bytes([s[0], s[1]]),
+        })
+    }
+
+    fn read_u32(self, buf: &[u8], off: usize) -> ApkResult<u32> {
+        let s = buf
+            .get(off..off + 4)
+            .ok_or_else(|| ApkError::InvalidDex(format!("EOF reading u32 at 0x{off:x}")))?;
+        Ok(match self {
+            Self::Little => u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            Self::Big => u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+        })
+    }
+}
+
+/// Convert a Dalvik/JVM type descriptor into a human-readable type name.
+///
+/// Examples:
+/// - `Lcom/foo/Bar;` -> `com.foo.Bar`
+/// - `[I` -> `int[]`
+/// - `[[Ljava/lang/String;` -> `java.lang.String[][]`
+/// - `V` -> `void`
+pub fn format_dex_descriptor(desc: &str) -> String {
+    let bytes = desc.as_bytes();
+    let mut dims = 0usize;
+    while dims < bytes.len() && bytes[dims] == b'[' {
+        dims += 1;
+    }
+    let rest = &desc[dims..];
+    let base = if let Some(inner) = rest.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+        inner.replace('/', ".")
+    } else {
+        match rest {
+            "V" => "void".to_string(),
+            "Z" => "boolean".to_string(),
+            "B" => "byte".to_string(),
+            "S" => "short".to_string(),
+            "C" => "char".to_string(),
+            "I" => "int".to_string(),
+            "J" => "long".to_string(),
+            "F" => "float".to_string(),
+            "D" => "double".to_string(),
+            other => other.to_string(),
+        }
+    };
+    if dims == 0 {
+        base
+    } else {
+        let mut out = String::with_capacity(base.len() + dims * 2);
+        out.push_str(&base);
+        for _ in 0..dims {
+            out.push_str("[]");
+        }
+        out
+    }
+}
+
+/// Parse a single DEX binary (`dex\n035\0` .. `dex\n041\0`).
+pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<ParsedDexFile> {
+    let file_name = file_name.into();
+    if bytes.len() < 112 {
+        return Err(ApkError::InvalidDex(format!(
+            "{file_name}: DEX file too short ({} bytes, minimum 112)",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != b"dex\n" || bytes[7] != 0 {
+        return Err(ApkError::InvalidDex(format!(
+            "{file_name}: invalid DEX magic header"
+        )));
+    }
+    let version = std::str::from_utf8(&bytes[4..7])
+        .map_err(|_| ApkError::InvalidDex(format!("{file_name}: non-UTF8 DEX version")))?
+        .to_string();
+    let ver_num: u32 = version.parse().map_err(|_| {
+        ApkError::InvalidDex(format!("{file_name}: invalid DEX version '{version}'"))
+    })?;
+    if !(35..=41).contains(&ver_num) {
+        return Err(ApkError::InvalidDex(format!(
+            "{file_name}: unsupported DEX version '{version}' (supported: 035..=041)"
+        )));
+    }
+
+    let raw_endian = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+    let endian = match raw_endian {
+        ENDIAN_CONSTANT => DexEndian::Little,
+        REVERSE_ENDIAN_CONSTANT => DexEndian::Big,
+        other => {
+            return Err(ApkError::InvalidDex(format!(
+                "{file_name}: unsupported DEX endian_tag 0x{other:08x}"
+            )));
+        }
+    };
+
+    let checksum = endian.read_u32(bytes, 8)?;
+    let computed_adler = adler32(&bytes[12..]);
+    let checksum_valid = checksum == computed_adler;
+
+    let stored_sha1 = &bytes[12..32];
+    let computed_sha1 = sha1::Sha1::digest(&bytes[32..]);
+    let signature_valid = stored_sha1 == computed_sha1.as_slice();
+    let sha1_signature = to_lower_hex(stored_sha1);
+
+    let file_size = endian.read_u32(bytes, 32)?;
+    let string_ids_size = endian.read_u32(bytes, 56)? as usize;
+    let string_ids_off = endian.read_u32(bytes, 60)? as usize;
+    let type_ids_size = endian.read_u32(bytes, 64)? as usize;
+    let type_ids_off = endian.read_u32(bytes, 68)? as usize;
+    let proto_ids_size = endian.read_u32(bytes, 72)? as usize;
+    let proto_ids_off = endian.read_u32(bytes, 76)? as usize;
+    let field_ids_size = endian.read_u32(bytes, 80)? as usize;
+    let field_ids_off = endian.read_u32(bytes, 84)? as usize;
+    let method_ids_size = endian.read_u32(bytes, 88)? as usize;
+    let method_ids_off = endian.read_u32(bytes, 92)? as usize;
+    let class_defs_size = endian.read_u32(bytes, 96)? as usize;
+    let class_defs_off = endian.read_u32(bytes, 100)? as usize;
+
+    // 1. Decode string_ids (MUTF-8)
+    let mut strings = Vec::with_capacity(string_ids_size.min(131_072));
+    for i in 0..string_ids_size {
+        let entry_off = checked_table_off(string_ids_off, i, 4, bytes.len(), "string_ids")?;
+        let str_data_off = endian.read_u32(bytes, entry_off)? as usize;
+        if str_data_off >= bytes.len() {
+            strings.push(String::new());
+            continue;
+        }
+        strings.push(decode_mutf8_string_data(bytes, str_data_off)?);
+    }
+
+    // 2. Decode type_ids (raw descriptor strings)
+    let mut type_descriptors = Vec::with_capacity(type_ids_size.min(65_536));
+    for i in 0..type_ids_size {
+        let entry_off = checked_table_off(type_ids_off, i, 4, bytes.len(), "type_ids")?;
+        let desc_idx = endian.read_u32(bytes, entry_off)? as usize;
+        let desc = strings.get(desc_idx).cloned().unwrap_or_default();
+        type_descriptors.push(desc);
+    }
+
+    // 3. Decode proto_ids
+    let mut protos = Vec::with_capacity(proto_ids_size.min(65_536));
+    for i in 0..proto_ids_size {
+        let entry_off = checked_table_off(proto_ids_off, i, 12, bytes.len(), "proto_ids")?;
+        let return_type_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
+        let params_off = endian.read_u32(bytes, entry_off + 8)? as usize;
+        let return_type = type_descriptors
+            .get(return_type_idx)
+            .map(|d| format_dex_descriptor(d))
+            .unwrap_or_else(|| "void".to_string());
+        let params = if params_off == 0 {
+            Vec::new()
+        } else {
+            read_type_list(bytes, params_off, endian, &type_descriptors)?
+        };
+        protos.push(format!("({}) -> {}", params.join(", "), return_type));
+    }
+
+    // 4. Decode field_ids
+    struct RawField {
+        type_name: String,
+        name: String,
+    }
+    let mut fields_table = Vec::with_capacity(field_ids_size.min(65_536));
+    for i in 0..field_ids_size {
+        let entry_off = checked_table_off(field_ids_off, i, 8, bytes.len(), "field_ids")?;
+        let type_idx = endian.read_u16(bytes, entry_off + 2)? as usize;
+        let name_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
+        let type_name = type_descriptors
+            .get(type_idx)
+            .map(|d| format_dex_descriptor(d))
+            .unwrap_or_else(|| "?".to_string());
+        let name = strings.get(name_idx).cloned().unwrap_or_default();
+        fields_table.push(RawField { type_name, name });
+    }
+
+    // 5. Decode method_ids
+    struct RawMethod {
+        signature: String,
+        name: String,
+    }
+    let mut methods_table = Vec::with_capacity(method_ids_size.min(131_072));
+    for i in 0..method_ids_size {
+        let entry_off = checked_table_off(method_ids_off, i, 8, bytes.len(), "method_ids")?;
+        let proto_idx = endian.read_u16(bytes, entry_off + 2)? as usize;
+        let name_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
+        let signature = protos
+            .get(proto_idx)
+            .cloned()
+            .unwrap_or_else(|| "() -> void".to_string());
+        let name = strings.get(name_idx).cloned().unwrap_or_default();
+        methods_table.push(RawMethod { signature, name });
+    }
+
+    // 6. Decode class_defs + class_data_item + code_item
+    let mut classes = Vec::with_capacity(class_defs_size.min(65_536));
+    for i in 0..class_defs_size {
+        let entry_off = checked_table_off(class_defs_off, i, 32, bytes.len(), "class_defs")?;
+        let class_idx = endian.read_u32(bytes, entry_off)? as usize;
+        let access_flags = endian.read_u32(bytes, entry_off + 4)?;
+        let superclass_idx = endian.read_u32(bytes, entry_off + 8)?;
+        let interfaces_off = endian.read_u32(bytes, entry_off + 12)? as usize;
+        let source_file_idx = endian.read_u32(bytes, entry_off + 16)?;
+        let class_data_off = endian.read_u32(bytes, entry_off + 24)? as usize;
+
+        let descriptor = type_descriptors
+            .get(class_idx)
+            .cloned()
+            .unwrap_or_default();
+        let name = format_dex_descriptor(&descriptor);
+        let superclass = if superclass_idx == NO_INDEX {
+            None
+        } else {
+            type_descriptors
+                .get(superclass_idx as usize)
+                .map(|d| format_dex_descriptor(d))
+        };
+        let interfaces = if interfaces_off == 0 {
+            Vec::new()
+        } else {
+            read_type_list(bytes, interfaces_off, endian, &type_descriptors)?
+        };
+        let source_file = if source_file_idx == NO_INDEX {
+            None
+        } else {
+            strings.get(source_file_idx as usize).cloned()
+        };
+
+        let mut class_fields = Vec::new();
+        let mut class_methods = Vec::new();
+
+        if class_data_off != 0 && class_data_off < bytes.len() {
+            let mut cursor = class_data_off;
+            let static_fields_size = read_uleb128(bytes, &mut cursor)? as usize;
+            let instance_fields_size = read_uleb128(bytes, &mut cursor)? as usize;
+            let direct_methods_size = read_uleb128(bytes, &mut cursor)? as usize;
+            let virtual_methods_size = read_uleb128(bytes, &mut cursor)? as usize;
+
+            let mut field_idx = 0u32;
+            for _ in 0..static_fields_size {
+                let diff = read_uleb128(bytes, &mut cursor)?;
+                let f_flags = read_uleb128(bytes, &mut cursor)?;
+                field_idx = field_idx.wrapping_add(diff);
+                if let Some(rf) = fields_table.get(field_idx as usize) {
+                    class_fields.push(DexFieldInfo {
+                        name: rf.name.clone(),
+                        field_type: rf.type_name.clone(),
+                        access_flags: f_flags,
+                        is_static: true,
+                    });
+                }
+            }
+
+            field_idx = 0;
+            for _ in 0..instance_fields_size {
+                let diff = read_uleb128(bytes, &mut cursor)?;
+                let f_flags = read_uleb128(bytes, &mut cursor)?;
+                field_idx = field_idx.wrapping_add(diff);
+                if let Some(rf) = fields_table.get(field_idx as usize) {
+                    class_fields.push(DexFieldInfo {
+                        name: rf.name.clone(),
+                        field_type: rf.type_name.clone(),
+                        access_flags: f_flags,
+                        is_static: false,
+                    });
+                }
+            }
+
+            for (count, is_direct) in [
+                (direct_methods_size, true),
+                (virtual_methods_size, false),
+            ] {
+                let mut method_idx = 0u32;
+                for _ in 0..count {
+                    let diff = read_uleb128(bytes, &mut cursor)?;
+                    let m_flags = read_uleb128(bytes, &mut cursor)?;
+                    let code_off = read_uleb128(bytes, &mut cursor)? as usize;
+                    method_idx = method_idx.wrapping_add(diff);
+
+                    let (registers_size, insns_size, bytecode_hash, opcode_hash) =
+                        if code_off != 0 && code_off + 16 <= bytes.len() {
+                            parse_code_item(bytes, code_off, endian)?
+                        } else {
+                            (0, 0, None, None)
+                        };
+
+                    if let Some(rm) = methods_table.get(method_idx as usize) {
+                        class_methods.push(DexMethodInfo {
+                            name: rm.name.clone(),
+                            signature: rm.signature.clone(),
+                            access_flags: m_flags,
+                            is_direct,
+                            registers_size,
+                            insns_size,
+                            bytecode_hash,
+                            opcode_hash,
+                        });
+                    }
+                }
+            }
+        }
+
+        classes.push(DexClassInfo {
+            name,
+            descriptor,
+            superclass,
+            interfaces,
+            source_file,
+            access_flags,
+            dex_file: file_name.clone(),
+            fields: class_fields,
+            methods: class_methods,
+        });
+    }
+
+    let summary = DexFileSummary {
+        file_name,
+        version,
+        file_size,
+        checksum,
+        checksum_valid,
+        sha1_signature,
+        signature_valid,
+        string_count: string_ids_size,
+        type_count: type_ids_size,
+        proto_count: proto_ids_size,
+        field_count: field_ids_size,
+        method_count: method_ids_size,
+        class_count: class_defs_size,
+    };
+
+    Ok(ParsedDexFile {
+        summary,
+        classes,
+        strings,
+    })
+}
+
+/// Aggregate multiple parsed DEX files (`classes.dex`, `classes2.dex`, ...) into one [`DexSummary`].
+pub fn aggregate_dex_files(parsed_files: Vec<ParsedDexFile>) -> DexSummary {
+    let mut summary = DexSummary::default();
+    let mut sample_seen = BTreeSet::new();
+
+    for dex in parsed_files {
+        summary.total_strings += dex.summary.string_count;
+        summary.total_fields += dex.summary.field_count;
+        summary.dex_files.push(dex.summary);
+
+        for s in dex.strings {
+            if s.is_empty() {
+                continue;
+            }
+            summary.unique_string_hashes.insert(hash_string_64(&s));
+            if summary.string_pool_sample.len() < 256
+                && s.len() >= 4
+                && s.len() <= 160
+                && !s.starts_with('L')
+                && !s.starts_with('[')
+                && sample_seen.insert(s.clone())
+            {
+                summary.string_pool_sample.push(s);
+            }
+        }
+
+        for cls in dex.classes {
+            for m in &cls.methods {
+                if let Some(ref op_hash) = m.opcode_hash {
+                    *summary
+                        .opcode_fingerprint_counts
+                        .entry(op_hash.clone())
+                        .or_insert(0) += 1;
+                }
+            }
+            summary.total_methods += cls.methods.len();
+            summary.classes.insert(cls.name.clone(), cls);
+        }
+    }
+
+    summary.dex_count = summary.dex_files.len();
+    summary.total_classes = summary.classes.len();
+    summary
+}
+
+/// Compare two aggregated [`DexSummary`] trees and compute structural deltas + similarity metrics.
+pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
+    let mut added_classes = Vec::new();
+    let mut removed_classes = Vec::new();
+    let mut modified_classes = Vec::new();
+    let mut unchanged_class_count = 0usize;
+
+    let mut added_methods_total = 0usize;
+    let mut removed_methods_total = 0usize;
+    let mut modified_methods_total = 0usize;
+
+    let mut all_class_names: BTreeSet<&str> = BTreeSet::new();
+    for k in left.classes.keys() {
+        all_class_names.insert(k.as_str());
+    }
+    for k in right.classes.keys() {
+        all_class_names.insert(k.as_str());
+    }
+
+    for class_name in all_class_names {
+        match (left.classes.get(class_name), right.classes.get(class_name)) {
+            (None, Some(r_cls)) => {
+                added_classes.push(class_name.to_string());
+                added_methods_total += r_cls.methods.len();
+            }
+            (Some(l_cls), None) => {
+                removed_classes.push(class_name.to_string());
+                removed_methods_total += l_cls.methods.len();
+            }
+            (Some(l_cls), Some(r_cls)) => {
+                let l_methods: BTreeMap<String, &DexMethodInfo> =
+                    l_cls.methods.iter().map(|m| (m.key(), m)).collect();
+                let r_methods: BTreeMap<String, &DexMethodInfo> =
+                    r_cls.methods.iter().map(|m| (m.key(), m)).collect();
+
+                let mut added_m = Vec::new();
+                let mut removed_m = Vec::new();
+                let mut modified_m = Vec::new();
+
+                for (k, rm) in &r_methods {
+                    match l_methods.get(k) {
+                        None => added_m.push(k.clone()),
+                        Some(lm) => {
+                            let bytecode_changed = lm.bytecode_hash != rm.bytecode_hash
+                                || lm.insns_size != rm.insns_size;
+                            let opcode_changed = lm.opcode_hash != rm.opcode_hash;
+                            let access_flags_changed = lm.access_flags != rm.access_flags;
+                            if bytecode_changed || opcode_changed || access_flags_changed {
+                                modified_m.push(DexMethodModification {
+                                    method_key: k.clone(),
+                                    left_insns_size: lm.insns_size,
+                                    right_insns_size: rm.insns_size,
+                                    bytecode_changed,
+                                    opcode_changed,
+                                    access_flags_changed,
+                                });
+                            }
+                        }
+                    }
+                }
+                for k in l_methods.keys() {
+                    if !r_methods.contains_key(k) {
+                        removed_m.push(k.clone());
+                    }
+                }
+
+                let l_fields: BTreeSet<String> = l_cls
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.field_type))
+                    .collect();
+                let r_fields: BTreeSet<String> = r_cls
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.field_type))
+                    .collect();
+
+                let added_f: Vec<String> = r_fields.difference(&l_fields).cloned().collect();
+                let removed_f: Vec<String> = l_fields.difference(&r_fields).cloned().collect();
+                let superclass_changed = l_cls.superclass != r_cls.superclass;
+
+                if added_m.is_empty()
+                    && removed_m.is_empty()
+                    && modified_m.is_empty()
+                    && added_f.is_empty()
+                    && removed_f.is_empty()
+                    && !superclass_changed
+                {
+                    unchanged_class_count += 1;
+                } else {
+                    added_methods_total += added_m.len();
+                    removed_methods_total += removed_m.len();
+                    modified_methods_total += modified_m.len();
+                    modified_classes.push(DexClassDiff {
+                        class_name: class_name.to_string(),
+                        superclass_changed,
+                        left_superclass: l_cls.superclass.clone(),
+                        right_superclass: r_cls.superclass.clone(),
+                        added_methods: added_m,
+                        removed_methods: removed_m,
+                        modified_methods: modified_m,
+                        added_fields: added_f,
+                        removed_fields: removed_f,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    let string_similarity = jaccard_u64_sets(&left.unique_string_hashes, &right.unique_string_hashes);
+    let opcode_similarity = multiset_jaccard(
+        &left.opcode_fingerprint_counts,
+        &right.opcode_fingerprint_counts,
+    );
+    let class_similarity = jaccard_key_sets(&left.classes, &right.classes);
+
+    let has_opcodes =
+        !left.opcode_fingerprint_counts.is_empty() || !right.opcode_fingerprint_counts.is_empty();
+    let dex_similarity = if has_opcodes {
+        0.50 * opcode_similarity + 0.30 * string_similarity + 0.20 * class_similarity
+    } else {
+        0.60 * string_similarity + 0.40 * class_similarity
+    };
+
+    DexDiff {
+        left_dex_count: left.dex_count,
+        right_dex_count: right.dex_count,
+        left_class_count: left.total_classes,
+        right_class_count: right.total_classes,
+        left_method_count: left.total_methods,
+        right_method_count: right.total_methods,
+        left_field_count: left.total_fields,
+        right_field_count: right.total_fields,
+        left_string_count: left.total_strings,
+        right_string_count: right.total_strings,
+        added_classes,
+        removed_classes,
+        modified_classes,
+        unchanged_class_count,
+        added_methods_total,
+        removed_methods_total,
+        modified_methods_total,
+        dex_similarity,
+        string_similarity,
+        opcode_similarity,
+        class_similarity,
+    }
+}
+
+fn parse_code_item(
+    bytes: &[u8],
+    code_off: usize,
+    endian: DexEndian,
+) -> ApkResult<(u16, u32, Option<String>, Option<String>)> {
+    let registers_size = endian.read_u16(bytes, code_off)?;
+    let insns_size = endian.read_u32(bytes, code_off + 12)?;
+    if insns_size == 0 {
+        return Ok((registers_size, 0, None, None));
+    }
+    let insns_start = code_off + 16;
+    let byte_len = (insns_size as usize)
+        .checked_mul(2)
+        .ok_or_else(|| ApkError::InvalidDex("code_item insns_size overflow".into()))?;
+    let insns_end = insns_start
+        .checked_add(byte_len)
+        .ok_or_else(|| ApkError::InvalidDex("code_item insns end overflow".into()))?;
+    if insns_end > bytes.len() {
+        return Err(ApkError::InvalidDex(format!(
+            "code_item at 0x{code_off:x} truncated (need {insns_end}, file len {})",
+            bytes.len()
+        )));
+    }
+    let raw_insns = &bytes[insns_start..insns_end];
+    let bytecode_hash = blake3::hash(raw_insns).to_hex().to_string();
+
+    let opcodes = extract_dalvik_opcodes(raw_insns, endian);
+    let opcode_hash = blake3::hash(&opcodes).to_hex().to_string();
+
+    Ok((
+        registers_size,
+        insns_size,
+        Some(bytecode_hash),
+        Some(opcode_hash),
+    ))
+}
+
+/// Walk a Dalvik instruction stream (`insns` bytes) and extract the canonical sequence of Dalvik
+/// opcode bytes while skipping operands and inline switch/array payload tables.
+fn extract_dalvik_opcodes(raw_insns: &[u8], endian: DexEndian) -> Vec<u8> {
+    let unit_count = raw_insns.len() / 2;
+    let mut opcodes = Vec::with_capacity(unit_count / 2 + 1);
+    let mut idx = 0usize;
+
+    let read_unit = |i: usize| -> u16 {
+        let b0 = raw_insns[i * 2];
+        let b1 = raw_insns[i * 2 + 1];
+        match endian {
+            DexEndian::Little => u16::from_le_bytes([b0, b1]),
+            DexEndian::Big => u16::from_be_bytes([b0, b1]),
+        }
+    };
+
+    while idx < unit_count {
+        let unit = read_unit(idx);
+        let op = (unit & 0x00FF) as u8;
+
+        // Handle Dalvik pseudo-instruction payload tables encoded with low byte 0x00.
+        if op == 0x00 {
+            match unit {
+                0x0100 => {
+                    // packed-switch-payload: 4 + size * 2 code units
+                    if idx + 1 < unit_count {
+                        let size = read_unit(idx + 1) as usize;
+                        idx += 4usize.saturating_add(size.saturating_mul(2)).max(1);
+                        continue;
+                    }
+                }
+                0x0200 => {
+                    // sparse-switch-payload: 2 + size * 4 code units
+                    if idx + 1 < unit_count {
+                        let size = read_unit(idx + 1) as usize;
+                        idx += 2usize.saturating_add(size.saturating_mul(4)).max(1);
+                        continue;
+                    }
+                }
+                0x0300 => {
+                    // fill-array-data-payload: 4 + ceil(size * element_width / 2) code units
+                    if idx + 3 < unit_count {
+                        let elem_width = read_unit(idx + 1) as usize;
+                        let count =
+                            (read_unit(idx + 2) as usize) | ((read_unit(idx + 3) as usize) << 16);
+                        let payload_units =
+                            elem_width.saturating_mul(count).saturating_add(1) / 2;
+                        idx += 4usize.saturating_add(payload_units).max(1);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        opcodes.push(op);
+        let step = dalvik_instruction_width_units(op);
+        idx = idx.saturating_add(step);
+    }
+
+    opcodes
+}
+
+/// Dalvik bytecode instruction width in 16-bit code units for all standard opcodes `0x00..=0xFF`.
+const fn dalvik_instruction_width_units(op: u8) -> usize {
+    match op {
+        // 1-unit (10x, 12x, 11n, 11x, 10t)
+        0x00 | 0x01 | 0x04 | 0x07 | 0x0A..=0x12 | 0x1D | 0x1E | 0x21 | 0x27 | 0x28
+        | 0x3E..=0x43 | 0x73 | 0x79 | 0x7A | 0x7B..=0x8F | 0xB0..=0xCF | 0xE3..=0xF9 => 1,
+        // 2-unit (22x, 21t, 21s, 21h, 21c, 23x, 22b, 22t, 22s, 22c, 20t)
+        0x02 | 0x05 | 0x08 | 0x13 | 0x15 | 0x16 | 0x19 | 0x1A | 0x1C | 0x1F | 0x20 | 0x22
+        | 0x23 | 0x29 | 0x2D..=0x3D | 0x44..=0x6D | 0x90..=0xAF | 0xD0..=0xE2 | 0xFE | 0xFF => 2,
+        // 3-unit (32x, 31i, 31t, 31c, 35c, 3rc, 30t)
+        0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1B | 0x24..=0x26 | 0x2A..=0x2C | 0x6E..=0x72
+        | 0x74..=0x78 | 0xFC | 0xFD => 3,
+        // 4-unit (45cc, 4rcc invoke-polymorphic)
+        0xFA | 0xFB => 4,
+        // 5-unit (51l const-wide)
+        0x18 => 5,
+    }
+}
+
+fn read_type_list(
+    bytes: &[u8],
+    offset: usize,
+    endian: DexEndian,
+    type_descriptors: &[String],
+) -> ApkResult<Vec<String>> {
+    if offset + 4 > bytes.len() {
+        return Ok(Vec::new());
+    }
+    let count = endian.read_u32(bytes, offset)? as usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for i in 0..count {
+        let Some(pos) = offset.checked_add(4).and_then(|base| base.checked_add(i * 2)) else {
+            break;
+        };
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let type_idx = endian.read_u16(bytes, pos)? as usize;
+        if let Some(desc) = type_descriptors.get(type_idx) {
+            out.push(format_dex_descriptor(desc));
+        }
+    }
+    Ok(out)
+}
+
+fn checked_table_off(
+    table_off: usize,
+    index: usize,
+    elem_size: usize,
+    file_len: usize,
+    table_name: &str,
+) -> ApkResult<usize> {
+    let off = index
+        .checked_mul(elem_size)
+        .and_then(|d| table_off.checked_add(d))
+        .ok_or_else(|| ApkError::InvalidDex(format!("{table_name} offset overflow")))?;
+    let end = off
+        .checked_add(elem_size)
+        .ok_or_else(|| ApkError::InvalidDex(format!("{table_name} entry end overflow")))?;
+    if end > file_len {
+        return Err(ApkError::InvalidDex(format!(
+            "{table_name}[{index}] exceeds DEX file length ({end} > {file_len})"
+        )));
+    }
+    Ok(off)
+}
+
+fn read_uleb128(bytes: &[u8], cursor: &mut usize) -> ApkResult<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let b = *bytes
+            .get(*cursor)
+            .ok_or_else(|| ApkError::InvalidDex(format!("EOF reading ULEB128 at {}", *cursor)))?;
+        *cursor += 1;
+        result |= u32::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    Err(ApkError::InvalidDex("ULEB128 exceeded 5 bytes".into()))
+}
+
+fn decode_mutf8_string_data(bytes: &[u8], start: usize) -> ApkResult<String> {
+    let mut pos = start;
+    let utf16_len = read_uleb128(bytes, &mut pos)? as usize;
+    let mut units = Vec::with_capacity(utf16_len.min(65_536));
+
+    while pos < bytes.len() {
+        let a = bytes[pos];
+        if a == 0 {
+            break;
+        }
+        pos += 1;
+        if a < 0x80 {
+            units.push(u16::from(a));
+        } else if (a & 0xE0) == 0xC0 {
+            if pos >= bytes.len() {
+                break;
+            }
+            let b = bytes[pos];
+            pos += 1;
+            let code_unit = (u16::from(a & 0x1F) << 6) | u16::from(b & 0x3F);
+            units.push(code_unit);
+        } else if (a & 0xF0) == 0xE0 {
+            if pos + 1 >= bytes.len() {
+                break;
+            }
+            let b = bytes[pos];
+            let c = bytes[pos + 1];
+            pos += 2;
+            let code_unit = (u16::from(a & 0x0F) << 12)
+                | (u16::from(b & 0x3F) << 6)
+                | u16::from(c & 0x3F);
+            units.push(code_unit);
+        } else {
+            // Defensive replacement for non-MUTF8 byte sequences.
+            units.push(0xFFFD);
+        }
+    }
+
+    Ok(String::from_utf16_lossy(&units))
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + u32::from(byte)) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+fn to_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hash_string_64(s: &str) -> u64 {
+    let h = blake3::hash(s.as_bytes());
+    let b = h.as_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+fn jaccard_u64_sets(a: &BTreeSet<u64>, b: &BTreeSet<u64>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        1.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn jaccard_key_sets<V>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let inter = a.keys().filter(|k| b.contains_key(*k)).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        1.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn multiset_jaccard(a: &BTreeMap<String, u32>, b: &BTreeMap<String, u32>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let mut inter: u64 = 0;
+    let mut union: u64 = 0;
+    for (k, &ca) in a {
+        let cb = b.get(k).copied().unwrap_or(0);
+        inter += u64::from(ca.min(cb));
+        union += u64::from(ca.max(cb));
+    }
+    for (k, &cb) in b {
+        if !a.contains_key(k) {
+            union += u64::from(cb);
+        }
+    }
+    if union == 0 {
+        1.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+// ============================================================================
+// Pure-Rust Spec-Compliant DEX 035 Binary Builder (for demos & unit tests)
+// ============================================================================
+
+/// Field specification for [`build_dex_bytes`].
+#[derive(Debug, Clone)]
+pub struct DexBuildField {
+    pub name: String,
+    pub type_descriptor: String,
+    pub access_flags: u32,
+    pub is_static: bool,
+}
+
+/// Method specification for [`build_dex_bytes`].
+#[derive(Debug, Clone)]
+pub struct DexBuildMethod {
+    pub name: String,
+    pub return_descriptor: String,
+    pub param_descriptors: Vec<String>,
+    pub access_flags: u32,
+    pub is_direct: bool,
+    pub registers_size: u16,
+    /// Raw Dalvik 16-bit code units (empty for abstract/native methods).
+    pub insns: Vec<u16>,
+}
+
+/// Class specification for [`build_dex_bytes`].
+#[derive(Debug, Clone)]
+pub struct DexBuildClass {
+    pub descriptor: String,
+    pub superclass_descriptor: Option<String>,
+    pub source_file: Option<String>,
+    pub access_flags: u32,
+    pub fields: Vec<DexBuildField>,
+    pub methods: Vec<DexBuildMethod>,
+}
+
+/// Build a 100% spec-compliant `dex\n035\0` binary with valid Adler32 checksum, SHA-1 signature,
+/// sorted string/type/proto/field/method tables, `class_defs`, `class_data_item`, and `code_item`s.
+pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec<u8> {
+    let mut string_set: BTreeSet<String> = BTreeSet::new();
+    let mut type_set: BTreeSet<String> = BTreeSet::new();
+    let mut proto_set: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new(); // (shorty, ret, params)
+
+    for &s in extra_strings {
+        string_set.insert(s.to_string());
+    }
+
+    for cls in classes {
+        string_set.insert(cls.descriptor.clone());
+        type_set.insert(cls.descriptor.clone());
+        if let Some(ref sup) = cls.superclass_descriptor {
+            string_set.insert(sup.clone());
+            type_set.insert(sup.clone());
+        }
+        if let Some(ref src) = cls.source_file {
+            string_set.insert(src.clone());
+        }
+        for f in &cls.fields {
+            string_set.insert(f.name.clone());
+            string_set.insert(f.type_descriptor.clone());
+            type_set.insert(f.type_descriptor.clone());
+        }
+        for m in &cls.methods {
+            string_set.insert(m.name.clone());
+            string_set.insert(m.return_descriptor.clone());
+            type_set.insert(m.return_descriptor.clone());
+            let mut shorty = String::new();
+            shorty.push(descriptor_to_shorty(&m.return_descriptor));
+            for p in &m.param_descriptors {
+                string_set.insert(p.clone());
+                type_set.insert(p.clone());
+                shorty.push(descriptor_to_shorty(p));
+            }
+            string_set.insert(shorty.clone());
+            proto_set.insert((shorty, m.return_descriptor.clone(), m.param_descriptors.clone()));
+        }
+    }
+
+    let strings: Vec<String> = string_set.into_iter().collect();
+    let string_idx: HashMap<&str, u32> = strings
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i as u32))
+        .collect();
+
+    let types: Vec<String> = type_set.into_iter().collect();
+    let type_idx: HashMap<&str, u32> = types
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i as u32))
+        .collect();
+
+    let protos: Vec<(String, String, Vec<String>)> = proto_set.into_iter().collect();
+    let proto_idx: HashMap<(&str, &[String]), u32> = protos
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ret, params))| ((ret.as_str(), params.as_slice()), i as u32))
+        .collect();
+
+    // Collect deduplicated field_ids & method_ids sorted by (class_idx, name_idx, type/proto_idx).
+    let mut field_entries: BTreeSet<(u16, u16, u32)> = BTreeSet::new(); // (class, type, name)
+    let mut method_entries: BTreeSet<(u16, u16, u32)> = BTreeSet::new(); // (class, proto, name)
+    for cls in classes {
+        let c_idx = type_idx.get(cls.descriptor.as_str()).copied().unwrap_or(0) as u16;
+        for f in &cls.fields {
+            let t_idx = type_idx.get(f.type_descriptor.as_str()).copied().unwrap_or(0) as u16;
+            let n_idx = string_idx.get(f.name.as_str()).copied().unwrap_or(0);
+            field_entries.insert((c_idx, t_idx, n_idx));
+        }
+        for m in &cls.methods {
+            let p_idx = proto_idx
+                .get(&(m.return_descriptor.as_str(), m.param_descriptors.as_slice()))
+                .copied()
+                .unwrap_or(0) as u16;
+            let n_idx = string_idx.get(m.name.as_str()).copied().unwrap_or(0);
+            method_entries.insert((c_idx, p_idx, n_idx));
+        }
+    }
+
+    let field_list: Vec<(u16, u16, u32)> = field_entries.into_iter().collect();
+    let field_idx_map: HashMap<(u16, u16, u32), u32> = field_list
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, i as u32))
+        .collect();
+
+    let method_list: Vec<(u16, u16, u32)> = method_entries.into_iter().collect();
+    let method_idx_map: HashMap<(u16, u16, u32), u32> = method_list
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, i as u32))
+        .collect();
+
+    // Layout fixed header + ID tables first, then append data section.
+    let header_size = 112usize;
+    let string_ids_off = if strings.is_empty() { 0 } else { header_size };
+    let mut cursor = header_size + strings.len() * 4;
+    let type_ids_off = if types.is_empty() { 0 } else { cursor };
+    cursor += types.len() * 4;
+    let proto_ids_off = if protos.is_empty() { 0 } else { cursor };
+    cursor += protos.len() * 12;
+    let field_ids_off = if field_list.is_empty() { 0 } else { cursor };
+    cursor += field_list.len() * 8;
+    let method_ids_off = if method_list.is_empty() { 0 } else { cursor };
+    cursor += method_list.len() * 8;
+    let class_defs_off = if classes.is_empty() { 0 } else { cursor };
+    cursor += classes.len() * 32;
+
+    let data_off = cursor;
+    let mut data = Vec::new();
+
+    // 1. Write proto parameter type_lists (4-byte aligned)
+    let mut proto_param_offs: Vec<u32> = Vec::with_capacity(protos.len());
+    for (_, _, params) in &protos {
+        if params.is_empty() {
+            proto_param_offs.push(0);
+        } else {
+            align4(&mut data);
+            proto_param_offs.push((data_off + data.len()) as u32);
+            data.extend_from_slice(&(params.len() as u32).to_le_bytes());
+            for p in params {
+                let t = type_idx.get(p.as_str()).copied().unwrap_or(0) as u16;
+                data.extend_from_slice(&t.to_le_bytes());
+            }
+        }
+    }
+
+    // 2. Write string_data_items
+    let mut string_data_offs: Vec<u32> = Vec::with_capacity(strings.len());
+    for s in &strings {
+        string_data_offs.push((data_off + data.len()) as u32);
+        let utf16_len = s.encode_utf16().count() as u32;
+        write_uleb128(&mut data, utf16_len);
+        encode_mutf8_into(s, &mut data);
+        data.push(0);
+    }
+
+    // 3. Write code_items & class_data_items for each class
+    let mut class_data_offs: Vec<u32> = Vec::with_capacity(classes.len());
+    for cls in classes {
+        let c_idx = type_idx.get(cls.descriptor.as_str()).copied().unwrap_or(0) as u16;
+        let mut static_f: Vec<(u32, u32)> = Vec::new();
+        let mut inst_f: Vec<(u32, u32)> = Vec::new();
+        for f in &cls.fields {
+            let t_idx = type_idx.get(f.type_descriptor.as_str()).copied().unwrap_or(0) as u16;
+            let n_idx = string_idx.get(f.name.as_str()).copied().unwrap_or(0);
+            let f_id = field_idx_map
+                .get(&(c_idx, t_idx, n_idx))
+                .copied()
+                .unwrap_or(0);
+            if f.is_static {
+                static_f.push((f_id, f.access_flags));
+            } else {
+                inst_f.push((f_id, f.access_flags));
+            }
+        }
+        static_f.sort_by_key(|&(id, _)| id);
+        inst_f.sort_by_key(|&(id, _)| id);
+
+        let mut direct_m: Vec<(u32, u32, u32)> = Vec::new();
+        let mut virtual_m: Vec<(u32, u32, u32)> = Vec::new();
+        for m in &cls.methods {
+            let p_idx = proto_idx
+                .get(&(m.return_descriptor.as_str(), m.param_descriptors.as_slice()))
+                .copied()
+                .unwrap_or(0) as u16;
+            let n_idx = string_idx.get(m.name.as_str()).copied().unwrap_or(0);
+            let m_id = method_idx_map
+                .get(&(c_idx, p_idx, n_idx))
+                .copied()
+                .unwrap_or(0);
+
+            let code_off = if m.insns.is_empty() {
+                0u32
+            } else {
+                align4(&mut data);
+                let off = (data_off + data.len()) as u32;
+                let ins_size = m.param_descriptors.len() as u16 + u16::from(!m.is_direct);
+                data.extend_from_slice(&m.registers_size.max(ins_size).to_le_bytes());
+                data.extend_from_slice(&ins_size.to_le_bytes());
+                data.extend_from_slice(&0u16.to_le_bytes()); // outs_size
+                data.extend_from_slice(&0u16.to_le_bytes()); // tries_size
+                data.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+                data.extend_from_slice(&(m.insns.len() as u32).to_le_bytes());
+                for &unit in &m.insns {
+                    data.extend_from_slice(&unit.to_le_bytes());
+                }
+                off
+            };
+
+            if m.is_direct {
+                direct_m.push((m_id, m.access_flags, code_off));
+            } else {
+                virtual_m.push((m_id, m.access_flags, code_off));
+            }
+        }
+        direct_m.sort_by_key(|&(id, _, _)| id);
+        virtual_m.sort_by_key(|&(id, _, _)| id);
+
+        if static_f.is_empty()
+            && inst_f.is_empty()
+            && direct_m.is_empty()
+            && virtual_m.is_empty()
+        {
+            class_data_offs.push(0);
+        } else {
+            class_data_offs.push((data_off + data.len()) as u32);
+            write_uleb128(&mut data, static_f.len() as u32);
+            write_uleb128(&mut data, inst_f.len() as u32);
+            write_uleb128(&mut data, direct_m.len() as u32);
+            write_uleb128(&mut data, virtual_m.len() as u32);
+
+            let mut prev = 0u32;
+            for (id, flags) in static_f {
+                write_uleb128(&mut data, id - prev);
+                write_uleb128(&mut data, flags);
+                prev = id;
+            }
+            prev = 0;
+            for (id, flags) in inst_f {
+                write_uleb128(&mut data, id - prev);
+                write_uleb128(&mut data, flags);
+                prev = id;
+            }
+            for list in [direct_m, virtual_m] {
+                let mut m_prev = 0u32;
+                for (id, flags, code_off) in list {
+                    write_uleb128(&mut data, id - m_prev);
+                    write_uleb128(&mut data, flags);
+                    write_uleb128(&mut data, code_off);
+                    m_prev = id;
+                }
+            }
+        }
+    }
+    align4(&mut data);
+
+    let file_size = (data_off + data.len()) as u32;
+    let data_size = data.len() as u32;
+
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"dex\n035\0");
+    out.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder [8..12]
+    out.extend_from_slice(&[0u8; 20]); // SHA-1 placeholder [12..32]
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&(header_size as u32).to_le_bytes());
+    out.extend_from_slice(&ENDIAN_CONSTANT.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // link_size
+    out.extend_from_slice(&0u32.to_le_bytes()); // link_off
+    out.extend_from_slice(&0u32.to_le_bytes()); // map_off
+    out.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(string_ids_off as u32).to_le_bytes());
+    out.extend_from_slice(&(types.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(type_ids_off as u32).to_le_bytes());
+    out.extend_from_slice(&(protos.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(proto_ids_off as u32).to_le_bytes());
+    out.extend_from_slice(&(field_list.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(field_ids_off as u32).to_le_bytes());
+    out.extend_from_slice(&(method_list.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(method_ids_off as u32).to_le_bytes());
+    out.extend_from_slice(&(classes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(class_defs_off as u32).to_le_bytes());
+    out.extend_from_slice(&data_size.to_le_bytes());
+    out.extend_from_slice(&(data_off as u32).to_le_bytes());
+
+    // string_ids
+    for off in string_data_offs {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    // type_ids
+    for t in &types {
+        let idx = string_idx.get(t.as_str()).copied().unwrap_or(0);
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    // proto_ids
+    for (i, (shorty, ret, _)) in protos.iter().enumerate() {
+        let s_idx = string_idx.get(shorty.as_str()).copied().unwrap_or(0);
+        let r_idx = type_idx.get(ret.as_str()).copied().unwrap_or(0);
+        out.extend_from_slice(&s_idx.to_le_bytes());
+        out.extend_from_slice(&r_idx.to_le_bytes());
+        out.extend_from_slice(&proto_param_offs[i].to_le_bytes());
+    }
+    // field_ids
+    for (c, t, n) in field_list {
+        out.extend_from_slice(&c.to_le_bytes());
+        out.extend_from_slice(&t.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+    // method_ids
+    for (c, p, n) in method_list {
+        out.extend_from_slice(&c.to_le_bytes());
+        out.extend_from_slice(&p.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+    // class_defs
+    for (i, cls) in classes.iter().enumerate() {
+        let c_idx = type_idx.get(cls.descriptor.as_str()).copied().unwrap_or(0);
+        let sup_idx = cls
+            .superclass_descriptor
+            .as_deref()
+            .and_then(|s| type_idx.get(s).copied())
+            .unwrap_or(NO_INDEX);
+        let src_idx = cls
+            .source_file
+            .as_deref()
+            .and_then(|s| string_idx.get(s).copied())
+            .unwrap_or(NO_INDEX);
+        out.extend_from_slice(&c_idx.to_le_bytes());
+        out.extend_from_slice(&cls.access_flags.to_le_bytes());
+        out.extend_from_slice(&sup_idx.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // interfaces_off
+        out.extend_from_slice(&src_idx.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // annotations_off
+        out.extend_from_slice(&class_data_offs[i].to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // static_values_off
+    }
+    out.extend_from_slice(&data);
+
+    // Patch SHA-1 signature ([12..32]) over [32..]
+    let sha1_digest = sha1::Sha1::digest(&out[32..]);
+    out[12..32].copy_from_slice(sha1_digest.as_slice());
+
+    // Patch Adler32 checksum ([8..12]) over [12..]
+    let cksum = adler32(&out[12..]);
+    out[8..12].copy_from_slice(&cksum.to_le_bytes());
+
+    out
+}
+
+fn descriptor_to_shorty(desc: &str) -> char {
+    match desc.as_bytes().first().copied() {
+        Some(b'[') | Some(b'L') => 'L',
+        Some(b) => b as char,
+        None => 'V',
+    }
+}
+
+fn write_uleb128(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_mutf8_into(s: &str, out: &mut Vec<u8>) {
+    for unit in s.encode_utf16() {
+        if unit != 0 && unit <= 0x007F {
+            out.push(unit as u8);
+        } else if unit <= 0x07FF {
+            out.push(0xC0 | ((unit >> 6) as u8));
+            out.push(0x80 | ((unit & 0x3F) as u8));
+        } else {
+            out.push(0xE0 | ((unit >> 12) as u8));
+            out.push(0x80 | (((unit >> 6) & 0x3F) as u8));
+            out.push(0x80 | ((unit & 0x3F) as u8));
+        }
+    }
+}
+
+fn align4(buf: &mut Vec<u8>) {
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+}
