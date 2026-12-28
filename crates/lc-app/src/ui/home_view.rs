@@ -12,7 +12,7 @@ use crate::i18n::I18n;
 use crate::state::{ShellCommand, TabKind, WorkspaceState};
 use crate::theme::DiffThemeColors;
 use crate::ui::file_picker::pick_file_async;
-use crate::ui::{hairline_h, icon_14, icon_16, keycap, section_heading};
+use crate::ui::{brand_mark_sized, hairline_h, icon_14, icon_16, keycap, section_heading};
 
 /// Persistent input handles for the Home Launcher Quick Compare bar.
 pub struct HomeInputs {
@@ -131,20 +131,26 @@ pub fn render_home_view<V: 'static>(
                         .items_end()
                         .justify_between()
                         .child(
-                            v_flex()
-                                .gap(px(4.))
+                            h_flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(brand_mark_sized(px(36.)))
                                 .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(i18n.t("session.new_session")),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(colors.text_secondary)
-                                        .child(i18n.t("app.tagline")),
+                                    v_flex()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_xl()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors.text_primary)
+                                                .child(i18n.t("session.new_session")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(colors.text_secondary)
+                                                .child(i18n.t("app.tagline")),
+                                        ),
                                 ),
                         )
                         .child(

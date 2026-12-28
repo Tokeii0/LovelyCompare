@@ -21,61 +21,41 @@ pub mod table_view;
 pub mod text_diff_view;
 pub mod view_bridge;
 
+use std::sync::{Arc, OnceLock};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::*;
 
 use crate::theme::DiffThemeColors;
 
-/// Flat geometric LovelyCompare twin-pane vector mark painted via GPUI `canvas`.
-///
-/// Strictly flat, two precision slabs with an alignment bridge in neutral + accent —
-/// zero gradients, zero glows.
-pub fn brand_mark(colors: &DiffThemeColors) -> impl IntoElement {
-    let left_slab = colors.text_secondary;
-    let right_slab = colors.accent;
-    let bridge = colors.text_primary;
+static BRAND_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 
-    canvas(
-        |bounds, _, _| bounds,
-        move |bounds, _, window, _| {
-            let x = bounds.left();
-            let y = bounds.top();
-            let w = bounds.size.width;
-            let h = bounds.size.height;
+/// Shared GPUI [`Image`] handle for the embedded `128×128` RGBA LovelyCompare mascot logo.
+pub fn brand_logo_image() -> Arc<Image> {
+    BRAND_LOGO_IMAGE
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../../../assets/lovelycompare-logo-128.png").to_vec(),
+            ))
+        })
+        .clone()
+}
 
-            // Left comparison slab
-            let left_rect = Bounds::new(
-                point(x + px(1.), y + px(2.)),
-                size(w * 0.36, h - px(4.)),
-            );
-            window.paint_quad(fill(left_rect, left_slab));
+/// Crisp LovelyCompare mascot logo rendered via native GPUI `img` at a custom square size.
+pub fn brand_mark_sized(size_px: Pixels) -> impl IntoElement {
+    img(brand_logo_image())
+        .w(size_px)
+        .h(size_px)
+        .rounded(px(4.))
+        .object_fit(ObjectFit::Contain)
+        .flex_shrink_0()
+}
 
-            // Right comparison slab
-            let right_rect = Bounds::new(
-                point(x + w - w * 0.36 - px(1.), y + px(2.)),
-                size(w * 0.36, h - px(4.)),
-            );
-            window.paint_quad(fill(right_rect, right_slab));
-
-            // Precision horizontal comparison hairline bars
-            let bar_x = x + w * 0.36 + px(2.);
-            let bar_w = (w * 0.28 - px(4.)).max(px(2.));
-            let upper_bar = Bounds::new(
-                point(bar_x, y + h * 0.35),
-                size(bar_w, px(1.5)),
-            );
-            let lower_bar = Bounds::new(
-                point(bar_x, y + h * 0.62),
-                size(bar_w, px(1.5)),
-            );
-            window.paint_quad(fill(upper_bar, bridge));
-            window.paint_quad(fill(lower_bar, right_slab));
-        },
-    )
-    .w(px(18.))
-    .h(px(18.))
-    .flex_shrink_0()
+/// Compact `22×22` LovelyCompare mascot brand mark for the unified TitleBar.
+pub fn brand_mark(_colors: &DiffThemeColors) -> impl IntoElement {
+    brand_mark_sized(px(22.))
 }
 
 /// Uniform 16px Lucide icon tinted with the caller's text role.

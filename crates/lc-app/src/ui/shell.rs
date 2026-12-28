@@ -1,7 +1,7 @@
 //! Precision Graphite Studio desktop shell (`LovelyCompareShell`) built on GPUI Kit 1.1.
 //!
 //! Layout composition:
-//! - Unified custom `TitleBar`: flat geometric brand mark, draggable `TabBar` (`on_reorder`),
+//! - Unified custom `TitleBar`: LovelyCompare mascot brand mark, draggable `TabBar` (`on_reorder`),
 //!   `+` new session tab, `Ctrl+K` Command Palette trigger pill, live `中 / EN` toggle,
 //!   theme cycle, Left/Bottom dock toggles, and Settings button.
 //! - Collapsible Left Dock (`Sessions` / `Git` / `AST Outline`).

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/lovelycompare-logo-128.png" alt="LovelyCompare Mascot Logo" width="96" height="96" />
+</p>
+
 # LovelyCompare
 
 > 基于 **Rust** 与 **GPUI Kit 1.1** 构建的 **13-Crate 旗舰级全模态对比合并与数字取证工作台**——覆盖文本代码、三路合并、文件夹/云存储/压缩包实时同步、表格与大数据（Excel/Parquet/NDJSON/SQL Dump）、结构化数据、十六进制二进制、图像像素，以及 **代码/文档抄袭鉴定、Android APK + Dalvik Smali 反汇编、SQLite 数据库、PE/ELF/Mach-O/IPA/JAR 可执行取证、Office/PDF 修订取证、音频波形与 STFT 频谱热图** 等 **14 大核心与取证会话模式**。
@@ -50,7 +54,9 @@ LovelyCompare/
 ├── Cargo.toml                                # Workspace 清单与统一依赖管理（13 Crates）
 ├── README.md
 ├── assets/
-│   └── lovelycompare.ico                     # 多尺寸原生应用与安装包图标
+│   ├── lovelycompare.ico                     # 多尺寸原生应用与安装包图标（16–256px）
+│   ├── lovelycompare-logo.png                # 高清吉祥物原图（1254×1254 RGBA）
+│   └── lovelycompare-logo-128.png            # 内嵌桌面 UI 吉祥物图标（128×128 RGBA）
 ├── docs/
 │   └── gpui-kit-api.md                       # 经编译验证的 GPUI Kit 1.1 API 速查
 ├── installer/
