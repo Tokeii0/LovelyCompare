@@ -434,7 +434,7 @@ pub fn render_settings_dialog<V: 'static>(
             v_flex()
                 .id("settings-modal-card")
                 .w(px(780.))
-                .h(px(560.))
+                .h(px(620.))
                 .rounded(px(10.))
                 .bg(colors.surface_elevated)
                 .border_1()
@@ -1181,6 +1181,13 @@ fn render_ai_tab<V: 'static>(
     let active_preset = probe_cfg.provider_preset;
 
     let (status_color, status_text) = match resolve_credential(&probe_cfg) {
+        Ok((key, CredentialSource::Config)) if key.trim().is_empty() && is_local_offline => (
+            colors.success,
+            i18n.pick(
+                "本地离线模式已就绪（API Key 为可选项）",
+                "Local offline mode ready (API key optional)",
+            ),
+        ),
         Ok((_, CredentialSource::Config)) => (
             colors.success,
             i18n.pick("已使用设置中的 API Key", "Active: API Key from Settings"),
@@ -1203,7 +1210,7 @@ fn render_ai_tab<V: 'static>(
             colors.success,
             i18n.pick(
                 "本地离线模式已就绪（API Key 为可选项）",
-                "Local offline mode ready (API Key optional)",
+                "Local offline mode ready (API key optional)",
             ),
         ),
         Err(_) => (colors.warning, i18n.t("ai.not_configured")),
@@ -1242,13 +1249,13 @@ fn render_ai_tab<V: 'static>(
     v_flex()
         .w_full()
         .min_w_0()
-        .gap(px(14.))
+        .gap(px(10.))
         // Privacy guarantee callout
         .child(
             h_flex()
                 .w_full()
                 .min_w_0()
-                .p(px(12.))
+                .p(px(10.))
                 .gap(px(10.))
                 .rounded(px(6.))
                 .bg(colors.surface_editor)
