@@ -1,0 +1,20 @@
+[package]
+name = "lc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "LovelyCompare desktop application built on GPUI Kit 1.1."
+
+[[bin]]
+name = "lovelycompare"
+path = "src/main.rs"
+
+[features]
+default = ["gpui-pre"]
+gpui-pre = ["gpui-kit/gpui-pre"]
+gpui-fast = ["gpui-kit/gpui-fast"]
+
+[dependencies]
+gpui-kit.workspace = true
+lc-core.workspace = true

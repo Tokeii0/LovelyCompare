@@ -1,0 +1,10 @@
+[package]
+name = "lc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CLI argument parsing, git difftool/mergetool compatibility, headless report export, and git-setup."
+
+[dependencies]
+lc-core.workspace = true

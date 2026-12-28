@@ -1,0 +1,39 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Cargo lock is tracked for binary workspace reproducibility?
+# Keep Cargo.lock tracked for the desktop binary application.
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editor & IDE configs
+.vscode/
+.idea/
+*.iml
+
+# Local environment / secrets
+.env
+.env.local
+
+# Benchmark / screenshot scratch outputs
+/tmp/
+/scratch/

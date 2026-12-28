@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lc-core",
+    "crates/lc-diff",
+    "crates/lc-vfs",
+    "crates/lc-data",
+    "crates/lc-ai",
+    "crates/lc-cli",
+    "crates/lc-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["LovelyCompare Contributors"]
+
+[workspace.dependencies]
+# Internal workspace crates (Wave 2/3 crates add sibling deps as needed)
+lc-core = { path = "crates/lc-core" }
+
+# Core serialization, error handling, time, identifiers, paths
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+directories = "6"
+
+# UI foundation: GPUI Kit 1.1 (default backend gpui-pre selected in lc-app; optional gpui-fast feature)
+gpui-kit = { version = "1.1", default-features = false, features = ["component", "assets", "x11", "web-threads"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

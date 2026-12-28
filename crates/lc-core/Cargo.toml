@@ -1,0 +1,16 @@
+[package]
+name = "lc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core domain models, VFS URIs, theme palettes, localization, configuration persistence, and report exporters for LovelyCompare."
+
+[dependencies]
+chrono.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+uuid.workspace = true
