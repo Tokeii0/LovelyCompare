@@ -30,6 +30,9 @@ pub enum TableFormat {
     Xls,
     Xlsb,
     Ods,
+    Parquet,
+    Ndjson,
+    SqlDump,
     InMemory,
 }
 
@@ -115,7 +118,60 @@ pub struct TableWorkbook {
 }
 
 impl TableWorkbook {
-    /// Load a CSV, TSV, `.xlsx`, `.xls`, `.xlsb`, or `.ods` file from disk.
+    /// Load any supported tabular file (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.xlsb`, `.ods`,
+    /// `.parquet`, `.ndjson`, `.jsonl`, `.sql`) from disk.
+    pub fn load_file(path: impl AsRef<Path>) -> DataResult<Self> {
+        Self::from_file(path)
+    }
+
+    /// Load any supported tabular format from in-memory bytes using filename/extension hints
+    /// and magic-byte sniffing (Parquet `PAR1`, Excel/ODS ZIP/OLE, NDJSON/JSONL, SQL dump, CSV/TSV).
+    pub fn load_bytes(name_or_ext: &str, bytes: &[u8]) -> DataResult<Self> {
+        let ext = Path::new(name_or_ext)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(name_or_ext)
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+
+        if ext == "parquet" || ext == "parq" || crate::parquet_cmp::is_parquet_magic(bytes) {
+            let sheet_name = Path::new(name_or_ext)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty());
+            return crate::parquet_cmp::load_parquet_bytes(bytes, sheet_name);
+        }
+        if crate::ndjson::is_ndjson_extension(name_or_ext) {
+            return crate::ndjson::load_ndjson_bytes(bytes);
+        }
+        if crate::sql_dump::is_sql_extension(name_or_ext) {
+            return crate::sql_dump::load_sql_dump_bytes(bytes);
+        }
+
+        match ext.as_str() {
+            "xlsx" | "xlsm" | "xlam" => Self::from_spreadsheet_bytes(bytes, TableFormat::Xlsx),
+            "xls" | "xla" => Self::from_spreadsheet_bytes(bytes, TableFormat::Xls),
+            "xlsb" => Self::from_spreadsheet_bytes(bytes, TableFormat::Xlsb),
+            "ods" => Self::from_spreadsheet_bytes(bytes, TableFormat::Ods),
+            "tsv" | "tab" => {
+                let mut wb = Self::from_delimited_bytes(bytes, Some(b'\t'), true)?;
+                wb.format = TableFormat::Tsv;
+                Ok(wb)
+            }
+            "csv" => Self::from_delimited_bytes(bytes, None, true),
+            _ => {
+                if is_spreadsheet_magic(bytes)
+                    && let Ok(wb) = Self::from_spreadsheet_bytes(bytes, TableFormat::Xlsx)
+                {
+                    return Ok(wb);
+                }
+                Self::from_delimited_bytes(bytes, None, true)
+            }
+        }
+    }
+
+    /// Load a CSV, TSV, `.xlsx`, `.xls`, `.xlsb`, `.ods`, `.parquet`, `.ndjson`, `.jsonl`, or
+    /// `.sql` dump file from disk.
     pub fn from_file(path: impl AsRef<Path>) -> DataResult<Self> {
         let path = path.as_ref();
         let ext = path
@@ -124,6 +180,9 @@ impl TableWorkbook {
             .map(str::to_ascii_lowercase);
 
         match ext.as_deref() {
+            Some("parquet" | "parq") => crate::parquet_cmp::load_parquet_file(path),
+            Some("ndjson" | "jsonl" | "ldjson") => crate::ndjson::load_ndjson_file(path),
+            Some("sql") => crate::sql_dump::load_sql_dump_file(path),
             Some("xlsx" | "xlsm" | "xlam" | "xls" | "xla" | "xlsb" | "ods") => {
                 Self::from_spreadsheet_file(path, ext.as_deref())
             }
@@ -142,6 +201,12 @@ impl TableWorkbook {
             }
             _ => {
                 let bytes = std::fs::read(path).map_err(|e| DataError::io_path(path, e))?;
+                if crate::parquet_cmp::is_parquet_magic(&bytes) {
+                    let sheet_name = path.file_stem().and_then(|s| s.to_str());
+                    let mut wb = crate::parquet_cmp::load_parquet_bytes(&bytes, sheet_name)?;
+                    wb.source_path = Some(path.to_path_buf());
+                    return Ok(wb);
+                }
                 // Sniff ZIP (xlsx/ods) or OLE CFB (xls) magic bytes before falling back to delimited text.
                 if is_spreadsheet_magic(&bytes)
                     && let Ok(mut wb) = Self::from_spreadsheet_bytes(&bytes, TableFormat::Xlsx)

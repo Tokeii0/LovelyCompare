@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use lc_core::{DiffAlgorithmKind, Locale, SessionKind, ThemeId, VfsUri};
+use lc_core::{ComparisonMode, DiffAlgorithmKind, Locale, SessionKind, ThemeId, VfsUri};
 
 use crate::error::{CliError, CliResult};
 
@@ -30,10 +30,14 @@ pub struct CliInvocation {
 pub enum CliCommand {
     /// Launch the GPUI desktop application with a specific initial session.
     LaunchGui(LaunchRequest),
-    /// Run a headless comparison and export HTML, Markdown, JSON, or Unified Patch report.
+    /// Run a headless comparison and export HTML, Markdown, JSON, SQL, or Unified Patch report.
     Report(ReportRequest),
     /// Run a headless forensic plagiarism scan (snippet, batch N×M, or peer N×N) and export report.
     Plagiarism(PlagiarismRequest),
+    /// Watch two local directories in real time and emit debounced diff snapshots / HTML exports.
+    Watch(WatchRequest),
+    /// Execute a declarative TOML automation pipeline (`[[step]]`).
+    Script(ScriptRequest),
     /// Output (and optionally apply) `git difftool` / `git mergetool` configuration.
     GitSetup(GitSetupRequest),
     /// Run a headless 3-way text merge and write the merged file.
@@ -130,6 +134,10 @@ pub enum ReportModeArg {
     Table,
     Structured,
     Apk,
+    Sqlite,
+    Binary,
+    Doc,
+    Audio,
 }
 
 /// Output format for headless `report` export.
@@ -141,6 +149,30 @@ pub enum ReportFormatArg {
     Json,
     #[value(alias = "diff", alias = "unified")]
     Patch,
+    #[value(alias = "migration")]
+    Sql,
+}
+
+/// Folder comparison strategy for headless `watch` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum WatchCompareModeArg {
+    #[value(alias = "timestamp")]
+    Time,
+    #[default]
+    #[value(alias = "binary")]
+    Blake3,
+    #[value(alias = "text")]
+    Rules,
+}
+
+impl From<WatchCompareModeArg> for ComparisonMode {
+    fn from(value: WatchCompareModeArg) -> Self {
+        match value {
+            WatchCompareModeArg::Time => Self::TimestampSize,
+            WatchCompareModeArg::Blake3 => Self::BinaryBlake3,
+            WatchCompareModeArg::Rules => Self::RulesBasedText,
+        }
+    }
 }
 
 /// Output format for headless forensic `plagiarism` reports.
@@ -288,6 +320,26 @@ pub struct HeadlessMergeRequest {
     pub right_label: String,
 }
 
+/// Parsed request for headless `watch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchRequest {
+    pub left_dir: PathBuf,
+    pub right_dir: PathBuf,
+    pub debounce_ms: u64,
+    pub mode: ComparisonMode,
+    pub export_html: Option<PathBuf>,
+    pub max_events: Option<usize>,
+    pub theme: ThemeId,
+    pub recursive: bool,
+}
+
+/// Parsed request for declarative TOML `script`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRequest {
+    pub script_path: PathBuf,
+    pub dry_run_override: bool,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "lovelycompare",
@@ -369,7 +421,19 @@ enum RawSubcommand {
     /// Run a headless forensic code plagiarism scan (snippet, batch N×M, or peer N×N).
     Plagiarism(RawPlagiarismArgs),
     /// Open interactive Android APK forensic comparison (`<left.apk> <right.apk>`).
-    Apk(RawApkArgs),
+    Apk(RawPairLaunchArgs),
+    /// Open interactive SQLite database schema & row comparison (`<left.db> <right.db>`).
+    Sqlite(RawPairLaunchArgs),
+    /// Open interactive executable / IPA / JAR / WAR binary forensics (`<left> <right>`).
+    Binary(RawPairLaunchArgs),
+    /// Open interactive Office & PDF document forensic comparison (`<left> <right>`).
+    Doc(RawPairLaunchArgs),
+    /// Open interactive audio waveform & spectrogram comparison (`<left> <right>`).
+    Audio(RawPairLaunchArgs),
+    /// Watch two local directories in real time and emit debounced diff updates / HTML exports.
+    Watch(RawWatchArgs),
+    /// Execute a declarative TOML automation pipeline (`<task.toml>`).
+    Script(RawScriptArgs),
     /// Print or apply `git difftool` and `git mergetool` configuration for LovelyCompare.
     #[command(name = "git-setup")]
     GitSetup(RawGitSetupArgs),
@@ -512,10 +576,10 @@ struct RawPlagiarismArgs {
 }
 
 #[derive(Debug, Args)]
-struct RawApkArgs {
-    /// Left APK / AAB / XAPK package path.
+struct RawPairLaunchArgs {
+    /// Left file or VFS URI.
     left: String,
-    /// Right APK / AAB / XAPK package path.
+    /// Right file or VFS URI.
     right: String,
     /// Custom title for the left pane.
     #[arg(long = "left-title")]
@@ -532,6 +596,41 @@ struct RawApkArgs {
     /// Open right pane read-only.
     #[arg(long = "right-readonly")]
     right_readonly: bool,
+}
+
+#[derive(Debug, Args)]
+struct RawWatchArgs {
+    /// Left local directory to watch.
+    left_dir: PathBuf,
+    /// Right local directory to watch.
+    right_dir: PathBuf,
+    /// Quiet period (in milliseconds) after the last filesystem event before re-scanning.
+    #[arg(long = "debounce-ms", default_value_t = 300)]
+    debounce_ms: u64,
+    /// Folder comparison mode (`time`, `blake3`, or `rules`).
+    #[arg(long = "mode", value_enum, default_value_t = WatchCompareModeArg::Blake3)]
+    mode: WatchCompareModeArg,
+    /// Optional path to continuously write a self-contained HTML diff snapshot on every update.
+    #[arg(long = "export-html")]
+    export_html: Option<PathBuf>,
+    /// Stop cleanly after processing this many watch change events (useful for automation/CI).
+    #[arg(long = "max-events")]
+    max_events: Option<usize>,
+    /// Visual theme for `--export-html` output.
+    #[arg(long = "theme", value_enum, default_value_t = ThemeArg::PrecisionLight)]
+    theme: ThemeArg,
+    /// Watch only top-level entries without recursing into subdirectories.
+    #[arg(long = "non-recursive")]
+    non_recursive: bool,
+}
+
+#[derive(Debug, Args)]
+struct RawScriptArgs {
+    /// Path to the declarative TOML automation pipeline file (`<task.toml>`).
+    script_path: PathBuf,
+    /// Force Dry-Run safety mode for all `sync` steps regardless of script configuration.
+    #[arg(long = "dry-run")]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -742,19 +841,25 @@ fn build_invocation(raw: RawCli) -> CliResult<CliInvocation> {
             RawSubcommand::Plagiarism(p) => {
                 CliCommand::Plagiarism(resolve_plagiarism_request(p)?)
             }
-            RawSubcommand::Apk(a) => {
-                let left = parse_uri(&a.left)?;
-                let right = parse_uri(&a.right)?;
-                CliCommand::LaunchGui(LaunchRequest::Compare {
-                    kind: SessionKind::ApkCompare,
-                    left,
-                    right,
-                    left_title: a.left_title,
-                    right_title: a.right_title,
-                    left_readonly: a.readonly || a.left_readonly,
-                    right_readonly: a.readonly || a.right_readonly,
-                })
-            }
+            RawSubcommand::Apk(a) => build_pair_launch(SessionKind::ApkCompare, a)?,
+            RawSubcommand::Sqlite(a) => build_pair_launch(SessionKind::SqliteCompare, a)?,
+            RawSubcommand::Binary(a) => build_pair_launch(SessionKind::BinaryCompare, a)?,
+            RawSubcommand::Doc(a) => build_pair_launch(SessionKind::DocCompare, a)?,
+            RawSubcommand::Audio(a) => build_pair_launch(SessionKind::AudioCompare, a)?,
+            RawSubcommand::Watch(w) => CliCommand::Watch(WatchRequest {
+                left_dir: w.left_dir,
+                right_dir: w.right_dir,
+                debounce_ms: w.debounce_ms,
+                mode: w.mode.into(),
+                export_html: w.export_html,
+                max_events: w.max_events,
+                theme: w.theme.into(),
+                recursive: !w.non_recursive,
+            }),
+            RawSubcommand::Script(s) => CliCommand::Script(ScriptRequest {
+                script_path: s.script_path,
+                dry_run_override: s.dry_run,
+            }),
             RawSubcommand::GitSetup(s) => CliCommand::GitSetup(GitSetupRequest {
                 global: s.global,
                 apply: s.apply,
@@ -985,9 +1090,23 @@ pub fn infer_session_kind(left: &VfsUri, right: &VfsUri) -> SessionKind {
         return SessionKind::FolderCompare;
     }
 
-    if matches!(ext.as_deref(), Some("xlsb")) {
+    if matches!(ext.as_deref(), Some("xlsb" | "parq" | "ldjson")) {
         return SessionKind::TableCompare;
     }
 
     SessionKind::infer_from_uris(left, Some(right))
+}
+
+fn build_pair_launch(kind: SessionKind, a: RawPairLaunchArgs) -> CliResult<CliCommand> {
+    let left = parse_uri(&a.left)?;
+    let right = parse_uri(&a.right)?;
+    Ok(CliCommand::LaunchGui(LaunchRequest::Compare {
+        kind,
+        left,
+        right,
+        left_title: a.left_title,
+        right_title: a.right_title,
+        left_readonly: a.readonly || a.left_readonly,
+        right_readonly: a.readonly || a.right_readonly,
+    }))
 }

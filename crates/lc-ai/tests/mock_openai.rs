@@ -846,3 +846,208 @@ fn network_refused_and_invalid_model_and_403_return_typed_errors() {
         "expected Network error on refused port, got: {net_err:?}"
     );
 }
+
+#[test]
+fn ollama_offline_preset_discovers_api_tags_and_runs_with_zero_api_key() {
+    let summary_reply = serde_json::json!({
+        "overview": "Offline Ollama summary completed locally.",
+        "semantic_highlights": ["Switched timeout default"],
+        "risk_callouts": []
+    })
+    .to_string();
+    let merge_reply = serde_json::json!({
+        "merged_code": "const TIMEOUT: u64 = 30;",
+        "explanation": "Preserved safer offline timeout.",
+        "suggested_strategy": "take_right",
+        "warnings": []
+    })
+    .to_string();
+
+    let server = MockOpenAiServer::spawn_sequence(vec![
+        MockResponse::ok_json(serde_json::json!({
+            "models": [
+                { "name": "qwen2.5-coder:7b", "size": 4_600_000_000u64 },
+                { "name": "deepseek-coder-v2:16b", "size": 8_900_000_000u64 },
+                { "name": "qwen2.5-coder:7b", "size": 4_600_000_000u64 }
+            ]
+        })),
+        mock_chat_completion("qwen2.5-coder:7b", &summary_reply),
+        mock_chat_completion("qwen2.5-coder:7b", &merge_reply),
+    ]);
+
+    let mut cfg = AiConfig::ollama_default();
+    cfg.base_url = server.base_url.clone();
+    assert!(cfg.is_local_offline());
+    assert!(cfg.api_key.is_none());
+
+    // Even if cloud env keys exist, offline preset must NOT fail or leak cloud keys to localhost.
+    let client = AiClient::new(cfg).with_env_lookup(|_| Some("sk-cloud-should-not-leak".into()));
+
+    let models = client
+        .list_local_models(ManualInvocation::ui_click("settings.ai.list_models"))
+        .expect("ollama /api/tags discovery succeeds");
+    assert_eq!(models, vec!["qwen2.5-coder:7b", "deepseek-coder-v2:16b"]);
+
+    let diff_req = DiffSummaryRequest::new("-const T = 5;\n+const T = 30;", Locale::EnUs);
+    let summary = client
+        .summarize_diff(ManualInvocation::ui_click("ai.summarize_diff"), &diff_req)
+        .expect("zero-key offline summarize succeeds");
+    assert_eq!(summary.overview, "Offline Ollama summary completed locally.");
+
+    let merge_req = MergeAdviceRequest::new(
+        "const TIMEOUT: u64 = 15;",
+        Some("const TIMEOUT: u64 = 5;".into()),
+        "const TIMEOUT: u64 = 30;",
+        Locale::EnUs,
+    );
+    let advice = client
+        .suggest_merge(ManualInvocation::ui_click("merge.ai_suggest"), &merge_req)
+        .expect("zero-key offline merge advice succeeds");
+    assert_eq!(advice.merged_code, "const TIMEOUT: u64 = 30;");
+
+    let captured = server.captured_requests();
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0].method, "GET");
+    assert_eq!(captured[0].path, "/api/tags");
+    assert!(!captured[0].headers.contains_key("authorization"));
+    assert_eq!(captured[1].method, "POST");
+    assert_eq!(captured[1].path, "/v1/chat/completions");
+    assert!(!captured[1].headers.contains_key("authorization"));
+    assert_eq!(captured[2].method, "POST");
+    assert!(!captured[2].headers.contains_key("authorization"));
+}
+
+#[test]
+fn lm_studio_offline_preset_discovers_v1_models_and_supports_optional_key() {
+    let server = MockOpenAiServer::spawn_sequence(vec![
+        MockResponse::ok_json(serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "qwen2.5-coder-14b-instruct", "object": "model" },
+                { "id": "llama-3.1-8b-instruct", "object": "model" }
+            ]
+        })),
+        mock_chat_completion("qwen2.5-coder-14b-instruct", "OK"),
+        mock_chat_completion("qwen2.5-coder-14b-instruct", "OK"),
+    ]);
+
+    let mut cfg = AiConfig::lm_studio_default();
+    cfg.base_url = server.base_url.clone();
+    cfg.model = "qwen2.5-coder-14b-instruct".into();
+    assert!(cfg.is_local_offline());
+
+    let client_no_key = AiClient::new(cfg.clone()).with_env_lookup(|_| None);
+    let models = client_no_key
+        .list_local_models(ManualInvocation::ui_click("settings.ai.list_models"))
+        .expect("lm studio /v1/models discovery succeeds");
+    assert_eq!(
+        models,
+        vec!["qwen2.5-coder-14b-instruct", "llama-3.1-8b-instruct"]
+    );
+
+    let st_no_key = client_no_key
+        .test_connection(ManualInvocation::ui_click("settings.ai.test"))
+        .expect("zero-key lm studio test_connection succeeds");
+    assert!(st_no_key.ok);
+
+    // Optional explicit api_key in local mode IS forwarded if user configured a local proxy token.
+    cfg.api_key = Some("lm-local-token".into());
+    let client_with_key = AiClient::new(cfg);
+    let st_key = client_with_key
+        .test_connection(ManualInvocation::ui_click("settings.ai.test"))
+        .expect("optional key lm studio test_connection succeeds");
+    assert!(st_key.ok);
+
+    let captured = server.captured_requests();
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0].method, "GET");
+    assert_eq!(captured[0].path, "/v1/models");
+    assert!(!captured[0].headers.contains_key("authorization"));
+    assert!(!captured[1].headers.contains_key("authorization"));
+    assert_eq!(
+        captured[2].headers.get("authorization").map(String::as_str),
+        Some("Bearer lm-local-token")
+    );
+}
+
+#[test]
+fn offline_presets_reject_non_localhost_endpoints_before_any_network_call() {
+    for (mut cfg, label) in [
+        (AiConfig::ollama_default(), "ollama-cloud"),
+        (AiConfig::lm_studio_default(), "lmstudio-lan"),
+    ] {
+        cfg.base_url = if label == "ollama-cloud" {
+            "https://api.openai.com/v1".into()
+        } else {
+            "http://192.168.1.50:1234/v1".into()
+        };
+        let client = AiClient::new(cfg);
+
+        let err_models = client
+            .list_local_models(ManualInvocation::ui_click("list"))
+            .unwrap_err();
+        assert!(
+            matches!(err_models, AiError::InvalidBaseUrl { ref reason, .. } if reason.contains("localhost")),
+            "{label} list_local_models must reject non-localhost, got {err_models:?}"
+        );
+
+        let err_conn = client
+            .test_connection(ManualInvocation::ui_click("conn"))
+            .unwrap_err();
+        assert!(matches!(err_conn, AiError::InvalidBaseUrl { .. }));
+
+        let diff_req = DiffSummaryRequest::new("-a\n+b", Locale::EnUs);
+        let err_diff = client
+            .summarize_diff(ManualInvocation::ui_click("diff"), &diff_req)
+            .unwrap_err();
+        assert!(matches!(err_diff, AiError::InvalidBaseUrl { .. }));
+
+        let merge_req = MergeAdviceRequest::new("a", None, "b", Locale::EnUs);
+        let err_merge = client
+            .suggest_merge(ManualInvocation::ui_click("merge"), &merge_req)
+            .unwrap_err();
+        assert!(matches!(err_merge, AiError::InvalidBaseUrl { .. }));
+    }
+
+    // Regression: URL userinfo (`@`), bracket suffix, and subdomain spoofing must never bypass
+    // the offline loopback guard.
+    for spoofed in [
+        "http://localhost:11434@attacker.example/v1",
+        "http://127.0.0.1@attacker.example/v1",
+        "http://[::1]@attacker.example/v1",
+        "http://[::1].attacker.example/v1",
+        "http://[::1]:11434.attacker.example/v1",
+        "http://localhost.attacker.example/v1",
+        "http://localhost:notaport/v1",
+        "http://127.0.0.1:99999/v1",
+    ] {
+        assert!(
+            !lc_ai::is_loopback_base_url(spoofed),
+            "spoofed URL must be rejected: {spoofed}"
+        );
+        let mut cfg = AiConfig::ollama_default();
+        cfg.base_url = spoofed.into();
+        let client = AiClient::new(cfg);
+        assert!(
+            matches!(
+                client.list_local_models(ManualInvocation::ui_click("list")),
+                Err(AiError::InvalidBaseUrl { .. })
+            ),
+            "offline guard must block spoofed URL: {spoofed}"
+        );
+    }
+
+    // Valid loopback endpoints remain accepted
+    for valid in [
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:1234/v1",
+        "http://localhost/v1",
+        "http://[::1]:11434/v1",
+        "http://[::1]/v1",
+    ] {
+        assert!(
+            lc_ai::is_loopback_base_url(valid),
+            "valid loopback URL must be accepted: {valid}"
+        );
+    }
+}

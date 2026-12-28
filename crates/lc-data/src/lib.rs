@@ -1,6 +1,10 @@
 //! Specialized data comparison engines for LovelyCompare:
-//! - [`table`]: CSV/TSV & Excel/ODS multi-sheet comparison with composite key-column matching,
-//!   numeric tolerance, live cell editing, Undo/Redo, and CSV/TSV export.
+//! - [`table`]: CSV/TSV, Excel/ODS, Apache Parquet, NDJSON/JSONL, and SQL Dump multi-sheet
+//!   comparison with composite key-column matching, numeric tolerance, live cell editing,
+//!   Undo/Redo, and CSV/TSV export.
+//! - [`ndjson`]: Streaming NDJSON / JSONL record loader with unioned schema discovery and row caps.
+//! - [`sql_dump`]: Pure-Rust SQL dump (`CREATE TABLE` + multi-row `INSERT`) multi-sheet parser.
+//! - [`parquet_cmp`]: Apache Parquet schema evolution diff and bounded/sampled row loader.
 //! - [`structured`]: JSON/YAML/TOML/XML key-order-insensitive tree diff, array ID/LCS alignment,
 //!   explicit type-change detection, flattened dotted-path rows, and pretty raw output.
 //! - [`hex`]: `memmap2` O(1)-RAM large-file binary diff, windowed insert/delete resync,
@@ -11,6 +15,9 @@
 pub mod error;
 pub mod hex;
 pub mod image_cmp;
+pub mod ndjson;
+pub mod parquet_cmp;
+pub mod sql_dump;
 pub mod structured;
 pub mod table;
 
@@ -26,6 +33,23 @@ pub use image_cmp::{
     DiffBoundingBox, ImageCompareOptions, ImageCompareResult, ImageDiffMetrics, ImageDiffMode,
     LoadedImage, MetadataCategory, MetadataDiffRow, RgbaImageBuffer, ToleranceMetric,
     compare_images, diff_metadata, render_onion_skin, render_split_curtain,
+};
+pub use ndjson::{
+    DEFAULT_NDJSON_MAX_ROWS, NdjsonLoadOptions, NdjsonLoadResult, is_ndjson_extension,
+    load_ndjson_bytes, load_ndjson_bytes_with_options, load_ndjson_file,
+    load_ndjson_file_with_options, load_ndjson_reader, load_ndjson_str,
+};
+pub use parquet_cmp::{
+    DEFAULT_PARQUET_MAX_ROWS, ParquetColumnChangeKind, ParquetColumnSchema,
+    ParquetColumnSchemaDiff, ParquetCompareResult, ParquetFileSummary, ParquetLoadOptions,
+    ParquetLoadResult, ParquetSchemaDiff, compare_parquet_files, compare_parquet_schemas_bytes,
+    compare_parquet_schemas_files, diff_parquet_schemas, inspect_parquet_bytes,
+    inspect_parquet_file, is_parquet_extension, is_parquet_magic, load_parquet_bytes,
+    load_parquet_bytes_with_options, load_parquet_file, load_parquet_file_with_options,
+};
+pub use sql_dump::{
+    SqlColumnDef, SqlDumpParseResult, SqlTableSchema, is_sql_extension, load_sql_dump_bytes,
+    load_sql_dump_file, load_sql_dump_str, parse_sql_dump,
 };
 pub use structured::{
     FlatStructuredRow, StructuredDiffNode, StructuredDiffOptions, StructuredDiffResult,

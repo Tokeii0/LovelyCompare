@@ -14,7 +14,10 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_core::VfsUri;
-use lc_vfs::{GIT_REV_INDEX, GIT_REV_WORKTREE, GitFs, GitRepoSummary};
+use lc_vfs::{
+    GIT_REV_INDEX, GIT_REV_WORKTREE, GitChangeCategory, GitFs, GitRangeFileChange, GitRangeReview,
+    GitRepoSummary, compare_git_range,
+};
 
 use crate::state::TabKind;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -50,6 +53,12 @@ pub struct GitPanelView {
     is_loading: bool,
     load_error: Option<String>,
     load_generation: u64,
+
+    // Multi-commit PR / range semantic review (`base..head`)
+    range_review: Option<GitRangeReview>,
+    range_loading: bool,
+    range_error: Option<String>,
+    range_generation: u64,
 }
 
 impl EventEmitter<ViewEvent> for GitPanelView {}
@@ -84,6 +93,10 @@ impl GitPanelView {
             is_loading: false,
             load_error: None,
             load_generation: 0,
+            range_review: None,
+            range_loading: false,
+            range_error: None,
+            range_generation: 0,
         };
 
         view.refresh_repo(cx);
@@ -107,6 +120,10 @@ impl GitPanelView {
         let generation = self.load_generation;
         self.is_loading = true;
         self.load_error = None;
+        self.range_generation += 1;
+        self.range_loading = false;
+        self.range_review = None;
+        self.range_error = None;
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -188,6 +205,121 @@ impl GitPanelView {
             RefPickTarget::Right => self.right_ref = rev,
         }
         cx.notify();
+    }
+
+    fn resolved_range_refs(&self) -> (String, String) {
+        let is_virtual = |r: &str| r == GIT_REV_WORKTREE || r == GIT_REV_INDEX;
+        if !is_virtual(&self.left_ref) && !is_virtual(&self.right_ref) {
+            return (self.left_ref.clone(), self.right_ref.clone());
+        }
+        if let Some(summary) = &self.repo_summary
+            && summary.recent_commits.len() >= 2
+        {
+            return (
+                summary.recent_commits[1].short_id.clone(),
+                summary.recent_commits[0].short_id.clone(),
+            );
+        }
+        ("HEAD~1".to_string(), "HEAD".to_string())
+    }
+
+    fn run_range_review(&mut self, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let Some(summary) = &self.repo_summary else {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: i18n
+                    .pick("请先加载有效的 Git 仓库路径", "Load a valid Git repository first")
+                    .into(),
+            });
+            return;
+        };
+
+        let repo_root = summary.repo_root.clone();
+        let (base_ref, head_ref) = self.resolved_range_refs();
+
+        self.range_generation += 1;
+        let generation = self.range_generation;
+        self.range_loading = true;
+        self.range_error = None;
+        cx.notify();
+
+        let base_bg = base_ref.clone();
+        let head_bg = head_ref.clone();
+        let bg = cx.background_executor().spawn(async move {
+            compare_git_range(&repo_root, &base_bg, &head_bg)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.range_generation != generation {
+                    return;
+                }
+                view.range_loading = false;
+                match res {
+                    Ok(review) => {
+                        let summary_msg = format!(
+                            "Git range {}..{}: {} commits, {} files (+{} -{} fmt={} mov={} mod={})",
+                            review.base_ref,
+                            review.head_ref,
+                            review.commits.len(),
+                            review.counts.total_files,
+                            review.counts.added,
+                            review.counts.removed,
+                            review.counts.formatting_only,
+                            review.counts.moved,
+                            review.counts.logic_modified,
+                        );
+                        view.range_review = Some(review);
+                        view.range_error = None;
+                        cx.emit(ViewEvent::LogOperation(summary_msg));
+                    }
+                    Err(err) => {
+                        view.range_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_range_file_diff(
+        &self,
+        review: &GitRangeReview,
+        file: &GitRangeFileChange,
+        cx: &mut Context<Self>,
+    ) {
+        let left_path = file.previous_path.as_deref().unwrap_or(&file.path);
+        let left = if file.category == GitChangeCategory::Added {
+            None
+        } else {
+            Some(VfsUri::git(&review.repo_root, &review.base_commit, left_path))
+        };
+        let right = if file.category == GitChangeCategory::Removed {
+            None
+        } else {
+            Some(VfsUri::git(&review.repo_root, &review.head_commit, &file.path))
+        };
+
+        let base_short: String = review.base_commit.chars().take(7).collect();
+        let head_short: String = review.head_commit.chars().take(7).collect();
+        let file_name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let title = format!("Git {base_short}..{head_short} · {file_name}");
+
+        cx.emit(ViewEvent::LogOperation(format!(
+            "Open Git range diff [{:?}] {}",
+            file.category, file.path
+        )));
+        cx.emit(ViewEvent::OpenCompare {
+            kind: TabKind::TextCompare,
+            left,
+            right,
+            base: None,
+            output: None,
+            title: Some(title),
+        });
     }
 
     fn render_category_tab(
@@ -382,6 +514,208 @@ impl Render for GitPanelView {
 
         let left_ref_now = self.left_ref.clone();
         let right_ref_now = self.right_ref.clone();
+        let (range_base_label, range_head_label) = self.resolved_range_refs();
+
+        let range_review_card = self.range_review.as_ref().map(|review| {
+            let base_short: String = review.base_commit.chars().take(7).collect();
+            let head_short: String = review.head_commit.chars().take(7).collect();
+            let commit_count = review.commits.len();
+            let counts = &review.counts;
+
+            let badge_chip = |label: String, bg: Hsla, fg: Hsla| {
+                div()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .bg(bg)
+                    .text_xs()
+                    .text_color(fg)
+                    .child(label)
+            };
+
+            let file_rows: Vec<AnyElement> = if review.files.is_empty() {
+                vec![
+                    div()
+                        .text_xs()
+                        .text_color(c.text_muted)
+                        .py(px(4.))
+                        .child(i18n.pick("该提交范围内无文件变更", "No changed files in range"))
+                        .into_any_element(),
+                ]
+            } else {
+                review
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, file)| {
+                        let (tag, tag_bg, tag_fg) = match file.category {
+                            GitChangeCategory::Added => ("ADD", c.add_bg, c.add_fg),
+                            GitChangeCategory::Removed => ("DEL", c.del_bg, c.del_fg),
+                            GitChangeCategory::FormattingOnly => {
+                                ("FMT", c.surface_editor, c.text_muted)
+                            }
+                            GitChangeCategory::Moved => ("MOV", c.accent_subtle, c.accent),
+                            GitChangeCategory::LogicModified => ("MOD", c.mod_bg, c.mod_fg),
+                        };
+                        let stat_label = if file.is_binary {
+                            "BIN".to_string()
+                        } else {
+                            format!("+{} -{}", file.lines_added, file.lines_removed)
+                        };
+                        let display_path = match &file.previous_path {
+                            Some(prev) => format!("{} ← {}", file.path, prev),
+                            None => file.path.clone(),
+                        };
+                        let review_clone = review.clone();
+                        let file_clone = file.clone();
+
+                        h_flex()
+                            .id(("git-range-file", ix))
+                            .w_full()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .gap(px(5.))
+                            .rounded(px(4.))
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(c.surface_editor)
+                            .hover(|s| s.bg(c.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_range_file_diff(&review_clone, &file_clone, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(tag_bg)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tag_fg)
+                                    .flex_shrink_0()
+                                    .child(tag),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(c.text_primary)
+                                    .truncate()
+                                    .child(display_path),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_muted)
+                                    .flex_shrink_0()
+                                    .child(stat_label),
+                            )
+                            .into_any_element()
+                    })
+                    .collect()
+            };
+
+            v_flex()
+                .w_full()
+                .p(px(8.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(c.surface_panel)
+                .border_1()
+                .border_color(c.border_default)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .child(
+                            h_flex()
+                                .gap(px(5.))
+                                .items_center()
+                                .overflow_hidden()
+                                .child(icon_14(IconName::GitCommitHorizontal, c.accent))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text_primary)
+                                        .truncate()
+                                        .child(format!("{base_short}..{head_short}")),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(c.accent_subtle)
+                                        .text_xs()
+                                        .text_color(c.accent)
+                                        .child(format!(
+                                            "{commit_count} {}",
+                                            i18n.pick("提交", "commits")
+                                        )),
+                                )
+                                .child(
+                                    Button::new("git-range-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.range_review = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(badge_chip(
+                            format!("{} {}", i18n.pick("新增", "Add"), counts.added),
+                            c.add_bg,
+                            c.add_fg,
+                        ))
+                        .child(badge_chip(
+                            format!("{} {}", i18n.pick("删除", "Del"), counts.removed),
+                            c.del_bg,
+                            c.del_fg,
+                        ))
+                        .child(badge_chip(
+                            format!("{} {}", i18n.pick("仅格式", "Fmt"), counts.formatting_only),
+                            c.surface_editor,
+                            c.text_muted,
+                        ))
+                        .child(badge_chip(
+                            format!("{} {}", i18n.pick("移动", "Mov"), counts.moved),
+                            c.accent_subtle,
+                            c.accent,
+                        ))
+                        .child(badge_chip(
+                            format!("{} {}", i18n.pick("逻辑改", "Logic"), counts.logic_modified),
+                            c.mod_bg,
+                            c.mod_fg,
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .id("git-range-file-list")
+                        .max_h(px(210.))
+                        .overflow_y_scroll()
+                        .gap(px(3.))
+                        .children(file_rows),
+                )
+        });
 
         // Pre-build virtual target rows and category list rows before chaining builders.
         let special_rows = if has_repo {
@@ -781,8 +1115,44 @@ impl Render for GitPanelView {
                                 let r = this.right_ref.clone();
                                 this.launch_git_compare(&l, &r, cx);
                             })),
+                    )
+                    .child(
+                        Button::new("git-range-review-btn")
+                            .secondary()
+                            .small()
+                            .w_full()
+                            .icon(IconName::GitCommitHorizontal)
+                            .disabled(!has_repo || self.range_loading)
+                            .label(if self.range_loading {
+                                i18n.pick("正在分析提交范围...", "Analyzing commit range...")
+                                    .to_string()
+                            } else {
+                                format!(
+                                    "{} ({range_base_label}..{range_head_label})",
+                                    i18n.pick("提交范围审阅", "Range Review")
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_range_review(cx);
+                            })),
                     ),
             )
+            // Range review error or semantic classification card
+            .when_some(self.range_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(c.del_bg)
+                        .border_1()
+                        .border_color(c.del_gutter)
+                        .text_xs()
+                        .text_color(c.del_fg)
+                        .child(err),
+                )
+            })
+            .when_some(range_review_card, |el, card| el.child(card))
             // Virtual targets (WORKTREE / INDEX)
             .when_some(special_rows, |el, rows| el.child(rows))
             // Category selector & list of branches / tags / commits

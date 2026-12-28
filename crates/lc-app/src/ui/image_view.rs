@@ -21,8 +21,14 @@ use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
 use crate::theme::DiffThemeColors;
+use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+
+const IMAGE_PICK_FILTERS: &[FileFilter] = &[FileFilter::new(
+    "Images",
+    &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "ico"],
+)];
 
 const ZOOM_PRESETS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
 
@@ -366,6 +372,44 @@ impl ImageView {
         });
     }
 
+    fn browse_image_file(&mut self, is_left: bool, window: &Window, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let title = if is_left {
+            i18n.pick("选择左侧图片文件", "Select Left Image File")
+        } else {
+            i18n.pick("选择右侧图片文件", "Select Right Image File")
+        };
+        pick_file_async(
+            title,
+            IMAGE_PICK_FILTERS,
+            window,
+            cx,
+            move |this, path, window, cx| {
+                let display = path.to_string_lossy().into_owned();
+                if is_left {
+                    this.profile.left = Some(VfsUri::from_local_path(&path));
+                    this.left_path_input
+                        .update(cx, |s, cx| s.set_value(display, window, cx));
+                } else {
+                    this.profile.right = Some(VfsUri::from_local_path(&path));
+                    this.right_path_input
+                        .update(cx, |s, cx| s.set_value(display, window, cx));
+                }
+                let l_val = this.left_path_input.read(cx).value().trim().to_string();
+                let r_val = this.right_path_input.read(cx).value().trim().to_string();
+                if !l_val.is_empty()
+                    && !r_val.is_empty()
+                    && !l_val.ends_with("(sample)")
+                    && !r_val.ends_with("(sample)")
+                {
+                    this.load_from_inputs(window, cx);
+                } else {
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     fn render_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
@@ -380,6 +424,16 @@ impl ImageView {
             .child(status_dot(c.del_gutter))
             .child(div().flex_1().child(Input::new(&self.left_path_input).small()))
             .child(
+                Button::new("img-browse-left")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(i18n.t("file.browse"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.browse_image_file(true, window, cx);
+                    })),
+            )
+            .child(
                 Button::new("img-swap")
                     .ghost()
                     .xsmall()
@@ -388,6 +442,16 @@ impl ImageView {
             )
             .child(status_dot(c.add_gutter))
             .child(div().flex_1().child(Input::new(&self.right_path_input).small()))
+            .child(
+                Button::new("img-browse-right")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(i18n.t("file.browse"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.browse_image_file(false, window, cx);
+                    })),
+            )
             .child(
                 Button::new("img-load")
                     .primary()

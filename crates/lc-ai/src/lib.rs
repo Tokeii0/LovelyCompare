@@ -13,7 +13,10 @@ pub mod privacy;
 pub mod prompt;
 pub mod types;
 
-pub use client::{AiClient, chat_completions_endpoint, resolve_credential, resolve_credential_with};
+pub use client::{
+    AiClient, chat_completions_endpoint, ensure_offline_localhost_guard, is_loopback_base_url,
+    is_offline_preset, resolve_credential, resolve_credential_with,
+};
 pub use error::{AiError, AiResult};
 pub use lc_core::{AiConfig, AiPrivacyPolicy, AiProviderPreset, Locale};
 pub use privacy::{

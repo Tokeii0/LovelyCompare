@@ -4,9 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use lc_core::DiffKind;
 use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
 
+use crate::smali::{
+    DexFieldRef, DexMethodRef, DexTables, SmaliMethodInput, disassemble_method,
+    instruction_width_units,
+};
 use crate::{ApkError, ApkResult};
 
 const ENDIAN_CONSTANT: u32 = 0x1234_5678;
@@ -55,6 +60,9 @@ pub struct DexMethodInfo {
     pub bytecode_hash: Option<String>,
     /// BLAKE3 hex digest of the extracted Dalvik instruction opcode stream (obfuscation-resistant).
     pub opcode_hash: Option<String>,
+    /// Authentic Smali disassembly of this method's Dalvik bytecode (`None` for abstract/native).
+    #[serde(default)]
+    pub smali: Option<String>,
 }
 
 impl DexMethodInfo {
@@ -105,6 +113,30 @@ pub struct DexMethodModification {
     pub bytecode_changed: bool,
     pub opcode_changed: bool,
     pub access_flags_changed: bool,
+    /// Disassembled Smali of the method in the left APK (`None` if abstract/native).
+    #[serde(default)]
+    pub left_smali: Option<String>,
+    /// Disassembled Smali of the method in the right APK (`None` if abstract/native).
+    #[serde(default)]
+    pub right_smali: Option<String>,
+}
+
+/// Method-level diff entry carrying left/right Smali disassemblies for added, removed, and
+/// modified methods across all DEX classes (consumed by `ApkView` and HTML/Markdown reports).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexMethodDiff {
+    pub class_name: String,
+    pub method_key: String,
+    pub status: DiffKind,
+    pub left_insns_size: Option<u32>,
+    pub right_insns_size: Option<u32>,
+    pub bytecode_changed: bool,
+    pub opcode_changed: bool,
+    pub access_flags_changed: bool,
+    #[serde(default)]
+    pub left_smali: Option<String>,
+    #[serde(default)]
+    pub right_smali: Option<String>,
 }
 
 /// Per-class delta between left and right DEX aggregations.
@@ -149,6 +181,9 @@ pub struct DexDiff {
     pub opcode_similarity: f64,
     /// Class-name Jaccard similarity in `[0.0, 1.0]`.
     pub class_similarity: f64,
+    /// Method-level Smali diffs across all added, removed, and modified classes.
+    #[serde(default)]
+    pub method_diffs: Vec<DexMethodDiff>,
 }
 
 /// Internal parsed result for a single DEX file before multi-DEX aggregation.
@@ -310,22 +345,29 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
         type_descriptors.push(desc);
     }
 
-    // 3. Decode proto_ids
+    // 3. Decode proto_ids (both pretty human signature and raw Dalvik descriptor)
     let mut protos = Vec::with_capacity(proto_ids_size.min(65_536));
+    let mut raw_protos = Vec::with_capacity(proto_ids_size.min(65_536));
     for i in 0..proto_ids_size {
         let entry_off = checked_table_off(proto_ids_off, i, 12, bytes.len(), "proto_ids")?;
         let return_type_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
         let params_off = endian.read_u32(bytes, entry_off + 8)? as usize;
-        let return_type = type_descriptors
+        let raw_return_type = type_descriptors
             .get(return_type_idx)
-            .map(|d| format_dex_descriptor(d))
-            .unwrap_or_else(|| "void".to_string());
-        let params = if params_off == 0 {
+            .map(String::as_str)
+            .unwrap_or("V");
+        let return_type = format_dex_descriptor(raw_return_type);
+        let raw_params = if params_off == 0 {
             Vec::new()
         } else {
-            read_type_list(bytes, params_off, endian, &type_descriptors)?
+            read_type_list_raw(bytes, params_off, endian, &type_descriptors)?
         };
+        let params: Vec<String> = raw_params
+            .iter()
+            .map(|d| format_dex_descriptor(d))
+            .collect();
         protos.push(format!("({}) -> {}", params.join(", "), return_type));
+        raw_protos.push(format!("({}){}", raw_params.join(""), raw_return_type));
     }
 
     // 4. Decode field_ids
@@ -334,35 +376,78 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
         name: String,
     }
     let mut fields_table = Vec::with_capacity(field_ids_size.min(65_536));
+    let mut field_refs = Vec::with_capacity(field_ids_size.min(65_536));
     for i in 0..field_ids_size {
         let entry_off = checked_table_off(field_ids_off, i, 8, bytes.len(), "field_ids")?;
+        let class_idx = endian.read_u16(bytes, entry_off)? as usize;
         let type_idx = endian.read_u16(bytes, entry_off + 2)? as usize;
         let name_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
+        let class_descriptor = type_descriptors
+            .get(class_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("type@{class_idx}"));
+        let type_descriptor = type_descriptors
+            .get(type_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("type@{type_idx}"));
         let type_name = type_descriptors
             .get(type_idx)
             .map(|d| format_dex_descriptor(d))
             .unwrap_or_else(|| "?".to_string());
         let name = strings.get(name_idx).cloned().unwrap_or_default();
+        field_refs.push(DexFieldRef {
+            class_descriptor,
+            name: name.clone(),
+            type_descriptor,
+        });
         fields_table.push(RawField { type_name, name });
     }
 
     // 5. Decode method_ids
     struct RawMethod {
         signature: String,
+        raw_proto: String,
         name: String,
     }
     let mut methods_table = Vec::with_capacity(method_ids_size.min(131_072));
+    let mut method_refs = Vec::with_capacity(method_ids_size.min(131_072));
     for i in 0..method_ids_size {
         let entry_off = checked_table_off(method_ids_off, i, 8, bytes.len(), "method_ids")?;
+        let class_idx = endian.read_u16(bytes, entry_off)? as usize;
         let proto_idx = endian.read_u16(bytes, entry_off + 2)? as usize;
         let name_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
+        let class_descriptor = type_descriptors
+            .get(class_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("type@{class_idx}"));
         let signature = protos
             .get(proto_idx)
             .cloned()
             .unwrap_or_else(|| "() -> void".to_string());
+        let raw_proto = raw_protos
+            .get(proto_idx)
+            .cloned()
+            .unwrap_or_else(|| "()V".to_string());
         let name = strings.get(name_idx).cloned().unwrap_or_default();
-        methods_table.push(RawMethod { signature, name });
+        method_refs.push(DexMethodRef {
+            class_descriptor,
+            name: name.clone(),
+            proto_descriptor: raw_proto.clone(),
+        });
+        methods_table.push(RawMethod {
+            signature,
+            raw_proto,
+            name,
+        });
     }
+
+    let dex_tables = DexTables {
+        strings,
+        types: type_descriptors,
+        protos: raw_protos,
+        fields: field_refs,
+        methods: method_refs,
+    };
 
     // 6. Decode class_defs + class_data_item + code_item
     let mut classes = Vec::with_capacity(class_defs_size.min(65_536));
@@ -375,7 +460,8 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
         let source_file_idx = endian.read_u32(bytes, entry_off + 16)?;
         let class_data_off = endian.read_u32(bytes, entry_off + 24)? as usize;
 
-        let descriptor = type_descriptors
+        let descriptor = dex_tables
+            .types
             .get(class_idx)
             .cloned()
             .unwrap_or_default();
@@ -383,19 +469,23 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
         let superclass = if superclass_idx == NO_INDEX {
             None
         } else {
-            type_descriptors
+            dex_tables
+                .types
                 .get(superclass_idx as usize)
                 .map(|d| format_dex_descriptor(d))
         };
         let interfaces = if interfaces_off == 0 {
             Vec::new()
         } else {
-            read_type_list(bytes, interfaces_off, endian, &type_descriptors)?
+            read_type_list_raw(bytes, interfaces_off, endian, &dex_tables.types)?
+                .into_iter()
+                .map(|d| format_dex_descriptor(&d))
+                .collect()
         };
         let source_file = if source_file_idx == NO_INDEX {
             None
         } else {
-            strings.get(source_file_idx as usize).cloned()
+            dex_tables.strings.get(source_file_idx as usize).cloned()
         };
 
         let mut class_fields = Vec::new();
@@ -449,14 +539,43 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
                     let code_off = read_uleb128(bytes, &mut cursor)? as usize;
                     method_idx = method_idx.wrapping_add(diff);
 
-                    let (registers_size, insns_size, bytecode_hash, opcode_hash) =
-                        if code_off != 0 && code_off + 16 <= bytes.len() {
-                            parse_code_item(bytes, code_off, endian)?
-                        } else {
-                            (0, 0, None, None)
-                        };
+                    let parsed_code = if code_off != 0 && code_off + 16 <= bytes.len() {
+                        Some(parse_code_item(bytes, code_off, endian)?)
+                    } else {
+                        None
+                    };
 
                     if let Some(rm) = methods_table.get(method_idx as usize) {
+                        let (registers_size, insns_size, bytecode_hash, opcode_hash, smali) =
+                            match parsed_code {
+                                Some(code) => {
+                                    let smali = if code.insns.is_empty() {
+                                        None
+                                    } else {
+                                        Some(disassemble_method(
+                                            &SmaliMethodInput {
+                                                name: &rm.name,
+                                                proto_descriptor: &rm.raw_proto,
+                                                access_flags: m_flags,
+                                                registers_size: code.registers_size,
+                                                ins_size: code.ins_size,
+                                                outs_size: code.outs_size,
+                                                insns: &code.insns,
+                                            },
+                                            &dex_tables,
+                                        ))
+                                    };
+                                    (
+                                        code.registers_size,
+                                        code.insns_size,
+                                        code.bytecode_hash,
+                                        code.opcode_hash,
+                                        smali,
+                                    )
+                                }
+                                None => (0, 0, None, None, None),
+                            };
+
                         class_methods.push(DexMethodInfo {
                             name: rm.name.clone(),
                             signature: rm.signature.clone(),
@@ -466,6 +585,7 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
                             insns_size,
                             bytecode_hash,
                             opcode_hash,
+                            smali,
                         });
                     }
                 }
@@ -504,7 +624,7 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
     Ok(ParsedDexFile {
         summary,
         classes,
-        strings,
+        strings: dex_tables.strings,
     })
 }
 
@@ -558,6 +678,7 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
     let mut added_classes = Vec::new();
     let mut removed_classes = Vec::new();
     let mut modified_classes = Vec::new();
+    let mut method_diffs = Vec::new();
     let mut unchanged_class_count = 0usize;
 
     let mut added_methods_total = 0usize;
@@ -577,10 +698,44 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
             (None, Some(r_cls)) => {
                 added_classes.push(class_name.to_string());
                 added_methods_total += r_cls.methods.len();
+                let mut r_methods: Vec<(String, &DexMethodInfo)> =
+                    r_cls.methods.iter().map(|m| (m.key(), m)).collect();
+                r_methods.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, rm) in r_methods {
+                    method_diffs.push(DexMethodDiff {
+                        class_name: class_name.to_string(),
+                        method_key: k,
+                        status: DiffKind::Added,
+                        left_insns_size: None,
+                        right_insns_size: Some(rm.insns_size),
+                        bytecode_changed: true,
+                        opcode_changed: true,
+                        access_flags_changed: false,
+                        left_smali: None,
+                        right_smali: rm.smali.clone(),
+                    });
+                }
             }
             (Some(l_cls), None) => {
                 removed_classes.push(class_name.to_string());
                 removed_methods_total += l_cls.methods.len();
+                let mut l_methods: Vec<(String, &DexMethodInfo)> =
+                    l_cls.methods.iter().map(|m| (m.key(), m)).collect();
+                l_methods.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, lm) in l_methods {
+                    method_diffs.push(DexMethodDiff {
+                        class_name: class_name.to_string(),
+                        method_key: k,
+                        status: DiffKind::Removed,
+                        left_insns_size: Some(lm.insns_size),
+                        right_insns_size: None,
+                        bytecode_changed: true,
+                        opcode_changed: true,
+                        access_flags_changed: false,
+                        left_smali: lm.smali.clone(),
+                        right_smali: None,
+                    });
+                }
             }
             (Some(l_cls), Some(r_cls)) => {
                 let l_methods: BTreeMap<String, &DexMethodInfo> =
@@ -594,10 +749,25 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
 
                 for (k, rm) in &r_methods {
                     match l_methods.get(k) {
-                        None => added_m.push(k.clone()),
+                        None => {
+                            added_m.push(k.clone());
+                            method_diffs.push(DexMethodDiff {
+                                class_name: class_name.to_string(),
+                                method_key: k.clone(),
+                                status: DiffKind::Added,
+                                left_insns_size: None,
+                                right_insns_size: Some(rm.insns_size),
+                                bytecode_changed: true,
+                                opcode_changed: true,
+                                access_flags_changed: false,
+                                left_smali: None,
+                                right_smali: rm.smali.clone(),
+                            });
+                        }
                         Some(lm) => {
                             let bytecode_changed = lm.bytecode_hash != rm.bytecode_hash
-                                || lm.insns_size != rm.insns_size;
+                                || lm.insns_size != rm.insns_size
+                                || lm.smali != rm.smali;
                             let opcode_changed = lm.opcode_hash != rm.opcode_hash;
                             let access_flags_changed = lm.access_flags != rm.access_flags;
                             if bytecode_changed || opcode_changed || access_flags_changed {
@@ -608,14 +778,40 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                                     bytecode_changed,
                                     opcode_changed,
                                     access_flags_changed,
+                                    left_smali: lm.smali.clone(),
+                                    right_smali: rm.smali.clone(),
+                                });
+                                method_diffs.push(DexMethodDiff {
+                                    class_name: class_name.to_string(),
+                                    method_key: k.clone(),
+                                    status: DiffKind::Modified,
+                                    left_insns_size: Some(lm.insns_size),
+                                    right_insns_size: Some(rm.insns_size),
+                                    bytecode_changed,
+                                    opcode_changed,
+                                    access_flags_changed,
+                                    left_smali: lm.smali.clone(),
+                                    right_smali: rm.smali.clone(),
                                 });
                             }
                         }
                     }
                 }
-                for k in l_methods.keys() {
+                for (k, lm) in &l_methods {
                     if !r_methods.contains_key(k) {
                         removed_m.push(k.clone());
+                        method_diffs.push(DexMethodDiff {
+                            class_name: class_name.to_string(),
+                            method_key: k.clone(),
+                            status: DiffKind::Removed,
+                            left_insns_size: Some(lm.insns_size),
+                            right_insns_size: None,
+                            bytecode_changed: true,
+                            opcode_changed: true,
+                            access_flags_changed: false,
+                            left_smali: lm.smali.clone(),
+                            right_smali: None,
+                        });
                     }
                 }
 
@@ -700,18 +896,35 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
         string_similarity,
         opcode_similarity,
         class_similarity,
+        method_diffs,
     }
 }
 
-fn parse_code_item(
-    bytes: &[u8],
-    code_off: usize,
-    endian: DexEndian,
-) -> ApkResult<(u16, u32, Option<String>, Option<String>)> {
+struct ParsedCodeItem {
+    registers_size: u16,
+    ins_size: u16,
+    outs_size: u16,
+    insns_size: u32,
+    insns: Vec<u16>,
+    bytecode_hash: Option<String>,
+    opcode_hash: Option<String>,
+}
+
+fn parse_code_item(bytes: &[u8], code_off: usize, endian: DexEndian) -> ApkResult<ParsedCodeItem> {
     let registers_size = endian.read_u16(bytes, code_off)?;
+    let ins_size = endian.read_u16(bytes, code_off + 2)?;
+    let outs_size = endian.read_u16(bytes, code_off + 4)?;
     let insns_size = endian.read_u32(bytes, code_off + 12)?;
     if insns_size == 0 {
-        return Ok((registers_size, 0, None, None));
+        return Ok(ParsedCodeItem {
+            registers_size,
+            ins_size,
+            outs_size,
+            insns_size: 0,
+            insns: Vec::new(),
+            bytecode_hash: None,
+            opcode_hash: None,
+        });
     }
     let insns_start = code_off + 16;
     let byte_len = (insns_size as usize)
@@ -729,35 +942,38 @@ fn parse_code_item(
     let raw_insns = &bytes[insns_start..insns_end];
     let bytecode_hash = blake3::hash(raw_insns).to_hex().to_string();
 
-    let opcodes = extract_dalvik_opcodes(raw_insns, endian);
+    let mut insns = Vec::with_capacity(insns_size as usize);
+    for &[b0, b1] in raw_insns.as_chunks::<2>().0 {
+        let unit = match endian {
+            DexEndian::Little => u16::from_le_bytes([b0, b1]),
+            DexEndian::Big => u16::from_be_bytes([b0, b1]),
+        };
+        insns.push(unit);
+    }
+
+    let opcodes = extract_dalvik_opcodes(&insns);
     let opcode_hash = blake3::hash(&opcodes).to_hex().to_string();
 
-    Ok((
+    Ok(ParsedCodeItem {
         registers_size,
+        ins_size,
+        outs_size,
         insns_size,
-        Some(bytecode_hash),
-        Some(opcode_hash),
-    ))
+        insns,
+        bytecode_hash: Some(bytecode_hash),
+        opcode_hash: Some(opcode_hash),
+    })
 }
 
-/// Walk a Dalvik instruction stream (`insns` bytes) and extract the canonical sequence of Dalvik
-/// opcode bytes while skipping operands and inline switch/array payload tables.
-fn extract_dalvik_opcodes(raw_insns: &[u8], endian: DexEndian) -> Vec<u8> {
-    let unit_count = raw_insns.len() / 2;
+/// Walk a Dalvik instruction stream (`insns` 16-bit code units) and extract the canonical sequence
+/// of Dalvik opcode bytes while skipping operands and inline switch/array payload tables.
+fn extract_dalvik_opcodes(insns: &[u16]) -> Vec<u8> {
+    let unit_count = insns.len();
     let mut opcodes = Vec::with_capacity(unit_count / 2 + 1);
     let mut idx = 0usize;
 
-    let read_unit = |i: usize| -> u16 {
-        let b0 = raw_insns[i * 2];
-        let b1 = raw_insns[i * 2 + 1];
-        match endian {
-            DexEndian::Little => u16::from_le_bytes([b0, b1]),
-            DexEndian::Big => u16::from_be_bytes([b0, b1]),
-        }
-    };
-
     while idx < unit_count {
-        let unit = read_unit(idx);
+        let unit = insns[idx];
         let op = (unit & 0x00FF) as u8;
 
         // Handle Dalvik pseudo-instruction payload tables encoded with low byte 0x00.
@@ -766,28 +982,28 @@ fn extract_dalvik_opcodes(raw_insns: &[u8], endian: DexEndian) -> Vec<u8> {
                 0x0100 => {
                     // packed-switch-payload: 4 + size * 2 code units
                     if idx + 1 < unit_count {
-                        let size = read_unit(idx + 1) as usize;
-                        idx += 4usize.saturating_add(size.saturating_mul(2)).max(1);
+                        let size = usize::from(insns[idx + 1]);
+                        idx = idx.saturating_add(4usize.saturating_add(size.saturating_mul(2)).max(1));
                         continue;
                     }
                 }
                 0x0200 => {
                     // sparse-switch-payload: 2 + size * 4 code units
                     if idx + 1 < unit_count {
-                        let size = read_unit(idx + 1) as usize;
-                        idx += 2usize.saturating_add(size.saturating_mul(4)).max(1);
+                        let size = usize::from(insns[idx + 1]);
+                        idx = idx.saturating_add(2usize.saturating_add(size.saturating_mul(4)).max(1));
                         continue;
                     }
                 }
                 0x0300 => {
                     // fill-array-data-payload: 4 + ceil(size * element_width / 2) code units
                     if idx + 3 < unit_count {
-                        let elem_width = read_unit(idx + 1) as usize;
+                        let elem_width = usize::from(insns[idx + 1]);
                         let count =
-                            (read_unit(idx + 2) as usize) | ((read_unit(idx + 3) as usize) << 16);
+                            usize::from(insns[idx + 2]) | (usize::from(insns[idx + 3]) << 16);
                         let payload_units =
                             elem_width.saturating_mul(count).saturating_add(1) / 2;
-                        idx += 4usize.saturating_add(payload_units).max(1);
+                        idx = idx.saturating_add(4usize.saturating_add(payload_units).max(1));
                         continue;
                     }
                 }
@@ -796,33 +1012,14 @@ fn extract_dalvik_opcodes(raw_insns: &[u8], endian: DexEndian) -> Vec<u8> {
         }
 
         opcodes.push(op);
-        let step = dalvik_instruction_width_units(op);
+        let step = instruction_width_units(op);
         idx = idx.saturating_add(step);
     }
 
     opcodes
 }
 
-/// Dalvik bytecode instruction width in 16-bit code units for all standard opcodes `0x00..=0xFF`.
-const fn dalvik_instruction_width_units(op: u8) -> usize {
-    match op {
-        // 1-unit (10x, 12x, 11n, 11x, 10t)
-        0x00 | 0x01 | 0x04 | 0x07 | 0x0A..=0x12 | 0x1D | 0x1E | 0x21 | 0x27 | 0x28
-        | 0x3E..=0x43 | 0x73 | 0x79 | 0x7A | 0x7B..=0x8F | 0xB0..=0xCF | 0xE3..=0xF9 => 1,
-        // 2-unit (22x, 21t, 21s, 21h, 21c, 23x, 22b, 22t, 22s, 22c, 20t)
-        0x02 | 0x05 | 0x08 | 0x13 | 0x15 | 0x16 | 0x19 | 0x1A | 0x1C | 0x1F | 0x20 | 0x22
-        | 0x23 | 0x29 | 0x2D..=0x3D | 0x44..=0x6D | 0x90..=0xAF | 0xD0..=0xE2 | 0xFE | 0xFF => 2,
-        // 3-unit (32x, 31i, 31t, 31c, 35c, 3rc, 30t)
-        0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1B | 0x24..=0x26 | 0x2A..=0x2C | 0x6E..=0x72
-        | 0x74..=0x78 | 0xFC | 0xFD => 3,
-        // 4-unit (45cc, 4rcc invoke-polymorphic)
-        0xFA | 0xFB => 4,
-        // 5-unit (51l const-wide)
-        0x18 => 5,
-    }
-}
-
-fn read_type_list(
+fn read_type_list_raw(
     bytes: &[u8],
     offset: usize,
     endian: DexEndian,
@@ -842,7 +1039,7 @@ fn read_type_list(
         }
         let type_idx = endian.read_u16(bytes, pos)? as usize;
         if let Some(desc) = type_descriptors.get(type_idx) {
-            out.push(format_dex_descriptor(desc));
+            out.push(desc.clone());
         }
     }
     Ok(out)
@@ -1040,15 +1237,109 @@ pub struct DexBuildClass {
     pub methods: Vec<DexBuildMethod>,
 }
 
-/// Build a 100% spec-compliant `dex\n035\0` binary with valid Adler32 checksum, SHA-1 signature,
-/// sorted string/type/proto/field/method tables, `class_defs`, `class_data_item`, and `code_item`s.
-pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec<u8> {
+/// External strings, types, fields, and methods referenced by Dalvik bytecode in
+/// [`build_dex_bytes_with_refs`] (e.g. Android framework or JDK classes not defined in this DEX).
+#[derive(Debug, Clone, Default)]
+pub struct DexExternalRefs {
+    pub extra_strings: Vec<String>,
+    pub extra_types: Vec<String>,
+    /// External `(class_descriptor, field_name, type_descriptor)` entries.
+    pub extra_fields: Vec<(String, String, String)>,
+    /// External `(class_descriptor, method_name, return_descriptor, param_descriptors)` entries.
+    pub extra_methods: Vec<(String, String, String, Vec<String>)>,
+}
+
+/// Deterministic lookup map of sorted DEX `string_ids`, `type_ids`, `proto_ids`, `field_ids`,
+/// and `method_ids` indices computed by [`compute_dex_index_map`].
+#[derive(Debug, Clone)]
+pub struct DexIndexMap {
+    strings: Vec<String>,
+    string_idx: HashMap<String, u32>,
+    types: Vec<String>,
+    type_idx: HashMap<String, u32>,
+    protos: Vec<(String, String, Vec<String>)>,
+    proto_idx: HashMap<(String, Vec<String>), u32>,
+    field_list: Vec<(u16, u16, u32)>,
+    field_idx_map: HashMap<(u16, u16, u32), u32>,
+    method_list: Vec<(u16, u16, u32)>,
+    method_idx_map: HashMap<(u16, u16, u32), u32>,
+}
+
+impl DexIndexMap {
+    /// Look up the 0-based `string_ids` index of a string literal.
+    pub fn string(&self, s: &str) -> Option<u32> {
+        self.string_idx.get(s).copied()
+    }
+
+    /// Look up the 0-based `type_ids` index of a raw Dalvik type descriptor (e.g. `Ljava/lang/String;`).
+    pub fn type_id(&self, desc: &str) -> Option<u32> {
+        self.type_idx.get(desc).copied()
+    }
+
+    /// Look up the 0-based `field_ids` index of `(class_desc, field_name, type_desc)`.
+    pub fn field(&self, class_desc: &str, name: &str, type_desc: &str) -> Option<u32> {
+        let c = self.type_idx.get(class_desc).copied()? as u16;
+        let t = self.type_idx.get(type_desc).copied()? as u16;
+        let n = self.string_idx.get(name).copied()?;
+        self.field_idx_map.get(&(c, t, n)).copied()
+    }
+
+    /// Look up the 0-based `method_ids` index of `(class_desc, method_name, return_desc, param_descs)`.
+    pub fn method(
+        &self,
+        class_desc: &str,
+        name: &str,
+        return_desc: &str,
+        param_descs: &[&str],
+    ) -> Option<u32> {
+        let c = self.type_idx.get(class_desc).copied()? as u16;
+        let params: Vec<String> = param_descs.iter().map(|s| (*s).to_string()).collect();
+        let p = self
+            .proto_idx
+            .get(&(return_desc.to_string(), params))
+            .copied()? as u16;
+        let n = self.string_idx.get(name).copied()?;
+        self.method_idx_map.get(&(c, p, n)).copied()
+    }
+}
+
+/// Precompute the exact sorted DEX ID tables for `classes` + `refs` so callers can assemble
+/// Dalvik bytecode instructions referencing exact `string@`, `type@`, `field@`, and `method@`
+/// indices before calling [`build_dex_bytes_with_refs`].
+pub fn compute_dex_index_map(classes: &[DexBuildClass], refs: &DexExternalRefs) -> DexIndexMap {
     let mut string_set: BTreeSet<String> = BTreeSet::new();
     let mut type_set: BTreeSet<String> = BTreeSet::new();
-    let mut proto_set: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new(); // (shorty, ret, params)
+    let mut proto_set: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new();
 
-    for &s in extra_strings {
-        string_set.insert(s.to_string());
+    for s in &refs.extra_strings {
+        string_set.insert(s.clone());
+    }
+    for t in &refs.extra_types {
+        string_set.insert(t.clone());
+        type_set.insert(t.clone());
+    }
+    for (cls, name, ty) in &refs.extra_fields {
+        string_set.insert(cls.clone());
+        type_set.insert(cls.clone());
+        string_set.insert(name.clone());
+        string_set.insert(ty.clone());
+        type_set.insert(ty.clone());
+    }
+    for (cls, name, ret, params) in &refs.extra_methods {
+        string_set.insert(cls.clone());
+        type_set.insert(cls.clone());
+        string_set.insert(name.clone());
+        string_set.insert(ret.clone());
+        type_set.insert(ret.clone());
+        let mut shorty = String::new();
+        shorty.push(descriptor_to_shorty(ret));
+        for p in params {
+            string_set.insert(p.clone());
+            type_set.insert(p.clone());
+            shorty.push(descriptor_to_shorty(p));
+        }
+        string_set.insert(shorty.clone());
+        proto_set.insert((shorty, ret.clone(), params.clone()));
     }
 
     for cls in classes {
@@ -1083,42 +1374,58 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
     }
 
     let strings: Vec<String> = string_set.into_iter().collect();
-    let string_idx: HashMap<&str, u32> = strings
+    let string_idx: HashMap<String, u32> = strings
         .iter()
         .enumerate()
-        .map(|(i, s)| (s.as_str(), i as u32))
+        .map(|(i, s)| (s.clone(), i as u32))
         .collect();
 
     let types: Vec<String> = type_set.into_iter().collect();
-    let type_idx: HashMap<&str, u32> = types
+    let type_idx: HashMap<String, u32> = types
         .iter()
         .enumerate()
-        .map(|(i, s)| (s.as_str(), i as u32))
+        .map(|(i, s)| (s.clone(), i as u32))
         .collect();
 
     let protos: Vec<(String, String, Vec<String>)> = proto_set.into_iter().collect();
-    let proto_idx: HashMap<(&str, &[String]), u32> = protos
+    let proto_idx: HashMap<(String, Vec<String>), u32> = protos
         .iter()
         .enumerate()
-        .map(|(i, (_, ret, params))| ((ret.as_str(), params.as_slice()), i as u32))
+        .map(|(i, (_, ret, params))| ((ret.clone(), params.clone()), i as u32))
         .collect();
 
-    // Collect deduplicated field_ids & method_ids sorted by (class_idx, name_idx, type/proto_idx).
-    let mut field_entries: BTreeSet<(u16, u16, u32)> = BTreeSet::new(); // (class, type, name)
-    let mut method_entries: BTreeSet<(u16, u16, u32)> = BTreeSet::new(); // (class, proto, name)
+    let mut field_entries: BTreeSet<(u16, u16, u32)> = BTreeSet::new();
+    let mut method_entries: BTreeSet<(u16, u16, u32)> = BTreeSet::new();
+
+    for (cls, name, ty) in &refs.extra_fields {
+        let c_idx = type_idx.get(cls).copied().unwrap_or(0) as u16;
+        let t_idx = type_idx.get(ty).copied().unwrap_or(0) as u16;
+        let n_idx = string_idx.get(name).copied().unwrap_or(0);
+        field_entries.insert((c_idx, t_idx, n_idx));
+    }
+    for (cls, name, ret, params) in &refs.extra_methods {
+        let c_idx = type_idx.get(cls).copied().unwrap_or(0) as u16;
+        let p_idx = proto_idx
+            .get(&(ret.clone(), params.clone()))
+            .copied()
+            .unwrap_or(0) as u16;
+        let n_idx = string_idx.get(name).copied().unwrap_or(0);
+        method_entries.insert((c_idx, p_idx, n_idx));
+    }
+
     for cls in classes {
-        let c_idx = type_idx.get(cls.descriptor.as_str()).copied().unwrap_or(0) as u16;
+        let c_idx = type_idx.get(&cls.descriptor).copied().unwrap_or(0) as u16;
         for f in &cls.fields {
-            let t_idx = type_idx.get(f.type_descriptor.as_str()).copied().unwrap_or(0) as u16;
-            let n_idx = string_idx.get(f.name.as_str()).copied().unwrap_or(0);
+            let t_idx = type_idx.get(&f.type_descriptor).copied().unwrap_or(0) as u16;
+            let n_idx = string_idx.get(&f.name).copied().unwrap_or(0);
             field_entries.insert((c_idx, t_idx, n_idx));
         }
         for m in &cls.methods {
             let p_idx = proto_idx
-                .get(&(m.return_descriptor.as_str(), m.param_descriptors.as_slice()))
+                .get(&(m.return_descriptor.clone(), m.param_descriptors.clone()))
                 .copied()
                 .unwrap_or(0) as u16;
-            let n_idx = string_idx.get(m.name.as_str()).copied().unwrap_or(0);
+            let n_idx = string_idx.get(&m.name).copied().unwrap_or(0);
             method_entries.insert((c_idx, p_idx, n_idx));
         }
     }
@@ -1136,6 +1443,45 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
         .enumerate()
         .map(|(i, &k)| (k, i as u32))
         .collect();
+
+    DexIndexMap {
+        strings,
+        string_idx,
+        types,
+        type_idx,
+        protos,
+        proto_idx,
+        field_list,
+        field_idx_map,
+        method_list,
+        method_idx_map,
+    }
+}
+
+/// Build a 100% spec-compliant `dex\n035\0` binary with valid Adler32 checksum, SHA-1 signature,
+/// sorted string/type/proto/field/method tables, `class_defs`, `class_data_item`, and `code_item`s.
+pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec<u8> {
+    let refs = DexExternalRefs {
+        extra_strings: extra_strings.iter().map(|s| (*s).to_string()).collect(),
+        ..DexExternalRefs::default()
+    };
+    build_dex_bytes_with_refs(classes, &refs)
+}
+
+/// Build a spec-compliant `dex\n035\0` binary including external framework/library types, fields,
+/// and methods so Dalvik instructions resolve cleanly against real DEX tables.
+pub fn build_dex_bytes_with_refs(classes: &[DexBuildClass], refs: &DexExternalRefs) -> Vec<u8> {
+    let idx = compute_dex_index_map(classes, refs);
+    let strings = &idx.strings;
+    let string_idx = &idx.string_idx;
+    let types = &idx.types;
+    let type_idx = &idx.type_idx;
+    let protos = &idx.protos;
+    let proto_idx = &idx.proto_idx;
+    let field_list = &idx.field_list;
+    let field_idx_map = &idx.field_idx_map;
+    let method_list = &idx.method_list;
+    let method_idx_map = &idx.method_idx_map;
 
     // Layout fixed header + ID tables first, then append data section.
     let header_size = 112usize;
@@ -1157,7 +1503,7 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
 
     // 1. Write proto parameter type_lists (4-byte aligned)
     let mut proto_param_offs: Vec<u32> = Vec::with_capacity(protos.len());
-    for (_, _, params) in &protos {
+    for (_, _, params) in protos {
         if params.is_empty() {
             proto_param_offs.push(0);
         } else {
@@ -1165,7 +1511,7 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
             proto_param_offs.push((data_off + data.len()) as u32);
             data.extend_from_slice(&(params.len() as u32).to_le_bytes());
             for p in params {
-                let t = type_idx.get(p.as_str()).copied().unwrap_or(0) as u16;
+                let t = type_idx.get(p).copied().unwrap_or(0) as u16;
                 data.extend_from_slice(&t.to_le_bytes());
             }
         }
@@ -1173,7 +1519,7 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
 
     // 2. Write string_data_items
     let mut string_data_offs: Vec<u32> = Vec::with_capacity(strings.len());
-    for s in &strings {
+    for s in strings {
         string_data_offs.push((data_off + data.len()) as u32);
         let utf16_len = s.encode_utf16().count() as u32;
         write_uleb128(&mut data, utf16_len);
@@ -1184,12 +1530,12 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
     // 3. Write code_items & class_data_items for each class
     let mut class_data_offs: Vec<u32> = Vec::with_capacity(classes.len());
     for cls in classes {
-        let c_idx = type_idx.get(cls.descriptor.as_str()).copied().unwrap_or(0) as u16;
+        let c_idx = type_idx.get(&cls.descriptor).copied().unwrap_or(0) as u16;
         let mut static_f: Vec<(u32, u32)> = Vec::new();
         let mut inst_f: Vec<(u32, u32)> = Vec::new();
         for f in &cls.fields {
-            let t_idx = type_idx.get(f.type_descriptor.as_str()).copied().unwrap_or(0) as u16;
-            let n_idx = string_idx.get(f.name.as_str()).copied().unwrap_or(0);
+            let t_idx = type_idx.get(&f.type_descriptor).copied().unwrap_or(0) as u16;
+            let n_idx = string_idx.get(&f.name).copied().unwrap_or(0);
             let f_id = field_idx_map
                 .get(&(c_idx, t_idx, n_idx))
                 .copied()
@@ -1207,10 +1553,10 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
         let mut virtual_m: Vec<(u32, u32, u32)> = Vec::new();
         for m in &cls.methods {
             let p_idx = proto_idx
-                .get(&(m.return_descriptor.as_str(), m.param_descriptors.as_slice()))
+                .get(&(m.return_descriptor.clone(), m.param_descriptors.clone()))
                 .copied()
                 .unwrap_or(0) as u16;
-            let n_idx = string_idx.get(m.name.as_str()).copied().unwrap_or(0);
+            let n_idx = string_idx.get(&m.name).copied().unwrap_or(0);
             let m_id = method_idx_map
                 .get(&(c_idx, p_idx, n_idx))
                 .copied()
@@ -1221,10 +1567,17 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
             } else {
                 align4(&mut data);
                 let off = (data_off + data.len()) as u32;
-                let ins_size = m.param_descriptors.len() as u16 + u16::from(!m.is_direct);
+                let is_static = (m.access_flags & 0x0008) != 0;
+                let param_words: u16 = m
+                    .param_descriptors
+                    .iter()
+                    .map(|d| if d == "J" || d == "D" { 2u16 } else { 1u16 })
+                    .sum();
+                let ins_size = param_words + u16::from(!is_static);
+                let outs_size = compute_outs_size(&m.insns);
                 data.extend_from_slice(&m.registers_size.max(ins_size).to_le_bytes());
                 data.extend_from_slice(&ins_size.to_le_bytes());
-                data.extend_from_slice(&0u16.to_le_bytes()); // outs_size
+                data.extend_from_slice(&outs_size.to_le_bytes());
                 data.extend_from_slice(&0u16.to_le_bytes()); // tries_size
                 data.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
                 data.extend_from_slice(&(m.insns.len() as u32).to_le_bytes());
@@ -1314,33 +1667,33 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
         out.extend_from_slice(&off.to_le_bytes());
     }
     // type_ids
-    for t in &types {
-        let idx = string_idx.get(t.as_str()).copied().unwrap_or(0);
-        out.extend_from_slice(&idx.to_le_bytes());
+    for t in types {
+        let idx_val = string_idx.get(t).copied().unwrap_or(0);
+        out.extend_from_slice(&idx_val.to_le_bytes());
     }
     // proto_ids
     for (i, (shorty, ret, _)) in protos.iter().enumerate() {
-        let s_idx = string_idx.get(shorty.as_str()).copied().unwrap_or(0);
-        let r_idx = type_idx.get(ret.as_str()).copied().unwrap_or(0);
+        let s_idx = string_idx.get(shorty).copied().unwrap_or(0);
+        let r_idx = type_idx.get(ret).copied().unwrap_or(0);
         out.extend_from_slice(&s_idx.to_le_bytes());
         out.extend_from_slice(&r_idx.to_le_bytes());
         out.extend_from_slice(&proto_param_offs[i].to_le_bytes());
     }
     // field_ids
-    for (c, t, n) in field_list {
+    for &(c, t, n) in field_list {
         out.extend_from_slice(&c.to_le_bytes());
         out.extend_from_slice(&t.to_le_bytes());
         out.extend_from_slice(&n.to_le_bytes());
     }
     // method_ids
-    for (c, p, n) in method_list {
+    for &(c, p, n) in method_list {
         out.extend_from_slice(&c.to_le_bytes());
         out.extend_from_slice(&p.to_le_bytes());
         out.extend_from_slice(&n.to_le_bytes());
     }
     // class_defs
     for (i, cls) in classes.iter().enumerate() {
-        let c_idx = type_idx.get(cls.descriptor.as_str()).copied().unwrap_or(0);
+        let c_idx = type_idx.get(&cls.descriptor).copied().unwrap_or(0);
         let sup_idx = cls
             .superclass_descriptor
             .as_deref()
@@ -1371,6 +1724,48 @@ pub fn build_dex_bytes(classes: &[DexBuildClass], extra_strings: &[&str]) -> Vec
     out[8..12].copy_from_slice(&cksum.to_le_bytes());
 
     out
+}
+
+fn compute_outs_size(insns: &[u16]) -> u16 {
+    let mut max_outs = 0u16;
+    let mut pc = 0usize;
+    while pc < insns.len() {
+        let u0 = insns[pc];
+        let op = (u0 & 0x00FF) as u8;
+        if op == 0x00 {
+            match u0 {
+                0x0100 if pc + 1 < insns.len() => {
+                    let size = usize::from(insns[pc + 1]);
+                    pc = pc.saturating_add(4usize.saturating_add(size.saturating_mul(2)).max(1));
+                    continue;
+                }
+                0x0200 if pc + 1 < insns.len() => {
+                    let size = usize::from(insns[pc + 1]);
+                    pc = pc.saturating_add(2usize.saturating_add(size.saturating_mul(4)).max(1));
+                    continue;
+                }
+                0x0300 if pc + 3 < insns.len() => {
+                    let elem_width = usize::from(insns[pc + 1]);
+                    let count = usize::from(insns[pc + 2]) | (usize::from(insns[pc + 3]) << 16);
+                    let payload_units = elem_width.saturating_mul(count).saturating_add(1) / 2;
+                    pc = pc.saturating_add(4usize.saturating_add(payload_units).max(1));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match op {
+            0x6e..=0x72 | 0xfa | 0xfc => {
+                max_outs = max_outs.max((u0 >> 12) & 0x0F);
+            }
+            0x74..=0x78 | 0xfb | 0xfd => {
+                max_outs = max_outs.max((u0 >> 8) & 0xFF);
+            }
+            _ => {}
+        }
+        pc += instruction_width_units(op);
+    }
+    max_outs
 }
 
 fn descriptor_to_shorty(desc: &str) -> char {

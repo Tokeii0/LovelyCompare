@@ -20,7 +20,7 @@ use crate::engine::{
     PairSimilarityMatch, PlagiarismRisk, PreparedDocument, ScoringMode, SimilarityConfig,
     compare_prepared, resolve_language,
 };
-use crate::hash::{EvidenceDigest, compute_digest_bytes};
+use crate::hash::{EvidenceDigest, compute_digest_bytes, count_lines_bytes};
 use crate::tokenizer::SourceLanguage;
 use crate::winnow::InvertedIndex;
 use crate::{ENGINE_VERSION, PlagiarismError, PlagiarismResult};
@@ -961,6 +961,34 @@ fn load_single_disk_file(
         return Ok(None);
     }
 
+    if is_office_doc_path(path) {
+        let extracted = match lc_docs::extract_document_file(path) {
+            Ok(doc) => doc,
+            Err(err) => {
+                skipped.push(format!("{} (office/PDF extract error: {err})", path.display()));
+                return Ok(None);
+            }
+        };
+        let content = extracted.plain_text_for_plagiarism();
+        if content.trim().is_empty() {
+            skipped.push(format!("{} (no extractable document text)", path.display()));
+            return Ok(None);
+        }
+        let digest = EvidenceDigest {
+            sha256: extracted.sha256,
+            blake3: extracted.blake3,
+            byte_len: extracted.file_size,
+            line_count: count_lines_bytes(content.as_bytes()),
+        };
+        return Ok(Some(RawCollectedFile {
+            id,
+            origin: path.to_string_lossy().into_owned(),
+            language: SourceLanguage::PlainText,
+            content,
+            digest,
+        }));
+    }
+
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(err) => {
@@ -1139,6 +1167,44 @@ fn extract_zip_archive<R: Read + std::io::Seek>(
             continue;
         }
 
+        if is_office_doc_path(entry_path) {
+            let extracted = match lc_docs::extract_document_bytes(&clean_name, &buf) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    skipped.push(format!(
+                        "{archive_name}!{clean_name} (office/PDF extract error: {err})"
+                    ));
+                    continue;
+                }
+            };
+            let content = extracted.plain_text_for_plagiarism();
+            if content.trim().is_empty() {
+                skipped.push(format!(
+                    "{archive_name}!{clean_name} (no extractable document text)"
+                ));
+                continue;
+            }
+            let digest = EvidenceDigest {
+                sha256: extracted.sha256,
+                blake3: extracted.blake3,
+                byte_len: extracted.file_size,
+                line_count: count_lines_bytes(content.as_bytes()),
+            };
+            let id = if prefix.is_empty() {
+                format!("{archive_name}!{clean_name}")
+            } else {
+                format!("{prefix}{clean_name}")
+            };
+            out.push(RawCollectedFile {
+                id,
+                origin: format!("zip://{archive_name}!{clean_name}"),
+                language: SourceLanguage::PlainText,
+                content,
+                digest,
+            });
+            continue;
+        }
+
         if looks_binary(&buf) {
             skipped.push(format!("{archive_name}!{clean_name} (binary skipped)"));
             continue;
@@ -1188,6 +1254,19 @@ fn is_zip_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
+fn is_office_doc_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "docx" | "docm" | "pptx" | "pptm" | "pdf"
+    )
+}
+
+fn is_office_doc_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_office_doc_extension)
+}
+
 fn matches_extension_filter(path: &Path, config: &SimilarityConfig) -> bool {
     let ext = match path.extension().and_then(|e| e.to_str()) {
         Some(e) => e,
@@ -1200,7 +1279,7 @@ fn matches_extension_filter(path: &Path, config: &SimilarityConfig) -> bool {
             .iter()
             .any(|allowed| allowed.trim().trim_start_matches('.').eq_ignore_ascii_case(&lower));
     }
-    SourceLanguage::is_default_scannable_extension(ext)
+    SourceLanguage::is_default_scannable_extension(ext) || is_office_doc_extension(ext)
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {

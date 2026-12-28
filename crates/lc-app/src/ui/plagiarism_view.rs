@@ -35,9 +35,30 @@ use uuid::Uuid;
 use crate::i18n::I18n;
 use crate::state::TabKind;
 use crate::theme::DiffThemeColors;
+use crate::ui::file_picker::{FileFilter, pick_file_async, pick_folder_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+
+const PLAG_FILE_FILTERS: &[FileFilter] = &[
+    FileFilter::new(
+        "Archives, Office Docs & Source",
+        &[
+            "zip", "docx", "pptx", "pdf", "rs", "py", "ts", "tsx", "js", "java", "kt", "go", "c",
+            "cpp", "cs", "php", "swift", "smali", "sql", "md", "txt",
+        ],
+    ),
+    FileFilter::new("ZIP Archives", &["zip"]),
+    FileFilter::new("Office & PDF Documents", &["docx", "pptx", "pdf"]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlagRootTarget {
+    Corpus,
+    Left,
+    Right,
+    Peer,
+}
 
 /// Supported forensic appraisal workflows in [`PlagiarismView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1126,6 +1147,80 @@ impl PlagiarismView {
             )
     }
 
+    fn browse_plagiarism_root(
+        &mut self,
+        target: PlagRootTarget,
+        folder_mode: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let i18n = self.rt.i18n();
+        if folder_mode {
+            let title = match target {
+                PlagRootTarget::Corpus => i18n.pick("选择目标语料库文件夹", "Select Target Corpus Folder"),
+                PlagRootTarget::Left => i18n.pick("选择左侧项目文件夹", "Select Left Root Folder"),
+                PlagRootTarget::Right => i18n.pick("选择右侧项目文件夹", "Select Right Root Folder"),
+                PlagRootTarget::Peer => i18n.pick("选择语料库文件夹", "Select Peer Corpus Folder"),
+            };
+            pick_folder_async(title, window, cx, move |this, path, window, cx| {
+                this.append_path_to_target(target, path, window, cx);
+            });
+        } else {
+            let title = match target {
+                PlagRootTarget::Corpus => {
+                    i18n.pick("选择目标文件 / ZIP / 文档", "Select Target File / ZIP / Document")
+                }
+                PlagRootTarget::Left => {
+                    i18n.pick("选择左侧文件 / ZIP / 文档", "Select Left File / ZIP / Document")
+                }
+                PlagRootTarget::Right => {
+                    i18n.pick("选择右侧文件 / ZIP / 文档", "Select Right File / ZIP / Document")
+                }
+                PlagRootTarget::Peer => {
+                    i18n.pick("选择语料库文件 / ZIP / 文档", "Select Corpus File / ZIP / Document")
+                }
+            };
+            pick_file_async(
+                title,
+                PLAG_FILE_FILTERS,
+                window,
+                cx,
+                move |this, path, window, cx| {
+                    this.append_path_to_target(target, path, window, cx);
+                },
+            );
+        }
+    }
+
+    fn append_path_to_target(
+        &mut self,
+        target: PlagRootTarget,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = match target {
+            PlagRootTarget::Corpus => &self.corpus_roots_input,
+            PlagRootTarget::Left => &self.left_roots_input,
+            PlagRootTarget::Right => &self.right_roots_input,
+            PlagRootTarget::Peer => &self.peer_roots_input,
+        };
+        let addition = path.to_string_lossy().into_owned();
+        let existing = input.read(cx).value().trim().to_string();
+        let updated = if existing.is_empty() {
+            addition
+        } else if existing
+            .split(';')
+            .any(|part| part.trim().eq_ignore_ascii_case(&addition))
+        {
+            existing
+        } else {
+            format!("{existing}; {addition}")
+        };
+        input.update(cx, |s, cx| s.set_value(updated, window, cx));
+        cx.notify();
+    }
+
     fn render_inputs_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
@@ -1145,7 +1240,7 @@ impl PlagiarismView {
                             .h(px(34.))
                             .w_full()
                             .px(px(10.))
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .items_center()
                             .child(icon_14(IconName::Search, c.accent))
                             .child(
@@ -1161,6 +1256,36 @@ impl PlagiarismView {
                                     .flex_1()
                                     .min_w(px(160.))
                                     .child(Input::new(&self.corpus_roots_input).xsmall().cleanable(true)),
+                            )
+                            .child(
+                                Button::new("plag-corpus-browse-dir")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip(i18n.t("file.browse_folder"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_plagiarism_root(
+                                            PlagRootTarget::Corpus,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("plag-corpus-browse-file")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FileArchive)
+                                    .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_plagiarism_root(
+                                            PlagRootTarget::Corpus,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
                             )
                             .child(
                                 Button::new("plag-snippet-lang")
@@ -1218,7 +1343,7 @@ impl PlagiarismView {
                     h_flex()
                         .flex_1()
                         .px(px(10.))
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .items_center()
                         .min_w(px(0.))
                         .child(status_dot(c.del_gutter))
@@ -1235,6 +1360,36 @@ impl PlagiarismView {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .child(Input::new(&self.left_roots_input).xsmall().cleanable(true)),
+                        )
+                        .child(
+                            Button::new("plag-left-browse-dir")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .tooltip(i18n.t("file.browse_folder"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_plagiarism_root(
+                                        PlagRootTarget::Left,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("plag-left-browse-file")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FileArchive)
+                                .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_plagiarism_root(
+                                        PlagRootTarget::Left,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                })),
                         ),
                 )
                 .child(hairline_v(&c))
@@ -1242,7 +1397,7 @@ impl PlagiarismView {
                     h_flex()
                         .flex_1()
                         .px(px(10.))
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .items_center()
                         .min_w(px(0.))
                         .child(status_dot(c.add_gutter))
@@ -1259,6 +1414,36 @@ impl PlagiarismView {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .child(Input::new(&self.right_roots_input).xsmall().cleanable(true)),
+                        )
+                        .child(
+                            Button::new("plag-right-browse-dir")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .tooltip(i18n.t("file.browse_folder"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_plagiarism_root(
+                                        PlagRootTarget::Right,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("plag-right-browse-file")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FileArchive)
+                                .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_plagiarism_root(
+                                        PlagRootTarget::Right,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                })),
                         ),
                 )
                 .into_any_element(),
@@ -1266,7 +1451,7 @@ impl PlagiarismView {
                 .h(px(36.))
                 .w_full()
                 .px(px(10.))
-                .gap(px(8.))
+                .gap(px(6.))
                 .items_center()
                 .bg(c.surface_panel)
                 .child(icon_14(IconName::Grid2x2, c.accent))
@@ -1283,6 +1468,26 @@ impl PlagiarismView {
                         .flex_1()
                         .min_w(px(0.))
                         .child(Input::new(&self.peer_roots_input).xsmall().cleanable(true)),
+                )
+                .child(
+                    Button::new("plag-peer-browse-dir")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::FolderOpen)
+                        .tooltip(i18n.t("file.browse_folder"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_plagiarism_root(PlagRootTarget::Peer, true, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("plag-peer-browse-file")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::FileArchive)
+                        .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_plagiarism_root(PlagRootTarget::Peer, false, window, cx);
+                        })),
                 )
                 .into_any_element(),
         }

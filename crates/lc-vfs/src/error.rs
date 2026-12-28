@@ -55,6 +55,18 @@ pub enum VfsError {
     #[error("Git repository error: {0}")]
     Git(String),
 
+    #[error("WebDAV error: {0}")]
+    WebDav(String),
+
+    #[error("S3 / object storage error: {0}")]
+    S3(String),
+
+    #[error("FTP / FTPS error: {0}")]
+    Ftp(String),
+
+    #[error("filesystem watch error: {0}")]
+    Watch(String),
+
     #[error("filter configuration error: {0}")]
     Filter(String),
 

@@ -28,9 +28,18 @@ use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
 use crate::theme::DiffThemeColors;
+use crate::ui::file_picker::{pick_file_async, save_file_async};
 use crate::ui::syntax_render::{build_styled_code_line, language_display_name};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergePathSlot {
+    Left,
+    Base,
+    Right,
+    Output,
+}
 
 pub struct MergeView {
     pub tab_id: Uuid,
@@ -653,6 +662,73 @@ impl MergeView {
     // Rendering
     // =========================================================================
 
+    fn browse_merge_path(&mut self, slot: MergePathSlot, window: &Window, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        match slot {
+            MergePathSlot::Output => {
+                let default_name = self
+                    .profile
+                    .output
+                    .as_ref()
+                    .or(self.profile.left.as_ref())
+                    .and_then(VfsUri::file_name)
+                    .unwrap_or_else(|| "merged_output.txt".to_string());
+                save_file_async(
+                    i18n.pick("选择合并输出文件路径", "Select Merged Output File"),
+                    default_name,
+                    &[],
+                    window,
+                    cx,
+                    |this, path, window, cx| {
+                        let uri = VfsUri::from_local_path(&path);
+                        let display = uri.to_string();
+                        this.profile.output = Some(uri);
+                        this.output_path_input
+                            .update(cx, |s, cx| s.set_value(display, window, cx));
+                        cx.notify();
+                    },
+                );
+            }
+            MergePathSlot::Left | MergePathSlot::Base | MergePathSlot::Right => {
+                let title = match slot {
+                    MergePathSlot::Left => i18n.pick("选择左侧文件 (Ours)", "Select Left File (Ours)"),
+                    MergePathSlot::Base => i18n.pick("选择基准文件 (Base)", "Select Base File (Ancestor)"),
+                    MergePathSlot::Right => i18n.pick("选择右侧文件 (Theirs)", "Select Right File (Theirs)"),
+                    MergePathSlot::Output => "",
+                };
+                pick_file_async(title, &[], window, cx, move |this, path, window, cx| {
+                    let uri = VfsUri::from_local_path(&path);
+                    let display = uri.to_string();
+                    match slot {
+                        MergePathSlot::Left => {
+                            this.profile.left = Some(uri);
+                            this.left_path_input
+                                .update(cx, |s, cx| s.set_value(display, window, cx));
+                        }
+                        MergePathSlot::Base => {
+                            this.profile.base = Some(uri);
+                            this.base_path_input
+                                .update(cx, |s, cx| s.set_value(display, window, cx));
+                        }
+                        MergePathSlot::Right => {
+                            this.profile.right = Some(uri);
+                            this.right_path_input
+                                .update(cx, |s, cx| s.set_value(display, window, cx));
+                        }
+                        MergePathSlot::Output => {}
+                    }
+                    let has_l = !this.left_path_input.read(cx).value().trim().is_empty();
+                    let has_r = !this.right_path_input.read(cx).value().trim().is_empty();
+                    if has_l && has_r {
+                        this.load_from_inputs(window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                });
+            }
+        }
+    }
+
     fn render_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
@@ -668,21 +744,33 @@ impl MergeView {
                 i18n.pick("左", "L"),
                 c.del_gutter,
                 &self.left_path_input,
+                "mv-browse-left",
+                MergePathSlot::Left,
+                cx,
             ))
             .child(self.path_field(
                 i18n.pick("基", "B"),
                 c.text_muted,
                 &self.base_path_input,
+                "mv-browse-base",
+                MergePathSlot::Base,
+                cx,
             ))
             .child(self.path_field(
                 i18n.pick("右", "R"),
                 c.add_gutter,
                 &self.right_path_input,
+                "mv-browse-right",
+                MergePathSlot::Right,
+                cx,
             ))
             .child(self.path_field(
                 i18n.pick("输出", "Out"),
                 c.accent,
                 &self.output_path_input,
+                "mv-browse-output",
+                MergePathSlot::Output,
+                cx,
             ))
             .child(
                 Button::new("mv-load")
@@ -701,8 +789,12 @@ impl MergeView {
         tag: &'static str,
         dot: Hsla,
         input: &Entity<InputState>,
+        browse_id: &'static str,
+        slot: MergePathSlot,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = self.rt.colors;
+        let i18n = self.rt.i18n();
         h_flex()
             .flex_1()
             .min_w_0()
@@ -717,6 +809,16 @@ impl MergeView {
                     .child(tag),
             )
             .child(div().flex_1().min_w_0().child(Input::new(input).xsmall()))
+            .child(
+                Button::new(browse_id)
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(i18n.t("file.browse"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.browse_merge_path(slot, window, cx);
+                    })),
+            )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {

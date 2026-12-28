@@ -9,6 +9,7 @@ use lc_core::{DiffKind, Locale, ThemeId, tr};
 use crate::ApkResult;
 use crate::diff::ApkCompareReport;
 use crate::signature::ApkCertificateInfo;
+use crate::smali::diff_smali_text;
 
 /// Export a self-contained HTML5 Android APK forensic comparison report styled with the chosen
 /// [`ThemeId`] and localized in [`Locale`] (zero external CDN assets, full XSS escaping).
@@ -81,7 +82,13 @@ pub fn export_apk_html(report: &ApkCompareReport, theme: ThemeId, locale: Locale
     .badge.mod {{ background: var(--mod-bg); color: var(--mod-fg); }}
     tr.added {{ background: var(--add-bg); }}
     tr.removed {{ background: var(--del-bg); }}
-    tr.modified {{ background: var(--mod-bg); }}"
+    tr.modified {{ background: var(--mod-bg); }}
+    details.smali {{ border-top: 1px solid var(--border); padding: 8px 14px; }}
+    details.smali summary {{ cursor: pointer; font-weight: 600; }}
+    pre.smali-code {{ margin: 8px 0 4px 0; padding: 10px 12px; background: var(--editor); border: 1px solid var(--border); border-radius: 4px; overflow-x: auto; font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace; font-size: 12px; line-height: 1.45; }}
+    .smali-add {{ display: block; background: var(--add-bg); color: var(--add-fg); }}
+    .smali-del {{ display: block; background: var(--del-bg); color: var(--del-fg); }}
+    .smali-ctx {{ display: block; }}"
     );
     let _ = writeln!(out, "  </style>");
     let _ = writeln!(out, "</head>");
@@ -380,6 +387,36 @@ pub fn export_apk_html(report: &ApkCompareReport, theme: ThemeId, locale: Locale
         );
     }
     let _ = writeln!(out, "    </tbody></table>");
+    let smali_methods: Vec<_> = report
+        .dex_diff
+        .method_diffs
+        .iter()
+        .filter(|m| m.left_smali.is_some() || m.right_smali.is_some())
+        .take(32)
+        .collect();
+    for m in smali_methods {
+        let diff_lines = diff_smali_text(m.left_smali.as_deref(), m.right_smali.as_deref());
+        let _ = writeln!(
+            out,
+            "    <details class=\"smali\"><summary class=\"mono\">[{:?}] {}::{}</summary><pre class=\"smali-code\">",
+            m.status,
+            escape_html(&m.class_name),
+            escape_html(&m.method_key)
+        );
+        for line in diff_lines {
+            let (cls, prefix) = match line.kind {
+                DiffKind::Added => ("smali-add", "+ "),
+                DiffKind::Removed => ("smali-del", "- "),
+                _ => ("smali-ctx", "  "),
+            };
+            let _ = writeln!(
+                out,
+                "<span class=\"{cls}\">{prefix}{}</span>",
+                escape_html(&line.text)
+            );
+        }
+        let _ = writeln!(out, "</pre></details>");
+    }
     let _ = writeln!(out, "  </section>");
 
     // 5. Native SO ABIs & Size Category Breakdown
@@ -627,6 +664,36 @@ pub fn export_apk_markdown(report: &ApkCompareReport) -> String {
             );
         }
         let _ = writeln!(out);
+    }
+
+    let md_smali_methods: Vec<_> = report
+        .dex_diff
+        .method_diffs
+        .iter()
+        .filter(|m| m.left_smali.is_some() || m.right_smali.is_some())
+        .take(32)
+        .collect();
+    if !md_smali_methods.is_empty() {
+        let _ = writeln!(out, "### Method-Level Smali Diffs\n");
+        for m in md_smali_methods {
+            let _ = writeln!(
+                out,
+                "#### `[{:?}] {}::{}`\n",
+                m.status,
+                escape_md(&m.class_name),
+                escape_md(&m.method_key)
+            );
+            let _ = writeln!(out, "```diff");
+            for line in diff_smali_text(m.left_smali.as_deref(), m.right_smali.as_deref()) {
+                let prefix = match line.kind {
+                    DiffKind::Added => "+ ",
+                    DiffKind::Removed => "- ",
+                    _ => "  ",
+                };
+                let _ = writeln!(out, "{prefix}{}", line.text);
+            }
+            let _ = writeln!(out, "```\n");
+        }
     }
 
     if !report.native_lib_diff.abi_summaries.is_empty() {

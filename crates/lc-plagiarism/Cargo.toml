@@ -9,6 +9,7 @@ description = "Forensic code plagiarism detection, AST/token canonicalization, a
 [dependencies]
 lc-core = { workspace = true }
 lc-diff = { path = "../lc-diff" }
+lc-docs = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

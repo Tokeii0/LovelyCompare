@@ -14,6 +14,7 @@
 //! - Manual Line Alignment anchors, hunk navigation, HTML & Unified Patch report export.
 
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -24,13 +25,13 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_core::{
-    ComparisonRules, DiffAlgorithmKind, DiffKind, FileFormatRule, ReportDocument,
-    ReportSection, ReportSummary, SessionKind, SessionProfile, VfsUri,
-    export_html_report_with_theme, export_unified_patch,
+    ComparisonRules, DiffAlgorithmKind, DiffKind, FileFormatRule, GrammarElementKind, GrammarRule,
+    ReportDocument, ReportSection, ReportSummary, SessionKind, SessionProfile, VfsUri,
+    export_html_report_with_theme, export_markdown_report, export_unified_patch,
 };
 use lc_diff::{
     AlignedRow, AstDiffOptions, AstDiffResult, DiffHunk, DiffImportance, DiffOptions, DiffResult,
-    DiffSide, EditableTextDoc, InlineSpan, InlineTag, LineEnding, ManualAlignment,
+    DiffSide, EditableTextDoc, InlineSpan, InlineTag, LineEnding, ManualAlignment, RuleEngine,
     SemanticDeltaKind, SymbolKind, SyntaxSpan, TextEncoding, ast_diff_for_path,
     build_line_detail_strip, copy_hunk_left_to_right, copy_hunk_right_to_left, delete_hunk,
     detect_language, diff_text, highlight_lines,
@@ -40,6 +41,7 @@ use uuid::Uuid;
 
 use crate::state::{AstOutlineItem, FocusedLineDetail};
 use crate::theme::DiffThemeColors;
+use crate::ui::file_picker::pick_file_async;
 use crate::ui::syntax_render::{
     build_styled_code_line, cached_supported_languages, language_display_name,
 };
@@ -49,12 +51,40 @@ use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
 const DIFF_ROW_HEIGHT_PX: f32 = 22.0;
 const CENTER_GUTTER_WIDTH_PX: f32 = 48.0;
 const MINIMAP_WIDTH_PX: f32 = 14.0;
+/// Collapse runs of strictly more than 7 consecutive unchanged rows when Fold Unchanged is active.
+const FOLD_MIN_UNCHANGED_RUN: usize = 8;
+/// Preserve ±3 context lines around every diff hunk when folding unchanged runs.
+const FOLD_CONTEXT_LINES: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffRowFilter {
     All,
     DiffsOnly,
     EqualOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextExportFormat {
+    Html,
+    Markdown,
+    Patch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VisibleRowItem {
+    Row(usize),
+    Folded {
+        start_row: usize,
+        end_row: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchHit {
+    row_ix: usize,
+    side: DiffSide,
+    line_idx: usize,
+    byte_range: Range<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,19 +117,37 @@ pub struct TextDiffView {
 
     left_doc: EditableTextDoc,
     right_doc: EditableTextDoc,
+    focus_handle: FocusHandle,
     left_path_input: Entity<InputState>,
     right_path_input: Entity<InputState>,
     inline_edit_input: Entity<InputState>,
     lang_filter_input: Entity<InputState>,
+    find_input: Entity<InputState>,
+    replace_input: Entity<InputState>,
+    annotation_input: Entity<InputState>,
 
     editing_target: Option<(DiffSide, usize)>,
     last_edit_side: DiffSide,
 
     diff_filter: DiffRowFilter,
+    fold_unchanged: bool,
+    expanded_folds: BTreeSet<usize>,
     algorithm: DiffAlgorithmKind,
     ast_semantic_mode: bool,
     ignore_whitespace: bool,
     ignore_comments: bool,
+
+    find_bar_open: bool,
+    find_regex: bool,
+    find_case_sensitive: bool,
+    find_target_side: DiffSide,
+    find_error: Option<String>,
+    search_matches: Vec<SearchHit>,
+    search_hits_by_cell: HashMap<(usize, bool), Vec<(Range<usize>, bool)>>,
+    current_match_idx: Option<usize>,
+
+    bookmarks: BTreeMap<usize, String>,
+    annotation_editing_row: Option<usize>,
 
     syntax_enabled: bool,
     selected_language: String,
@@ -112,7 +160,7 @@ pub struct TextDiffView {
     manual_alignment: ManualAlignment,
     pending_left_anchor: Option<usize>,
 
-    visible_row_indices: Vec<usize>,
+    visible_items: Vec<VisibleRowItem>,
     row_to_visible: Vec<Option<usize>>,
     hunk_first_visible: Vec<Option<usize>>,
     selected_row: Option<usize>,
@@ -165,6 +213,18 @@ impl TextDiffView {
         let lang_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter 90+ languages (rust, ts, smali...)")
         });
+        let find_placeholder = rt.i18n().t("text.find_placeholder").to_string();
+        let replace_placeholder = rt.i18n().t("text.replace_placeholder").to_string();
+        let annotation_placeholder = rt
+            .i18n()
+            .pick("输入审阅批注并按 Enter 保存...", "Enter review annotation and press Enter...")
+            .to_string();
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder(find_placeholder));
+        let replace_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(replace_placeholder));
+        let annotation_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(annotation_placeholder));
+        let focus_handle = cx.focus_handle();
 
         let sub_left = cx.subscribe_in(
             &left_path_input,
@@ -216,6 +276,42 @@ impl TextDiffView {
             },
         );
 
+        let sub_find = cx.subscribe_in(
+            &find_input,
+            window,
+            |this, _, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::Change => {
+                    this.recompute_search_matches(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if this.search_matches.is_empty() {
+                        this.recompute_search_matches(cx);
+                    }
+                    this.jump_search_match(true, cx);
+                }
+                _ => {}
+            },
+        );
+        let sub_replace = cx.subscribe_in(
+            &replace_input,
+            window,
+            |this, _, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.replace_current_match(cx);
+                }
+            },
+        );
+        let sub_annotation = cx.subscribe_in(
+            &annotation_input,
+            window,
+            |this, _, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_active_annotation(cx);
+                }
+            },
+        );
+
         let algorithm = profile.rules.algorithm;
         let ast_semantic_mode = profile.rules.use_ast_semantics;
         let ignore_whitespace = profile.rules.ignore_whitespace;
@@ -243,17 +339,33 @@ impl TextDiffView {
             focused_right_line: None,
             left_doc,
             right_doc,
+            focus_handle,
             left_path_input,
             right_path_input,
             inline_edit_input,
             lang_filter_input,
+            find_input,
+            replace_input,
+            annotation_input,
             editing_target: None,
             last_edit_side: DiffSide::Right,
             diff_filter: DiffRowFilter::All,
+            fold_unchanged: false,
+            expanded_folds: BTreeSet::new(),
             algorithm,
             ast_semantic_mode,
             ignore_whitespace,
             ignore_comments,
+            find_bar_open: false,
+            find_regex: false,
+            find_case_sensitive: false,
+            find_target_side: DiffSide::Right,
+            find_error: None,
+            search_matches: Vec::new(),
+            search_hits_by_cell: HashMap::new(),
+            current_match_idx: None,
+            bookmarks: BTreeMap::new(),
+            annotation_editing_row: None,
             syntax_enabled: true,
             selected_language: "auto".into(),
             resolved_language: "rust".into(),
@@ -263,7 +375,7 @@ impl TextDiffView {
             manual_align_mode: false,
             manual_alignment: ManualAlignment::new(),
             pending_left_anchor: None,
-            visible_row_indices: Vec::new(),
+            visible_items: Vec::new(),
             row_to_visible: Vec::new(),
             hunk_first_visible: Vec::new(),
             selected_row: None,
@@ -274,15 +386,23 @@ impl TextDiffView {
             minimap_bounds: Rc::new(Cell::new(Bounds::default())),
             is_sample,
             sample_filename: "auth_engine.rs".into(),
-            _subscriptions: vec![sub_left, sub_right, sub_edit, sub_lang],
+            _subscriptions: vec![
+                sub_left,
+                sub_right,
+                sub_edit,
+                sub_lang,
+                sub_find,
+                sub_replace,
+                sub_annotation,
+            ],
         };
 
         view.recompute_diff_internal();
         if let Some(first_hunk) = view.last_diff.as_ref().and_then(|d| d.hunks.first()) {
             view.selected_row = Some(first_hunk.row_range.start);
             view.current_hunk_idx = Some(0);
-        } else if !view.visible_row_indices.is_empty() {
-            view.selected_row = Some(view.visible_row_indices[0]);
+        } else if let Some(VisibleRowItem::Row(first_row)) = view.visible_items.first() {
+            view.selected_row = Some(*first_row);
         }
 
         // Emit initial outline, line detail, AI snippet, and status once the shell finishes subscribing.
@@ -349,15 +469,8 @@ impl TextDiffView {
 
         if let Some(row_ix) = found_row {
             self.selected_row = Some(row_ix);
-            if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+            if let Some(vis_ix) = self.ensure_row_visible(row_ix) {
                 self.list_scroll.scroll_to_item(vis_ix, ScrollStrategy::Center);
-            } else {
-                // Row was hidden by filter — switch back to All and scroll cleanly.
-                self.diff_filter = DiffRowFilter::All;
-                self.rebuild_visible_indices();
-                if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
-                    self.list_scroll.scroll_to_item(vis_ix, ScrollStrategy::Center);
-                }
             }
             self.emit_selected_line_detail(cx);
         }
@@ -539,38 +652,23 @@ impl TextDiffView {
     }
 
     fn rebuild_visible_indices(&mut self) {
-        self.visible_row_indices.clear();
+        self.visible_items.clear();
         self.row_to_visible.clear();
         self.hunk_first_visible.clear();
 
         let Some(diff) = &self.last_diff else {
             return;
         };
-        self.row_to_visible.resize(diff.rows.len(), None);
 
-        for (row_ix, row) in diff.rows.iter().enumerate() {
-            let include = match self.diff_filter {
-                DiffRowFilter::All => true,
-                DiffRowFilter::DiffsOnly => {
-                    if self.ast_semantic_mode {
-                        row.kind != DiffKind::Unchanged
-                            && row.importance == DiffImportance::Important
-                    } else {
-                        row.kind != DiffKind::Unchanged
-                    }
-                }
-                DiffRowFilter::EqualOnly => {
-                    row.kind == DiffKind::Unchanged
-                        || (self.ast_semantic_mode && row.importance == DiffImportance::Unimportant)
-                }
-            };
-
-            if include {
-                let vis_ix = self.visible_row_indices.len();
-                self.visible_row_indices.push(row_ix);
-                self.row_to_visible[row_ix] = Some(vis_ix);
-            }
-        }
+        let (items, row_map) = build_folded_visible_items(
+            &diff.rows,
+            self.diff_filter,
+            self.ast_semantic_mode,
+            self.fold_unchanged,
+            &self.expanded_folds,
+        );
+        self.visible_items = items;
+        self.row_to_visible = row_map;
 
         self.hunk_first_visible.reserve(diff.hunks.len());
         for hunk in &diff.hunks {
@@ -580,6 +678,393 @@ impl TextDiffView {
                 .find_map(|r_ix| self.row_to_visible.get(r_ix).copied().flatten());
             self.hunk_first_visible.push(first);
         }
+    }
+
+    fn ensure_row_visible(&mut self, row_ix: usize) -> Option<usize> {
+        if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+            return Some(vis_ix);
+        }
+        // Check if row is inside a collapsed fold block and expand that block.
+        let fold_start = self.visible_items.iter().find_map(|item| match item {
+            VisibleRowItem::Folded { start_row, end_row }
+                if row_ix >= *start_row && row_ix < *end_row =>
+            {
+                Some(*start_row)
+            }
+            _ => None,
+        });
+        if let Some(start_row) = fold_start {
+            self.expanded_folds.insert(start_row);
+            self.rebuild_visible_indices();
+            if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+                return Some(vis_ix);
+            }
+        }
+        // Row was excluded by DiffRowFilter — restore All and re-check.
+        if self.diff_filter != DiffRowFilter::All {
+            self.diff_filter = DiffRowFilter::All;
+            self.rebuild_visible_indices();
+            if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+                return Some(vis_ix);
+            }
+        }
+        None
+    }
+
+    fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_bar_open = true;
+        self.find_input.update(cx, |s, cx| s.focus(window, cx));
+        self.recompute_search_matches(cx);
+        cx.notify();
+    }
+
+    fn recompute_search_matches(&mut self, cx: &App) {
+        self.search_matches.clear();
+        self.search_hits_by_cell.clear();
+        self.find_error = None;
+
+        let query = self.find_input.read(cx).value().to_string();
+        if query.is_empty() {
+            self.current_match_idx = None;
+            return;
+        }
+
+        let compiled = if self.find_regex {
+            match compile_find_regex(&query, self.find_case_sensitive) {
+                Ok(re) => Some(re),
+                Err(err) => {
+                    self.find_error = Some(err);
+                    self.current_match_idx = None;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let Some(diff) = &self.last_diff else {
+            self.current_match_idx = None;
+            return;
+        };
+
+        for (row_ix, row) in diff.rows.iter().enumerate() {
+            if let (Some(l_idx), Some(l_txt)) = (row.left_line, row.left_text.as_deref()) {
+                for byte_range in find_matches_in_line(
+                    l_txt,
+                    &query,
+                    self.find_regex,
+                    self.find_case_sensitive,
+                    compiled.as_ref(),
+                ) {
+                    self.search_matches.push(SearchHit {
+                        row_ix,
+                        side: DiffSide::Left,
+                        line_idx: l_idx,
+                        byte_range,
+                    });
+                }
+            }
+            if let (Some(r_idx), Some(r_txt)) = (row.right_line, row.right_text.as_deref()) {
+                for byte_range in find_matches_in_line(
+                    r_txt,
+                    &query,
+                    self.find_regex,
+                    self.find_case_sensitive,
+                    compiled.as_ref(),
+                ) {
+                    self.search_matches.push(SearchHit {
+                        row_ix,
+                        side: DiffSide::Right,
+                        line_idx: r_idx,
+                        byte_range,
+                    });
+                }
+            }
+        }
+
+        if self.search_matches.is_empty() {
+            self.current_match_idx = None;
+        } else {
+            let clamped = self
+                .current_match_idx
+                .map(|i| i.min(self.search_matches.len() - 1))
+                .unwrap_or(0);
+            self.current_match_idx = Some(clamped);
+        }
+        self.rebuild_search_hits_by_cell();
+    }
+
+    fn rebuild_search_hits_by_cell(&mut self) {
+        self.search_hits_by_cell.clear();
+        for (idx, hit) in self.search_matches.iter().enumerate() {
+            let is_active = self.current_match_idx == Some(idx);
+            self.search_hits_by_cell
+                .entry((hit.row_ix, hit.side == DiffSide::Left))
+                .or_default()
+                .push((hit.byte_range.clone(), is_active));
+        }
+    }
+
+    fn jump_search_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let total = self.search_matches.len();
+        if total == 0 {
+            return;
+        }
+        let next_idx = match self.current_match_idx {
+            None => 0,
+            Some(cur) => {
+                if forward {
+                    (cur + 1) % total
+                } else if cur == 0 {
+                    total - 1
+                } else {
+                    cur - 1
+                }
+            }
+        };
+        self.current_match_idx = Some(next_idx);
+        self.rebuild_search_hits_by_cell();
+
+        if let Some(hit) = self.search_matches.get(next_idx).cloned() {
+            self.selected_row = Some(hit.row_ix);
+            if let Some(vis_ix) = self.ensure_row_visible(hit.row_ix) {
+                self.list_scroll
+                    .scroll_to_item(vis_ix, ScrollStrategy::Center);
+            }
+            self.emit_selected_line_detail(cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_current_match(&mut self, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            self.recompute_search_matches(cx);
+        }
+        let Some(hit_idx) = self.current_match_idx else {
+            return;
+        };
+        let Some(hit) = self.search_matches.get(hit_idx).cloned() else {
+            return;
+        };
+        let replacement = self.replace_input.read(cx).value().to_string();
+        let line_opt = match hit.side {
+            DiffSide::Left => self.left_doc.line(hit.line_idx).map(str::to_string),
+            DiffSide::Right => self.right_doc.line(hit.line_idx).map(str::to_string),
+        };
+        let Some(line) = line_opt else {
+            return;
+        };
+        let updated = replace_matches_in_line(&line, &[hit.byte_range], &replacement);
+        let res = match hit.side {
+            DiffSide::Left => {
+                self.last_edit_side = DiffSide::Left;
+                self.left_doc.replace_line(hit.line_idx, updated)
+            }
+            DiffSide::Right => {
+                self.last_edit_side = DiffSide::Right;
+                self.right_doc.replace_line(hit.line_idx, updated)
+            }
+        };
+        match res {
+            Ok(()) => {
+                self.recompute_and_emit(cx);
+                if !self.search_matches.is_empty() {
+                    let target = hit_idx.min(self.search_matches.len() - 1);
+                    self.current_match_idx = Some(target);
+                    self.rebuild_search_hits_by_cell();
+                    if let Some(next_hit) = self.search_matches.get(target).cloned()
+                        && let Some(vis_ix) = self.ensure_row_visible(next_hit.row_ix)
+                    {
+                        self.selected_row = Some(next_hit.row_ix);
+                        self.list_scroll
+                            .scroll_to_item(vis_ix, ScrollStrategy::Center);
+                    }
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                cx.emit(ViewEvent::Toast {
+                    is_error: true,
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    fn replace_all_matches(&mut self, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let query = self.find_input.read(cx).value().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let compiled = if self.find_regex {
+            match compile_find_regex(&query, self.find_case_sensitive) {
+                Ok(re) => Some(re),
+                Err(err) => {
+                    self.find_error = Some(err.clone());
+                    cx.emit(ViewEvent::Toast {
+                        is_error: true,
+                        message: err,
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let replacement = self.replace_input.read(cx).value().to_string();
+        let side = self.find_target_side;
+        let doc = match side {
+            DiffSide::Left => &mut self.left_doc,
+            DiffSide::Right => &mut self.right_doc,
+        };
+        let line_count = doc.line_count();
+        let mut total_replaced = 0usize;
+        let mut new_lines = Vec::with_capacity(line_count);
+
+        for line in doc.lines() {
+            let ranges = find_matches_in_line(
+                line,
+                &query,
+                self.find_regex,
+                self.find_case_sensitive,
+                compiled.as_ref(),
+            );
+            if ranges.is_empty() {
+                new_lines.push(line.clone());
+            } else {
+                total_replaced += ranges.len();
+                new_lines.push(replace_matches_in_line(line, &ranges, &replacement));
+            }
+        }
+
+        if total_replaced == 0 {
+            cx.emit(ViewEvent::Toast {
+                is_error: false,
+                message: i18n
+                    .pick("目标侧未找到可替换匹配项", "No matches to replace on target side")
+                    .into(),
+            });
+            return;
+        }
+
+        // Single atomic replace_range edit so Ctrl+Z undoes the entire Replace All in one step.
+        if let Err(err) = doc.replace_range(0..line_count, new_lines) {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: err.to_string(),
+            });
+            return;
+        }
+        self.last_edit_side = side;
+        self.recompute_and_emit(cx);
+        let side_lbl = match side {
+            DiffSide::Left => i18n.pick("左侧", "Left"),
+            DiffSide::Right => i18n.pick("右侧", "Right"),
+        };
+        let msg = format!(
+            "{} {total_replaced} ({side_lbl})",
+            i18n.pick("已全部替换匹配项:", "Replaced all matches:")
+        );
+        cx.emit(ViewEvent::LogOperation(msg.clone()));
+        cx.emit(ViewEvent::Toast {
+            is_error: false,
+            message: msg,
+        });
+    }
+
+    fn toggle_or_edit_bookmark(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bookmarks.contains_key(&row_ix) {
+            if self.annotation_editing_row == Some(row_ix) {
+                self.bookmarks.remove(&row_ix);
+                self.annotation_editing_row = None;
+            } else {
+                let existing = self.bookmarks.get(&row_ix).cloned().unwrap_or_default();
+                self.annotation_editing_row = Some(row_ix);
+                self.annotation_input.update(cx, |s, cx| {
+                    s.set_value(existing, window, cx);
+                    s.focus(window, cx);
+                });
+            }
+        } else {
+            self.bookmarks.insert(row_ix, String::new());
+            self.annotation_editing_row = Some(row_ix);
+            self.annotation_input.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn save_active_annotation(&mut self, cx: &mut Context<Self>) {
+        let Some(row_ix) = self.annotation_editing_row else {
+            return;
+        };
+        let note = self.annotation_input.read(cx).value().trim().to_string();
+        self.bookmarks.insert(row_ix, note);
+        self.annotation_editing_row = None;
+        cx.emit(ViewEvent::Toast {
+            is_error: false,
+            message: self
+                .rt
+                .i18n()
+                .pick("已保存书签与审阅批注", "Saved bookmark annotation")
+                .into(),
+        });
+        cx.notify();
+    }
+
+    fn jump_next_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bookmarks.is_empty() {
+            return;
+        }
+        let anchor = self.selected_row.unwrap_or(0);
+        let next_row = self
+            .bookmarks
+            .keys()
+            .copied()
+            .find(|&r| r > anchor)
+            .or_else(|| self.bookmarks.keys().next().copied());
+        if let Some(row_ix) = next_row {
+            self.selected_row = Some(row_ix);
+            if let Some(vis_ix) = self.ensure_row_visible(row_ix) {
+                self.list_scroll
+                    .scroll_to_item(vis_ix, ScrollStrategy::Center);
+            }
+            if let Some(note) = self.bookmarks.get(&row_ix).cloned() {
+                self.annotation_editing_row = Some(row_ix);
+                self.annotation_input
+                    .update(cx, |s, cx| s.set_value(note, window, cx));
+            }
+            self.emit_selected_line_detail(cx);
+            cx.notify();
+        }
+    }
+
+    fn browse_side_file(&mut self, side: DiffSide, window: &Window, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let title = match side {
+            DiffSide::Left => i18n.pick("选择左侧文本/代码文件", "Select Left Text/Source File"),
+            DiffSide::Right => i18n.pick("选择右侧文本/代码文件", "Select Right Text/Source File"),
+        };
+        pick_file_async(title, &[], window, cx, move |this, path, window, cx| {
+            let uri = VfsUri::from_local_path(&path);
+            let display = uri.to_string();
+            match side {
+                DiffSide::Left => {
+                    this.left_path_input
+                        .update(cx, |s, cx| s.set_value(display, window, cx));
+                }
+                DiffSide::Right => {
+                    this.right_path_input
+                        .update(cx, |s, cx| s.set_value(display, window, cx));
+                }
+            }
+            this.load_from_inputs(window, cx);
+        });
     }
 
     fn recompute_syntax_internal(&mut self) {
@@ -617,6 +1102,9 @@ impl TextDiffView {
 
     fn recompute_and_emit(&mut self, cx: &mut Context<Self>) {
         self.recompute_diff_internal();
+        if self.find_bar_open {
+            self.recompute_search_matches(cx);
+        }
         self.emit_shell_sync(cx);
         cx.notify();
     }
@@ -844,6 +1332,9 @@ impl TextDiffView {
         self.selected_language = "auto".into();
         self.editing_target = None;
         self.manual_alignment.clear();
+        self.expanded_folds.clear();
+        self.bookmarks.clear();
+        self.annotation_editing_row = None;
         self.selected_row = None;
         self.current_hunk_idx = None;
         self.recompute_and_emit(cx);
@@ -1100,7 +1591,7 @@ impl TextDiffView {
         }
     }
 
-    fn export_report(&self, as_html: bool, cx: &mut Context<Self>) {
+    fn export_report(&self, format: TextExportFormat, cx: &mut Context<Self>) {
         let i18n = self.rt.i18n();
         let Some(diff) = &self.last_diff else {
             return;
@@ -1140,13 +1631,19 @@ impl TextDiffView {
             hunks: diff.to_report_hunks(3),
         });
 
-        let (ext, content) = if as_html {
-            (
+        if matches!(format, TextExportFormat::Html | TextExportFormat::Markdown)
+            && let Some(annotations_section) = build_annotations_section(diff, &self.bookmarks)
+        {
+            doc.sections.push(annotations_section);
+        }
+
+        let (ext, content) = match format {
+            TextExportFormat::Html => (
                 "html",
                 export_html_report_with_theme(&doc, self.rt.theme_id.palette()),
-            )
-        } else {
-            ("patch", export_unified_patch(&doc))
+            ),
+            TextExportFormat::Markdown => ("md", export_markdown_report(&doc)),
+            TextExportFormat::Patch => ("patch", export_unified_patch(&doc)),
         };
 
         let out_path = std::env::temp_dir().join(format!(
@@ -1210,7 +1707,7 @@ impl TextDiffView {
             let row_ix = hunk.row_range.start;
             self.current_hunk_idx = Some(hunk_id);
             self.selected_row = Some(row_ix);
-            if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+            if let Some(vis_ix) = self.ensure_row_visible(row_ix) {
                 self.list_scroll.scroll_to_item(vis_ix, ScrollStrategy::Center);
             }
             self.emit_selected_line_detail(cx);
@@ -1469,6 +1966,16 @@ impl TextDiffView {
                             .child(Input::new(&self.left_path_input).xsmall().cleanable(true)),
                     )
                     .child(
+                        Button::new("td-browse-left")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FolderOpen)
+                            .tooltip(i18n.t("file.browse"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_side_file(DiffSide::Left, window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("td-left-enc")
                             .ghost()
                             .xsmall()
@@ -1522,6 +2029,16 @@ impl TextDiffView {
                             .flex_1()
                             .min_w_0()
                             .child(Input::new(&self.right_path_input).xsmall().cleanable(true)),
+                    )
+                    .child(
+                        Button::new("td-browse-right")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FolderOpen)
+                            .tooltip(i18n.t("file.browse"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_side_file(DiffSide::Right, window, cx);
+                            })),
                     )
                     .child(
                         Button::new("td-right-enc")
@@ -1605,6 +2122,25 @@ impl TextDiffView {
                         DiffRowFilter::EqualOnly,
                         cx,
                     ))
+                    // Fold Unchanged Context (±3)
+                    .child(
+                        Button::new("td-fold-unchanged")
+                            .map(|b| if self.fold_unchanged { b.secondary() } else { b.ghost() })
+                            .xsmall()
+                            .icon(if self.fold_unchanged {
+                                IconName::ChevronsUpDown
+                            } else {
+                                IconName::ChevronsDownUp
+                            })
+                            .label(i18n.pick("折叠相同", "Fold ±3"))
+                            .tooltip(i18n.t("text.fold_unchanged"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fold_unchanged = !this.fold_unchanged;
+                                this.expanded_folds.clear();
+                                this.rebuild_visible_indices();
+                                cx.notify();
+                            })),
+                    )
                     .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
                     // Algorithm switcher
                     .child(
@@ -1762,11 +2298,61 @@ impl TextDiffView {
                         )
                     }),
             )
-            // Right controls: hunk nav + inline edit + undo/redo + export + save
+            // Right controls: find + bookmarks + hunk nav + inline edit + undo/redo + export + save
             .child(
                 h_flex()
                     .gap(px(4.))
                     .items_center()
+                    // Find & Replace (Ctrl+F)
+                    .child(
+                        Button::new("td-find-toggle")
+                            .map(|b| if self.find_bar_open { b.primary() } else { b.ghost() })
+                            .xsmall()
+                            .icon(IconName::Search)
+                            .tooltip(i18n.pick("查找与替换 (Ctrl+F)", "Find & Replace (Ctrl+F)"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.find_bar_open {
+                                    this.find_bar_open = false;
+                                    cx.notify();
+                                } else {
+                                    this.open_find_bar(window, cx);
+                                }
+                            })),
+                    )
+                    // Bookmark toggle + Next Bookmark jump
+                    .child(
+                        Button::new("td-bookmark-toggle")
+                            .map(|b| if !self.bookmarks.is_empty() { b.secondary() } else { b.ghost() })
+                            .xsmall()
+                            .icon(IconName::Bookmark)
+                            .label(if self.bookmarks.is_empty() {
+                                String::new()
+                            } else {
+                                self.bookmarks.len().to_string()
+                            })
+                            .tooltip(i18n.pick(
+                                "在当前行添加/编辑书签与审阅批注",
+                                "Toggle/Edit bookmark & review annotation on focused row",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(row_ix) = this.selected_row {
+                                    this.toggle_or_edit_bookmark(row_ix, window, cx);
+                                }
+                            })),
+                    )
+                    .when(!self.bookmarks.is_empty(), |el| {
+                        el.child(
+                            Button::new("td-next-bookmark")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ArrowRight)
+                                .tooltip(i18n.pick("跳至下一书签", "Next Bookmark"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_next_bookmark(window, cx);
+                                })),
+                        )
+                    })
+                    .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
                     .child(
                         Button::new("td-prev-hunk")
                             .ghost()
@@ -1837,8 +2423,20 @@ impl TextDiffView {
                             .xsmall()
                             .icon(IconName::FileDown)
                             .label("HTML")
-                            .tooltip(i18n.pick("导出 HTML 对比报告", "Export HTML Report"))
-                            .on_click(cx.listener(|this, _, _, cx| this.export_report(true, cx))),
+                            .tooltip(i18n.pick("导出 HTML 对比报告（含审阅批注）", "Export HTML Report (with annotations)"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_report(TextExportFormat::Html, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("td-export-md")
+                            .ghost()
+                            .xsmall()
+                            .label("MD")
+                            .tooltip(i18n.pick("导出 Markdown 报告（含审阅批注）", "Export Markdown Report (with annotations)"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_report(TextExportFormat::Markdown, cx);
+                            })),
                     )
                     .child(
                         Button::new("td-export-patch")
@@ -1846,7 +2444,9 @@ impl TextDiffView {
                             .xsmall()
                             .label("Patch")
                             .tooltip(i18n.pick("导出 Unified Patch 补丁", "Export Unified Patch"))
-                            .on_click(cx.listener(|this, _, _, cx| this.export_report(false, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_report(TextExportFormat::Patch, cx);
+                            })),
                     )
                     .child(
                         Button::new("td-save")
@@ -1876,6 +2476,223 @@ impl TextDiffView {
                 this.rebuild_visible_indices();
                 cx.notify();
             }))
+    }
+
+    fn render_find_replace_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let total = self.search_matches.len();
+        let cur = self.current_match_idx.map(|i| i + 1).unwrap_or(0);
+        let status_text = if let Some(err) = &self.find_error {
+            format!("Regex: {}", err.lines().next().unwrap_or("invalid"))
+        } else {
+            format!("{cur}/{total}")
+        };
+        let target_lbl = match self.find_target_side {
+            DiffSide::Left => i18n.pick("左侧(L)", "Left(L)"),
+            DiffSide::Right => i18n.pick("右侧(R)", "Right(R)"),
+        };
+
+        h_flex()
+            .h(px(36.))
+            .w_full()
+            .px(px(10.))
+            .gap(px(6.))
+            .items_center()
+            .bg(c.surface_elevated)
+            .overflow_hidden()
+            .child(icon_14(IconName::Search, c.accent))
+            .child(
+                div()
+                    .w(px(200.))
+                    .min_w(px(120.))
+                    .child(Input::new(&self.find_input).xsmall().cleanable(true)),
+            )
+            .child(
+                Button::new("td-find-regex")
+                    .map(|b| if self.find_regex { b.primary() } else { b.ghost() })
+                    .xsmall()
+                    .label(".*")
+                    .tooltip(i18n.pick("启用正则表达式匹配", "Toggle Regular Expression"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.find_regex = !this.find_regex;
+                        this.recompute_search_matches(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("td-find-case")
+                    .map(|b| if self.find_case_sensitive { b.primary() } else { b.ghost() })
+                    .xsmall()
+                    .label("Aa")
+                    .tooltip(i18n.pick("区分大小写", "Match Case"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.find_case_sensitive = !this.find_case_sensitive;
+                        this.recompute_search_matches(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .min_w(px(44.))
+                    .text_xs()
+                    .text_color(if self.find_error.is_some() {
+                        c.danger
+                    } else if total > 0 {
+                        c.warning
+                    } else {
+                        c.text_muted
+                    })
+                    .truncate()
+                    .child(status_text),
+            )
+            .child(
+                Button::new("td-find-prev")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronUp)
+                    .disabled(total == 0)
+                    .tooltip(i18n.pick("上一个匹配项", "Previous Match"))
+                    .on_click(cx.listener(|this, _, _, cx| this.jump_search_match(false, cx))),
+            )
+            .child(
+                Button::new("td-find-next")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronDown)
+                    .disabled(total == 0)
+                    .tooltip(i18n.pick("下一个匹配项", "Next Match"))
+                    .on_click(cx.listener(|this, _, _, cx| this.jump_search_match(true, cx))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
+            .child(
+                div()
+                    .w(px(170.))
+                    .min_w(px(100.))
+                    .child(Input::new(&self.replace_input).xsmall().cleanable(true)),
+            )
+            .child(
+                Button::new("td-replace-side")
+                    .ghost()
+                    .xsmall()
+                    .label(target_lbl)
+                    .tooltip(i18n.pick(
+                        "切换“全部替换”作用的文档侧（左侧/右侧）",
+                        "Toggle Replace All target side (Left/Right)",
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.find_target_side = match this.find_target_side {
+                            DiffSide::Left => DiffSide::Right,
+                            DiffSide::Right => DiffSide::Left,
+                        };
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("td-replace-one")
+                    .secondary()
+                    .xsmall()
+                    .label(i18n.pick("替换", "Replace"))
+                    .disabled(total == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.replace_current_match(cx))),
+            )
+            .child(
+                Button::new("td-replace-all")
+                    .secondary()
+                    .xsmall()
+                    .label(i18n.pick("全部替换", "Replace All"))
+                    .disabled(total == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.replace_all_matches(cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("td-find-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::X)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.find_bar_open = false;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_annotation_bar(&self, row_ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let line_ref = self
+            .last_diff
+            .as_ref()
+            .and_then(|d| d.rows.get(row_ix))
+            .map(|r| {
+                format!(
+                    "L{} / R{}",
+                    r.left_line.map(|n| (n + 1).to_string()).unwrap_or_else(|| "-".into()),
+                    r.right_line.map(|n| (n + 1).to_string()).unwrap_or_else(|| "-".into())
+                )
+            })
+            .unwrap_or_else(|| format!("#{}", row_ix + 1));
+
+        h_flex()
+            .h(px(34.))
+            .w_full()
+            .px(px(10.))
+            .gap(px(8.))
+            .items_center()
+            .bg(c.surface_elevated)
+            .child(
+                h_flex()
+                    .gap(px(5.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(c.accent_subtle)
+                    .items_center()
+                    .child(icon_14(IconName::Bookmark, c.accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_primary)
+                            .child(format!("{} {line_ref}", i18n.t("text.annotation"))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.annotation_input).xsmall()),
+            )
+            .child(
+                Button::new("td-ann-save")
+                    .primary()
+                    .xsmall()
+                    .icon(IconName::Check)
+                    .label(i18n.pick("保存批注", "Save Note"))
+                    .on_click(cx.listener(|this, _, _, cx| this.save_active_annotation(cx))),
+            )
+            .child(
+                Button::new("td-ann-remove")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Trash)
+                    .label(i18n.pick("移除书签", "Remove"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.bookmarks.remove(&row_ix);
+                        this.annotation_editing_row = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("td-ann-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::X)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.annotation_editing_row = None;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn render_manual_align_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2193,9 +3010,52 @@ impl TextDiffView {
 
     fn render_visible_row(&self, vis_ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let c = self.rt.colors;
-        let Some(&row_ix) = self.visible_row_indices.get(vis_ix) else {
+        let i18n = self.rt.i18n();
+        let Some(item) = self.visible_items.get(vis_ix).cloned() else {
             return div().h(px(DIFF_ROW_HEIGHT_PX)).into_any_element();
         };
+
+        let row_ix = match item {
+            VisibleRowItem::Folded { start_row, end_row } => {
+                let hidden_count = end_row.saturating_sub(start_row);
+                let label = if i18n.locale() == lc_core::Locale::ZhCn {
+                    format!("··· 已折叠 {hidden_count} 行相同上下文（点击展开此段） ···")
+                } else {
+                    format!("··· Folded {hidden_count} unchanged lines (click to expand) ···")
+                };
+                return h_flex()
+                    .id(("diff-folded-row", start_row))
+                    .h(px(DIFF_ROW_HEIGHT_PX))
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .bg(c.surface_panel)
+                    .border_y_1()
+                    .border_color(c.border_subtle)
+                    .hover(|s| s.bg(c.surface_hover))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.expanded_folds.insert(start_row);
+                            this.rebuild_visible_indices();
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon_14(IconName::ChevronsUpDown, c.accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_secondary)
+                            .child(label),
+                    )
+                    .into_any_element();
+            }
+            VisibleRowItem::Row(ix) => ix,
+        };
+
         let Some(diff) = &self.last_diff else {
             return div().h(px(DIFF_ROW_HEIGHT_PX)).into_any_element();
         };
@@ -2206,11 +3066,25 @@ impl TextDiffView {
         let is_selected = self.selected_row == Some(row_ix);
         let is_unimportant = row.importance == DiffImportance::Unimportant;
         let show_ln = self.rt.show_line_numbers;
+        let bookmark_note = self.bookmarks.get(&row_ix);
+        let is_bookmarked = bookmark_note.is_some();
+        let has_note = bookmark_note.is_some_and(|n| !n.trim().is_empty());
 
         let (left_bg, left_gutter) =
             side_row_colors(row, DiffSide::Left, is_unimportant, is_selected, &c);
         let (right_bg, right_gutter) =
             side_row_colors(row, DiffSide::Right, is_unimportant, is_selected, &c);
+
+        let left_search_hits = self
+            .search_hits_by_cell
+            .get(&(row_ix, true))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let right_search_hits = self
+            .search_hits_by_cell
+            .get(&(row_ix, false))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         // Determine if this row is the first visible row of a hunk to show `→` / `←` copy buttons.
         let hunk_action_id = row.hunk_id.filter(|&hid| {
@@ -2261,6 +3135,38 @@ impl TextDiffView {
                     )
                     // 3px semantic gutter strip
                     .child(div().w(px(3.)).h_full().bg(left_gutter).flex_shrink_0())
+                    // Compact 18px bookmark / review annotation gutter toggle
+                    .child(
+                        div()
+                            .id(("diff-bm", row_ix))
+                            .w(px(18.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(if is_bookmarked {
+                                c.accent_subtle
+                            } else {
+                                c.surface_gutter
+                            })
+                            .hover(|s| s.bg(c.surface_hover))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.selected_row = Some(row_ix);
+                                    this.toggle_or_edit_bookmark(row_ix, window, cx);
+                                }),
+                            )
+                            .when(is_bookmarked, |el| {
+                                el.child(icon_14(
+                                    IconName::Bookmark,
+                                    if has_note { c.warning } else { c.accent },
+                                ))
+                            }),
+                    )
                     // Line number gutter
                     .when(show_ln, |el| {
                         el.child(
@@ -2288,7 +3194,7 @@ impl TextDiffView {
                                 ),
                         )
                     })
-                    // Code content with syntax highlighting + inline word-diff spans
+                    // Code content with syntax highlighting + inline word-diff + search highlights
                     .child(render_code_cell(
                         row,
                         DiffSide::Left,
@@ -2301,6 +3207,7 @@ impl TextDiffView {
                         } else {
                             &[]
                         },
+                        left_search_hits,
                         &c,
                     )),
             )
@@ -2423,6 +3330,7 @@ impl TextDiffView {
                         } else {
                             &[]
                         },
+                        right_search_hits,
                         &c,
                     )),
             )
@@ -2432,7 +3340,17 @@ impl TextDiffView {
     fn render_minimap(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let ticks = self.collect_minimap_ticks();
-        let total_vis = self.visible_row_indices.len().max(1);
+        let search_ticks: Vec<usize> = self
+            .search_matches
+            .iter()
+            .filter_map(|hit| self.row_to_visible.get(hit.row_ix).copied().flatten())
+            .collect();
+        let bookmark_ticks: Vec<usize> = self
+            .bookmarks
+            .keys()
+            .filter_map(|&row_ix| self.row_to_visible.get(row_ix).copied().flatten())
+            .collect();
+        let total_vis = self.visible_items.len().max(1);
         let scroll_handle = self.list_scroll.clone();
         let bounds_cell = self.minimap_bounds.clone();
         let click_bounds_cell = self.minimap_bounds.clone();
@@ -2449,16 +3367,16 @@ impl TextDiffView {
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     let b = click_bounds_cell.get();
                     let h = f32::from(b.size.height);
-                    if h > 1.0 && !this.visible_row_indices.is_empty() {
+                    if h > 1.0 && !this.visible_items.is_empty() {
                         let rel = ((f32::from(ev.position.y) - f32::from(b.top())) / h)
                             .clamp(0.0, 1.0);
                         let target_vis =
-                            ((rel * this.visible_row_indices.len() as f32) as usize)
-                                .min(this.visible_row_indices.len() - 1);
+                            ((rel * this.visible_items.len() as f32) as usize)
+                                .min(this.visible_items.len() - 1);
                         this.list_scroll
                             .scroll_to_item(target_vis, ScrollStrategy::Center);
-                        if let Some(&row_ix) = this.visible_row_indices.get(target_vis) {
-                            this.selected_row = Some(row_ix);
+                        if let Some(VisibleRowItem::Row(row_ix)) = this.visible_items.get(target_vis) {
+                            this.selected_row = Some(*row_ix);
                             this.emit_selected_line_detail(cx);
                         }
                         cx.notify();
@@ -2497,6 +3415,30 @@ impl TextDiffView {
                                     size(w - px(2.), px((y1 - y0).min(h - y0).max(2.0))),
                                 ),
                                 color,
+                            ));
+                        }
+
+                        // Paint golden/warning search-hit ticks on the minimap.
+                        for &vis_ix in &search_ticks {
+                            let y0 = (vis_ix as f32 / total_f) * h;
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.left(), bounds.top() + px(y0)),
+                                    size(w, px(2.5)),
+                                ),
+                                c.warning,
+                            ));
+                        }
+
+                        // Paint accent bookmark ticks on the minimap.
+                        for &vis_ix in &bookmark_ticks {
+                            let y0 = (vis_ix as f32 / total_f) * h;
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.left() + px(2.), bounds.top() + px(y0)),
+                                    size(w - px(4.), px(2.5)),
+                                ),
+                                c.accent,
                             ));
                         }
 
@@ -2776,19 +3718,44 @@ impl TextDiffView {
 impl Render for TextDiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
-        let visible_len = self.visible_row_indices.len();
+        let visible_len = self.visible_items.len();
 
         v_flex()
             .relative()
             .size_full()
             .bg(c.surface_editor)
             .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                if ctrl && event.keystroke.key.eq_ignore_ascii_case("f") {
+                    this.open_find_bar(window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" {
+                    if this.find_bar_open || this.annotation_editing_row.is_some() {
+                        this.find_bar_open = false;
+                        this.annotation_editing_row = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             // 1. Twin VFS Path Bar
             .child(self.render_path_bar(cx))
             .child(hairline_h(&c))
             // 2. Precision 36px Action Toolbar
             .child(self.render_toolbar(cx))
             .child(hairline_h(&c))
+            // 2b. Optional Global Ctrl+F Regex Find & Replace Bar
+            .when(self.find_bar_open, |el| {
+                el.child(self.render_find_replace_bar(cx))
+                    .child(hairline_h(&c))
+            })
+            // 2c. Optional Line Bookmark & Review Annotation Editor Bar
+            .when_some(self.annotation_editing_row, |el, row_ix| {
+                el.child(self.render_annotation_bar(row_ix, cx))
+                    .child(hairline_h(&c))
+            })
             // 3. Optional Manual Alignment Guidance Banner
             .when(self.manual_align_mode, |el| {
                 el.child(self.render_manual_align_banner(cx))
@@ -2892,6 +3859,7 @@ fn render_code_cell(
     side: DiffSide,
     unimportant: bool,
     syntax_spans: &[SyntaxSpan],
+    search_hits: &[(Range<usize>, bool)],
     c: &DiffThemeColors,
 ) -> impl IntoElement {
     let muted_ast = unimportant && row.kind != DiffKind::Unchanged;
@@ -2906,7 +3874,7 @@ fn render_code_cell(
         DiffSide::Right => row.right_text.as_deref().unwrap_or(""),
     };
 
-    let word_highlights: Vec<(Range<usize>, Hsla)> = row
+    let mut word_highlights: Vec<(Range<usize>, Hsla)> = row
         .inline
         .as_ref()
         .map(|inl| {
@@ -2926,6 +3894,15 @@ fn render_code_cell(
                 .collect()
         })
         .unwrap_or_default();
+
+    for (range, is_active) in search_hits {
+        let hit_bg = if *is_active {
+            c.warning.opacity(0.80)
+        } else {
+            c.warning.opacity(0.38)
+        };
+        word_highlights.push((range.clone(), hit_bg));
+    }
 
     let active_syntax = if muted_ast { &[] } else { syntax_spans };
 
@@ -3042,6 +4019,238 @@ fn semantic_to_diff_kind(delta: SemanticDeltaKind) -> DiffKind {
     }
 }
 
+/// Build the visible row sequence, collapsing runs of strictly more than 7 consecutive
+/// unchanged rows when `fold_unchanged` is enabled (preserving ±3 context lines around every hunk).
+fn build_folded_visible_items(
+    rows: &[AlignedRow],
+    filter: DiffRowFilter,
+    ast_semantic_mode: bool,
+    fold_unchanged: bool,
+    expanded_folds: &BTreeSet<usize>,
+) -> (Vec<VisibleRowItem>, Vec<Option<usize>>) {
+    let mut items = Vec::with_capacity(rows.len());
+    let mut row_to_visible = vec![None; rows.len()];
+
+    if !fold_unchanged || filter != DiffRowFilter::All {
+        for (row_ix, row) in rows.iter().enumerate() {
+            let include = match filter {
+                DiffRowFilter::All => true,
+                DiffRowFilter::DiffsOnly => {
+                    if ast_semantic_mode {
+                        row.kind != DiffKind::Unchanged
+                            && row.importance == DiffImportance::Important
+                    } else {
+                        row.kind != DiffKind::Unchanged
+                    }
+                }
+                DiffRowFilter::EqualOnly => {
+                    row.kind == DiffKind::Unchanged
+                        || (ast_semantic_mode && row.importance == DiffImportance::Unimportant)
+                }
+            };
+            if include {
+                let vis_ix = items.len();
+                items.push(VisibleRowItem::Row(row_ix));
+                row_to_visible[row_ix] = Some(vis_ix);
+            }
+        }
+        return (items, row_to_visible);
+    }
+
+    // Mark changed rows plus ±FOLD_CONTEXT_LINES context around each changed row.
+    let mut keep = vec![false; rows.len()];
+    for (idx, row) in rows.iter().enumerate() {
+        let is_changed = if ast_semantic_mode {
+            row.kind != DiffKind::Unchanged && row.importance == DiffImportance::Important
+        } else {
+            row.kind != DiffKind::Unchanged
+        };
+        if is_changed {
+            let start = idx.saturating_sub(FOLD_CONTEXT_LINES);
+            let end = (idx + FOLD_CONTEXT_LINES + 1).min(rows.len());
+            for slot in &mut keep[start..end] {
+                *slot = true;
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    while i < rows.len() {
+        if keep[i] {
+            let vis_ix = items.len();
+            items.push(VisibleRowItem::Row(i));
+            row_to_visible[i] = Some(vis_ix);
+            i += 1;
+        } else {
+            let run_start = i;
+            while i < rows.len() && !keep[i] {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if run_len >= FOLD_MIN_UNCHANGED_RUN && !expanded_folds.contains(&run_start) {
+                items.push(VisibleRowItem::Folded {
+                    start_row: run_start,
+                    end_row: i,
+                });
+            } else {
+                for r in run_start..i {
+                    let vis_ix = items.len();
+                    items.push(VisibleRowItem::Row(r));
+                    row_to_visible[r] = Some(vis_ix);
+                }
+            }
+        }
+    }
+
+    (items, row_to_visible)
+}
+
+fn compile_find_regex(pattern: &str, case_sensitive: bool) -> Result<RuleEngine, String> {
+    let rule = GrammarRule {
+        name: "find".into(),
+        kind: GrammarElementKind::Custom("find".into()),
+        pattern: pattern.to_string(),
+        end_pattern: None,
+        important: true,
+        case_sensitive,
+        multiline: false,
+    };
+    RuleEngine::new(ComparisonRules::default(), vec![rule]).map_err(|e| e.to_string())
+}
+
+fn find_matches_in_line(
+    line: &str,
+    query: &str,
+    regex_mode: bool,
+    case_sensitive: bool,
+    compiled: Option<&RuleEngine>,
+) -> Vec<Range<usize>> {
+    if query.is_empty() || line.is_empty() {
+        return Vec::new();
+    }
+    if regex_mode {
+        let Some(engine) = compiled else {
+            return Vec::new();
+        };
+        return engine
+            .find_grammar_spans(line)
+            .into_iter()
+            .filter(|s| s.byte_range.start < s.byte_range.end && s.byte_range.end <= line.len())
+            .map(|s| s.byte_range)
+            .collect();
+    }
+
+    if case_sensitive {
+        let mut ranges = Vec::new();
+        let mut offset = 0usize;
+        while offset < line.len() {
+            let Some(rel) = line[offset..].find(query) else {
+                break;
+            };
+            let start = offset + rel;
+            let end = start + query.len();
+            ranges.push(start..end);
+            offset = end;
+        }
+        return ranges;
+    }
+
+    // Unicode-safe case-insensitive literal scan preserving exact original byte ranges.
+    let needle_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let hay_chars: Vec<(usize, usize, char)> = line
+        .char_indices()
+        .flat_map(|(byte_idx, ch)| {
+            let byte_end = byte_idx + ch.len_utf8();
+            ch.to_lowercase()
+                .map(move |lc| (byte_idx, byte_end, lc))
+        })
+        .collect();
+
+    let mut ranges = Vec::new();
+    let nlen = needle_chars.len();
+    let mut i = 0usize;
+    while i + nlen <= hay_chars.len() {
+        let matched = (0..nlen).all(|k| hay_chars[i + k].2 == needle_chars[k]);
+        if matched {
+            let start = hay_chars[i].0;
+            let end = hay_chars[i + nlen - 1].1;
+            if start < end && line.is_char_boundary(start) && line.is_char_boundary(end) {
+                ranges.push(start..end);
+            }
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+fn replace_matches_in_line(line: &str, ranges: &[Range<usize>], replacement: &str) -> String {
+    if ranges.is_empty() {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for r in ranges {
+        if r.start < cursor || r.end > line.len() || !line.is_char_boundary(r.start) || !line.is_char_boundary(r.end) {
+            continue;
+        }
+        out.push_str(&line[cursor..r.start]);
+        out.push_str(replacement);
+        cursor = r.end;
+    }
+    out.push_str(&line[cursor..]);
+    out
+}
+
+fn build_annotations_section(
+    diff: &DiffResult,
+    bookmarks: &BTreeMap<usize, String>,
+) -> Option<ReportSection> {
+    if bookmarks.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(bookmarks.len());
+    for (&row_ix, note) in bookmarks {
+        let Some(row) = diff.rows.get(row_ix) else {
+            continue;
+        };
+        let key = format!(
+            "L{} / R{}",
+            row.left_line
+                .map(|n| (n + 1).to_string())
+                .unwrap_or_else(|| "-".into()),
+            row.right_line
+                .map(|n| (n + 1).to_string())
+                .unwrap_or_else(|| "-".into())
+        );
+        let code_excerpt = row
+            .right_text
+            .as_deref()
+            .or(row.left_text.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let note_text = if note.trim().is_empty() {
+            "(Bookmarked)".to_string()
+        } else {
+            note.trim().to_string()
+        };
+        rows.push((key, code_excerpt, note_text, row.kind));
+    }
+    if rows.is_empty() {
+        None
+    } else {
+        Some(ReportSection::KeyValueDiff {
+            heading: "Review Annotations".into(),
+            rows,
+        })
+    }
+}
+
 const SAMPLE_AUTH_LEFT: &str = r#"use std::time::{Duration, SystemTime};
 
 /// Token validation configuration for API gateway sessions.
@@ -3133,9 +4342,18 @@ pub fn rotate_signing_key(current: &[u8], salt: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use lc_core::{
+        ReportDocument, SessionKind, export_html_report_with_theme, export_markdown_report,
+    };
     use lc_diff::{AstDiffOptions, SemanticDeltaKind, ast_diff_for_path};
 
-    use super::{SAMPLE_AUTH_LEFT, SAMPLE_AUTH_RIGHT};
+    use super::{
+        DiffRowFilter, SAMPLE_AUTH_LEFT, SAMPLE_AUTH_RIGHT, VisibleRowItem,
+        build_annotations_section, build_folded_visible_items, compile_find_regex,
+        find_matches_in_line, replace_matches_in_line,
+    };
 
     #[test]
     fn sample_auth_engine_exercises_moves_and_ast_semantic_deltas() {
@@ -3168,5 +4386,77 @@ mod tests {
         let spans = lc_diff::highlight_text(&detected, SAMPLE_AUTH_LEFT);
         assert_eq!(spans.len(), SAMPLE_AUTH_LEFT.lines().count());
         assert!(spans.iter().any(|line| !line.is_empty()));
+    }
+
+    #[test]
+    fn regex_and_literal_find_replace_helpers_are_utf8_safe() {
+        let line = "let token_v1 = \"你好\"; // Token_V2";
+        // Case-insensitive literal match
+        let ci = find_matches_in_line(line, "token_", false, false, None);
+        assert_eq!(ci.len(), 2);
+        assert_eq!(&line[ci[0].clone()], "token_");
+        assert_eq!(&line[ci[1].clone()], "Token_");
+
+        // Case-sensitive literal match
+        let cs = find_matches_in_line(line, "token_", false, true, None);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(&line[cs[0].clone()], "token_");
+
+        // Real regex matching via RuleEngine
+        let re = compile_find_regex(r"token_v\d+", false).expect("valid regex");
+        let rm = find_matches_in_line(line, r"token_v\d+", true, false, Some(&re));
+        assert_eq!(rm.len(), 2);
+        let replaced = replace_matches_in_line(line, &rm, "jwt_key");
+        assert_eq!(replaced, "let jwt_key = \"你好\"; // jwt_key");
+
+        // Invalid regex produces clean Err
+        assert!(compile_find_regex("[unclosed", false).is_err());
+    }
+
+    #[test]
+    fn fold_unchanged_collapses_long_runs_with_context_and_bookmarks_export() {
+        let mut left_lines: Vec<String> = (1..=30).map(|i| format!("line_{i}")).collect();
+        let mut right_lines = left_lines.clone();
+        left_lines[0] = "changed_top_left".into();
+        right_lines[0] = "changed_top_right".into();
+        left_lines[29] = "changed_bot_left".into();
+        right_lines[29] = "changed_bot_right".into();
+
+        let diff = lc_diff::diff_text_default(&left_lines.join("\n"), &right_lines.join("\n"));
+
+        // Folded: rows 0..4 kept (top + 3 context), rows 4..26 folded (22 lines > 7), rows 26..30 kept
+        let mut expanded = BTreeSet::new();
+        let (items, row_map) =
+            build_folded_visible_items(&diff.rows, DiffRowFilter::All, false, true, &expanded);
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it, VisibleRowItem::Folded { start_row: 4, end_row: 26 })),
+            "expected folded run 4..26, got {items:?}"
+        );
+        assert!(row_map[0].is_some());
+        assert!(row_map[3].is_some());
+        assert!(row_map[10].is_none());
+        assert!(row_map[26].is_some());
+
+        // Expanding block starting at 4 restores all rows
+        expanded.insert(4);
+        let (exp_items, exp_map) =
+            build_folded_visible_items(&diff.rows, DiffRowFilter::All, false, true, &expanded);
+        assert_eq!(exp_items.len(), diff.rows.len());
+        assert!(exp_map[10].is_some());
+
+        // Bookmarks & Review Annotations export into HTML and Markdown reports
+        let mut bookmarks = BTreeMap::new();
+        bookmarks.insert(0usize, "Verify top header change with security team".to_string());
+        let sec = build_annotations_section(&diff, &bookmarks).expect("annotations section");
+        let mut doc = ReportDocument::new("Review", SessionKind::TextCompare, "a.rs", "b.rs");
+        doc.sections.push(sec);
+        let html = export_html_report_with_theme(&doc, lc_core::ThemeId::PrecisionDark.palette());
+        let md = export_markdown_report(&doc);
+        assert!(html.contains("Review Annotations"));
+        assert!(html.contains("Verify top header change with security team"));
+        assert!(md.contains("## Review Annotations"));
+        assert!(md.contains("Verify top header change with security team"));
     }
 }

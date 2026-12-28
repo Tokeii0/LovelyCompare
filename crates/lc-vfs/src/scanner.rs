@@ -461,7 +461,10 @@ fn scan_tree(
     let files = Mutex::new(HashMap::new());
     let dirs = Mutex::new(HashMap::new());
     let filtered = AtomicUsize::new(0);
-    let allow_parallel = root_uri.scheme() != VfsScheme::Sftp;
+    let allow_parallel = !matches!(
+        root_uri.scheme(),
+        VfsScheme::Sftp | VfsScheme::Ftp | VfsScheme::WebDav | VfsScheme::S3
+    );
 
     scan_vfs_dir_recursive(
         root_uri,

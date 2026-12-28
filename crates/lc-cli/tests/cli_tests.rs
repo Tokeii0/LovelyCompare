@@ -1091,3 +1091,580 @@ impl<const N: usize> RingBuffer<N> {
     assert_eq!(missing_dir, CliOutcome::Exit(EXIT_ERROR));
     assert!(!missing_err.is_empty());
 }
+
+fn decode_test_base64(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            other => panic!("invalid base64 byte: {other}"),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn gui_launch_subcommands_for_sqlite_binary_doc_audio_and_auto_inference() {
+    let cases = [
+        ("sqlite", "a.db", "b.db", SessionKind::SqliteCompare),
+        ("binary", "a.exe", "b.exe", SessionKind::BinaryCompare),
+        ("doc", "a.docx", "b.docx", SessionKind::DocCompare),
+        ("audio", "a.wav", "b.wav", SessionKind::AudioCompare),
+    ];
+
+    for (sub, l, r, expected_kind) in cases {
+        let (outcome, _, stderr) = invoke(&[
+            "lovelycompare",
+            sub,
+            l,
+            r,
+            "--left-title",
+            "LeftPane",
+            "--right-title",
+            "RightPane",
+            "--left-readonly",
+        ]);
+        assert!(stderr.is_empty(), "subcommand {sub} stderr: {stderr}");
+        match outcome {
+            CliOutcome::LaunchGui(LaunchRequest::Compare {
+                kind,
+                left_title,
+                right_title,
+                left_readonly,
+                right_readonly,
+                ..
+            }) => {
+                assert_eq!(kind, expected_kind);
+                assert_eq!(left_title.as_deref(), Some("LeftPane"));
+                assert_eq!(right_title.as_deref(), Some("RightPane"));
+                assert!(left_readonly);
+                assert!(!right_readonly);
+            }
+            other => panic!("expected Compare launch for {sub}, got {other:?}"),
+        }
+    }
+
+    // Positional auto-inference for all new Ultimate extensions
+    let auto_cases = [
+        ("v1.sqlite3", "v2.sqlite3", SessionKind::SqliteCompare),
+        ("app_v1.ipa", "app_v2.ipa", SessionKind::BinaryCompare),
+        ("lib_v1.jar", "lib_v2.jar", SessionKind::BinaryCompare),
+        ("spec_v1.pdf", "spec_v2.pdf", SessionKind::DocCompare),
+        ("deck_v1.pptx", "deck_v2.pptx", SessionKind::DocCompare),
+        ("mix_v1.flac", "mix_v2.flac", SessionKind::AudioCompare),
+        ("events_v1.parquet", "events_v2.parquet", SessionKind::TableCompare),
+        ("stream_v1.ndjson", "stream_v2.ndjson", SessionKind::TableCompare),
+        ("dump_v1.sql", "dump_v2.sql", SessionKind::TableCompare),
+        ("archive_v1.7z", "archive_v2.7z", SessionKind::FolderCompare),
+    ];
+
+    for (l, r, expected) in auto_cases {
+        let (outcome, _, stderr) = invoke(&["lovelycompare", l, r]);
+        assert!(stderr.is_empty(), "auto {l} vs {r} stderr: {stderr}");
+        match outcome {
+            CliOutcome::LaunchGui(LaunchRequest::Compare { kind, .. }) => {
+                assert_eq!(kind, expected, "mismatch for {l} vs {r}");
+            }
+            other => panic!("expected Compare launch for {l} vs {r}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn headless_sqlite_binary_doc_audio_and_bigdata_reports() {
+    let tmp = TempDirGuard::new("ultimate-reports");
+
+    // 1. SQLite forensic reports (HTML, MD, JSON, AND transactional SQL migration patch!)
+    let (sql_l, sql_r) = lc_sqlite::build_demo_sqlite_pair().expect("demo sqlite pair");
+    let db_left = tmp.write_bytes("left.db", &sql_l);
+    let db_right = tmp.write_bytes("right.db", &sql_r);
+    let db_html_out = tmp.join("out/sqlite.html");
+
+    let (sq_html_code, _, sq_html_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &db_left.to_string_lossy(),
+        &db_right.to_string_lossy(),
+        "--format",
+        "html",
+        "--theme",
+        "warm-paper",
+        "--locale",
+        "zh",
+        "--output",
+        &db_html_out.to_string_lossy(),
+    ]);
+    assert_eq!(sq_html_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(sq_html_err.contains("differences found"));
+    let sq_html = fs::read_to_string(&db_html_out).expect("read sqlite html");
+    assert!(sq_html.contains("<!DOCTYPE html>"));
+
+    let (sq_json_code, sq_json, sq_json_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &db_left.to_string_lossy(),
+        &db_right.to_string_lossy(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(sq_json_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(sq_json_err.is_empty(), "stderr: {sq_json_err}");
+    let sq_parsed: lc_sqlite::SqliteCompareReport =
+        serde_json::from_str(&sq_json).expect("valid SQLite JSON report");
+    assert!(!sq_parsed.is_identical());
+
+    let (sq_patch_code, sq_patch, sq_patch_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &db_left.to_string_lossy(),
+        &db_right.to_string_lossy(),
+        "--format",
+        "sql",
+    ]);
+    assert_eq!(sq_patch_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(sq_patch_err.is_empty(), "stderr: {sq_patch_err}");
+    assert!(sq_patch.contains("BEGIN TRANSACTION;"));
+    assert!(sq_patch.contains("COMMIT;"));
+
+    // Identical SQLite pair -> EXIT_OK (0)
+    let (sq_eq_code, _, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &db_left.to_string_lossy(),
+        &db_left.to_string_lossy(),
+        "--format",
+        "md",
+    ]);
+    assert_eq!(sq_eq_code, CliOutcome::Exit(EXIT_OK));
+
+    // `--format sql` rejected cleanly on non-SQLite explicit mode
+    let txt_a = tmp.write("a.txt", "alpha\n");
+    let txt_b = tmp.write("b.txt", "beta\n");
+    let (bad_sql_code, _, bad_sql_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &txt_a.to_string_lossy(),
+        &txt_b.to_string_lossy(),
+        "--mode",
+        "text",
+        "--format",
+        "sql",
+    ]);
+    assert_eq!(bad_sql_code, CliOutcome::Exit(EXIT_ERROR));
+    assert!(bad_sql_err.contains("--format sql"));
+
+    // 2. Binary forensic reports (PE .exe and Java .jar)
+    let (pe_l, pe_r) = lc_binary::build_demo_pe_pair();
+    let exe_left = tmp.write_bytes("service_v1.exe", &pe_l);
+    let exe_right = tmp.write_bytes("service_v2.exe", &pe_r);
+
+    let (bin_json_code, bin_json, bin_json_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &exe_left.to_string_lossy(),
+        &exe_right.to_string_lossy(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(bin_json_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(bin_json_err.is_empty(), "stderr: {bin_json_err}");
+    let bin_rep: lc_binary::BinaryCompareReport =
+        serde_json::from_str(&bin_json).expect("valid Binary JSON report");
+    assert!(!bin_rep.verdict.identical_bytes);
+
+    let (jar_l, jar_r) = lc_binary::build_demo_jar_pair();
+    let jar_left = tmp.write_bytes("app_v1.jar", &jar_l);
+    let jar_right = tmp.write_bytes("app_v2.jar", &jar_r);
+    let (jar_md_code, jar_md, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &jar_left.to_string_lossy(),
+        &jar_right.to_string_lossy(),
+        "--format",
+        "md",
+    ]);
+    assert_eq!(jar_md_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(jar_md.contains("# "));
+
+    let (bin_eq_code, _, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &exe_left.to_string_lossy(),
+        &exe_left.to_string_lossy(),
+        "--format",
+        "html",
+    ]);
+    assert_eq!(bin_eq_code, CliOutcome::Exit(EXIT_OK));
+
+    // 3. Office & PDF document forensic reports (.docx and .pdf)
+    let (docx_l, docx_r) = lc_docs::build_demo_docx_pair().expect("demo docx pair");
+    let doc_left = tmp.write_bytes("contract_v1.docx", &docx_l);
+    let doc_right = tmp.write_bytes("contract_v2.docx", &docx_r);
+
+    let (doc_json_code, doc_json, doc_json_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &doc_left.to_string_lossy(),
+        &doc_right.to_string_lossy(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(doc_json_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(doc_json_err.is_empty(), "stderr: {doc_json_err}");
+    let doc_rep: lc_docs::DocCompareReport =
+        serde_json::from_str(&doc_json).expect("valid Doc JSON report");
+    assert!(doc_rep.summary.total_blocks > 0);
+
+    let (pdf_l, pdf_r) = lc_docs::build_demo_pdf_pair().expect("demo pdf pair");
+    let pdf_left = tmp.write_bytes("filing_v1.pdf", &pdf_l);
+    let pdf_right = tmp.write_bytes("filing_v2.pdf", &pdf_r);
+    let (pdf_html_code, pdf_html, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &pdf_left.to_string_lossy(),
+        &pdf_right.to_string_lossy(),
+        "--format",
+        "html",
+    ]);
+    assert_eq!(pdf_html_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(pdf_html.contains("<!DOCTYPE html>"));
+
+    let (pdf_eq_code, _, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &pdf_left.to_string_lossy(),
+        &pdf_left.to_string_lossy(),
+        "--format",
+        "md",
+    ]);
+    assert_eq!(pdf_eq_code, CliOutcome::Exit(EXIT_OK));
+
+    // 4. Audio forensic reports (.wav)
+    let (wav_l, wav_r) = lc_media::build_demo_wav_pair();
+    let audio_left = tmp.write_bytes("master_v1.wav", &wav_l);
+    let audio_right = tmp.write_bytes("master_v2.wav", &wav_r);
+
+    let (aud_html_code, aud_html, aud_html_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &audio_left.to_string_lossy(),
+        &audio_right.to_string_lossy(),
+        "--format",
+        "html",
+    ]);
+    assert_eq!(aud_html_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(aud_html_err.is_empty(), "stderr: {aud_html_err}");
+    assert!(aud_html.contains("<!DOCTYPE html>"));
+    assert!(aud_html.contains("<svg"));
+
+    let (aud_json_code, aud_json, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &audio_left.to_string_lossy(),
+        &audio_right.to_string_lossy(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(aud_json_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    let aud_rep: lc_media::AudioCompareReport =
+        serde_json::from_str(&aud_json).expect("valid Audio JSON report");
+    assert!(!aud_rep.identical_audio);
+
+    let (aud_eq_code, _, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &audio_left.to_string_lossy(),
+        &audio_left.to_string_lossy(),
+        "--format",
+        "md",
+    ]);
+    assert_eq!(aud_eq_code, CliOutcome::Exit(EXIT_OK));
+
+    // 5. Big Data Table reports: real Apache Parquet (.parquet), NDJSON (.ndjson), SQL dump (.sql)
+    // Two real uncompressed Apache Parquet fixtures:
+    // left:  id=[1,2],   name=["Alice","Bob"],           score=[95.0, 88.5]
+    // right: id=[1,2,3], name=["Alice","Robert","Carol"], score=[95.0, 91.0, 77.0]
+    const PARQUET_LEFT_B64: &str = "UEFSMRUEFSAVIEwVBBUAEgAAAQAAAAAAAAACAAAAAAAAABUAFRIVEiwVBBUQFQYVBhwYCAIAAAAAAAAAGAgBAAAAAAAAABYAKAgCAAAAAAAAABgIAQAAAAAAAAAAAAACAAAABAEBAwIVBBUgFSBMFQQVABIAAAUAAABBbGljZQMAAABCb2IVABUSFRIsFQQVEBUGFQYcNgAoA0JvYhgFQWxpY2UAAAACAAAABAEBAwIVBBUgFSBMFQQVABIAAAAAAAAAwFdAAAAAAAAgVkAVABUSFRIsFQQVEBUGFQYcGAgAAAAAAMBXQBgIAAAAAAAgVkAWACgIAAAAAADAV0AYCAAAAAAAIFZAAAAAAgAAAAQBAQMCFQQZTDUAGAZzY2hlbWEVBgAVBCUCGAJpZAAVDCUCGARuYW1lJQBMHAAAABUKJQIYBXNjb3JlABYEGRwZPCYAHBUEGTUABhAZGAJpZBUAFgQWyAEWyAEmRCYIHBgIAgAAAAAAAAAYCAEAAAAAAAAAFgAoCAIAAAAAAAAAGAgBAAAAAAAAAAAZLBUEFQAVAgAVABUQFQIAPCkGGSYABAAAACYAHBUMGTUABhAZGARuYW1lFQAWBBaQARaQASaMAibQARw2ACgDQm9iGAVBbGljZQAZLBUEFQAVAgAVABUQFQIAPBYQGQYZJgAEAAAAJgAcFQoZNQAGEBkYBXNjb3JlFQAWBBbIARbIASacAybgAhwYCAAAAAAAwFdAGAgAAAAAACBWQBYAKAgAAAAAAMBXQBgIAAAAAAAgVkAAGSwVBBUAFQIAFQAVEBUCADwpBhkmAAQAAAAWoAQWBCYIFqAEABkcGAxBUlJPVzpzY2hlbWEYuAIvLy8vLytBQUFBQVFBQUFBQUFBS0FBd0FCZ0FGQUFnQUNnQUFBQUFCQkFBTUFBQUFDQUFJQUFBQUJBQUlBQUFBQkFBQUFBTUFBQUI0QUFBQU9BQUFBQVFBQUFDay8vLy9BQUFCQXhBQUFBQWNBQUFBQkFBQUFBQUFBQUFGQUFBQWMyTnZjbVVBQmdBSUFBWUFCZ0FBQUFBQUFnRFUvLy8vQUFBQkJSQUFBQUFjQUFBQUJBQUFBQUFBQUFBRUFBQUFibUZ0WlFBQUFBQUVBQVFBQkFBQUFCQUFGQUFJQUFZQUJ3QU1BQUFBRUFBUUFBQUFBQUFCQWhBQUFBQWNBQUFBQkFBQUFBQUFBQUFDQUFBQWFXUUFBQWdBREFBSUFBY0FDQUFBQUFBQUFBRkFBQUFBQUFBQUFBPT0AGCBwYXJxdWV0LWNwcC1hcnJvdyB2ZXJzaW9uIDIwLjAuMBk8HAAAHAAAHAAAANoCAABQQVIx";
+    const PARQUET_RIGHT_B64: &str = "UEFSMRUEFTAVMEwVBhUAEgAAAQAAAAAAAAACAAAAAAAAAAMAAAAAAAAAFQAVFBUULBUGFRAVBhUGHBgIAwAAAAAAAAAYCAEAAAAAAAAAFgAoCAMAAAAAAAAAGAgBAAAAAAAAAAAAAAIAAAAGAQIDJAAVBBU4FThMFQYVABIAAAUAAABBbGljZQYAAABSb2JlcnQFAAAAQ2Fyb2wVABUUFRQsFQYVEBUGFQYcNgAoBlJvYmVydBgFQWxpY2UAAAACAAAABgECAyQAFQQVMBUwTBUGFQASAAAAAAAAAMBXQAAAAAAAwFZAAAAAAABAU0AVABUUFRQsFQYVEBUGFQYcGAgAAAAAAMBXQBgIAAAAAABAU0AWACgIAAAAAADAV0AYCAAAAAAAQFNAAAAAAgAAAAYBAgMkABUEGUw1ABgGc2NoZW1hFQYAFQQlAhgCaWQAFQwlAhgEbmFtZSUATBwAAAAVCiUCGAVzY29yZQAWBhkcGTwmABwVBBk1AAYQGRgCaWQVABYGFtoBFtoBJlQmCBwYCAMAAAAAAAAAGAgBAAAAAAAAABYAKAgDAAAAAAAAABgIAQAAAAAAAAAAGSwVBBUAFQIAFQAVEBUCADwpBhkmAAYAAAAmABwVDBk1AAYQGRgEbmFtZRUAFgYWsAEWsAEmtgIm4gEcNgAoBlJvYmVydBgFQWxpY2UAGSwVBBUAFQIAFQAVEBUCADwWIBkGGSYABgAAACYAHBUKGTUABhAZGAVzY29yZRUAFgYW2gEW2gEm3gMmkgMcGAgAAAAAAMBXQBgIAAAAAABAU0AWACgIAAAAAADAV0AYCAAAAAAAQFNAABksFQQVABUCABUAFRAVAgA8KQYZJgAGAAAAFuQEFgYmCBbkBAAZHBgMQVJST1c6c2NoZW1hGLgCLy8vLy8rQUFBQUFRQUFBQUFBQUtBQXdBQmdBRkFBZ0FDZ0FBQUFBQkJBQU1BQUFBQ0FBSUFBQUFCQUFJQUFBQUJBQUFBQU1BQUFCNEFBQUFPQUFBQUFRQUFBQ2svLy8vQUFBQkF4QUFBQUFjQUFBQUJBQUFBQUFBQUFBRkFBQUFjMk52Y21VQUJnQUlBQVlBQmdBQUFBQUFBZ0RVLy8vL0FBQUJCUkFBQUFBY0FBQUFCQUFBQUFBQUFBQUVBQUFBYm1GdFpRQUFBQUFFQUFRQUJBQUFBQkFBRkFBSUFBWUFCd0FNQUFBQUVBQVFBQUFBQUFBQkFoQUFBQUFjQUFBQUJBQUFBQUFBQUFBQ0FBQUFhV1FBQUFnQURBQUlBQWNBQ0FBQUFBQUFBQUZBQUFBQUFBQUFBQT09ABggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyMC4wLjAZPBwAABwAABwAAADdAgAAUEFSMQ==";
+
+    let pq_left = tmp.write_bytes("metrics_v1.parquet", &decode_test_base64(PARQUET_LEFT_B64));
+    let pq_right = tmp.write_bytes("metrics_v2.parquet", &decode_test_base64(PARQUET_RIGHT_B64));
+    let (pq_code, pq_json, pq_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &pq_left.to_string_lossy(),
+        &pq_right.to_string_lossy(),
+        "--key-column",
+        "id",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(pq_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(pq_err.is_empty(), "parquet stderr: {pq_err}");
+    let pq_doc: ReportDocument = serde_json::from_str(&pq_json).expect("valid Parquet table JSON");
+    assert_eq!(pq_doc.kind, SessionKind::TableCompare);
+    assert_eq!(pq_doc.summary.equal, 1);
+    assert_eq!(pq_doc.summary.modified, 1);
+    assert_eq!(pq_doc.summary.added, 1);
+
+    let nd_left = tmp.write(
+        "logs_v1.ndjson",
+        "{\"id\":1,\"status\":\"ok\"}\n{\"id\":2,\"status\":\"warn\"}\n",
+    );
+    let nd_right = tmp.write(
+        "logs_v2.jsonl",
+        "{\"id\":1,\"status\":\"ok\"}\n{\"id\":2,\"status\":\"error\"}\n",
+    );
+    let (nd_code, nd_md, nd_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &nd_left.to_string_lossy(),
+        &nd_right.to_string_lossy(),
+        "--key-column",
+        "id",
+        "--format",
+        "md",
+    ]);
+    assert_eq!(nd_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(nd_err.is_empty(), "ndjson stderr: {nd_err}");
+    assert!(nd_md.contains("error"));
+
+    let sql_dump_l = tmp.write(
+        "dump_v1.sql",
+        "CREATE TABLE items (id INT, name TEXT);\nINSERT INTO items VALUES (1, 'alpha'), (2, 'beta');\n",
+    );
+    let sql_dump_r = tmp.write(
+        "dump_v2.sql",
+        "CREATE TABLE items (id INT, name TEXT);\nINSERT INTO items VALUES (1, 'alpha'), (2, 'gamma');\n",
+    );
+    let (sql_dump_code, sql_dump_html, sql_dump_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &sql_dump_l.to_string_lossy(),
+        &sql_dump_r.to_string_lossy(),
+        "--format",
+        "html",
+    ]);
+    assert_eq!(sql_dump_code, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(sql_dump_err.is_empty(), "sql dump stderr: {sql_dump_err}");
+    assert!(sql_dump_html.contains("gamma"));
+}
+
+#[test]
+fn declarative_toml_script_runner_executes_pipeline_and_enforces_sync_safety() {
+    let tmp = TempDirGuard::new("script-runner");
+
+    let (sql_l, sql_r) = lc_sqlite::build_demo_sqlite_pair().expect("demo sqlite pair");
+    tmp.write_bytes("data/left.db", &sql_l);
+    tmp.write_bytes("data/right.db", &sql_r);
+
+    let code_a = r#"
+pub fn compute_invoice(items: &[i64], rate: i64) -> i64 {
+    let mut sum = 0;
+    for &price in items {
+        if price > 0 {
+            sum += price * rate;
+        }
+    }
+    sum / 100
+}
+"#;
+    let code_b = r#"
+pub fn calc_bill(entries: &[i64], pct: i64) -> i64 {
+    let mut acc = 0;
+    for &amt in entries {
+        if amt > 0 {
+            acc += amt * pct;
+        }
+    }
+    acc / 100
+}
+"#;
+    tmp.write("src_a/billing.rs", code_a);
+    tmp.write("src_b/copied.rs", code_b);
+
+    tmp.write("sync_left/new_file.txt", "fresh payload\n");
+    tmp.write("sync_left/shared.txt", "same\n");
+    tmp.write("sync_right/shared.txt", "same\n");
+
+    let script_toml = r#"
+name = "Nightly Forensic Pipeline"
+
+[[step]]
+name = "SQLite HTML Report"
+kind = "report"
+left = "data/left.db"
+right = "data/right.db"
+format = "html"
+locale = "zh"
+output = "artifacts/sqlite.html"
+
+[[step]]
+name = "SQLite Migration Patch"
+kind = "sqlite_patch"
+left = "data/left.db"
+right = "data/right.db"
+output = "artifacts/migrate.sql"
+
+[[step]]
+name = "Plagiarism Audit"
+kind = "plagiarism"
+left = "src_a"
+right = "src_b"
+threshold = 0.25
+format = "json"
+output = "artifacts/plag.json"
+
+[[step]]
+name = "Safe Dry-Run Sync"
+kind = "sync"
+left = "sync_left"
+right = "sync_right"
+direction = "update_left_to_right"
+mode = "blake3"
+dry_run = true
+use_trash = true
+"#;
+    let script_file = tmp.write("pipeline.toml", script_toml);
+
+    let (code, stdout, stderr) = invoke(&["lovelycompare", "script", &script_file.to_string_lossy()]);
+    assert_eq!(code, CliOutcome::Exit(EXIT_OK), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("[1/4]"), "stdout:\n{stdout}");
+    assert!(stdout.contains("[4/4]"), "stdout:\n{stdout}");
+    assert!(stdout.contains("[DRY-RUN]"), "stdout:\n{stdout}");
+    assert!(stdout.contains("succeeded=4/4"), "stdout:\n{stdout}");
+
+    assert!(tmp.join("artifacts/sqlite.html").exists());
+    let sql_patch = fs::read_to_string(tmp.join("artifacts/migrate.sql")).expect("read patch");
+    assert!(sql_patch.contains("BEGIN TRANSACTION;"));
+    let plag_json = fs::read_to_string(tmp.join("artifacts/plag.json")).expect("read plag json");
+    let plag_rep: lc_plagiarism::BatchSimilarityReport =
+        serde_json::from_str(&plag_json).expect("valid plag json");
+    assert!(!plag_rep.matches.is_empty());
+
+    // Dry-run safety guarantee: `sync_right/new_file.txt` MUST NOT have been written.
+    assert!(!tmp.join("sync_right/new_file.txt").exists());
+
+    // CLI `--dry-run` override blocks mutation even when TOML specifies `dry_run = false`
+    let live_script = tmp.write(
+        "live_sync.toml",
+        r#"
+name = "Live Sync"
+[[step]]
+name = "Copy Left to Right"
+kind = "sync"
+left = "sync_left"
+right = "sync_right"
+direction = "update_left_to_right"
+dry_run = false
+use_trash = true
+"#,
+    );
+    let (override_code, override_out, _) = invoke(&[
+        "lovelycompare",
+        "script",
+        &live_script.to_string_lossy(),
+        "--dry-run",
+    ]);
+    assert_eq!(override_code, CliOutcome::Exit(EXIT_OK));
+    assert!(override_out.contains("[DRY-RUN]"));
+    assert!(!tmp.join("sync_right/new_file.txt").exists());
+
+    // Executing without `--dry-run` applies the confirmed sync cleanly
+    let (apply_code, apply_out, apply_err) =
+        invoke(&["lovelycompare", "script", &live_script.to_string_lossy()]);
+    assert_eq!(apply_code, CliOutcome::Exit(EXIT_OK), "stderr: {apply_err}");
+    assert!(apply_out.contains("copied=1"), "stdout: {apply_out}");
+    assert_eq!(
+        fs::read_to_string(tmp.join("sync_right/new_file.txt")).expect("synced file"),
+        "fresh payload\n"
+    );
+
+    // Invalid empty script fails with EXIT_ERROR (2)
+    let empty_script = tmp.write("empty.toml", "name = 'Empty'\n");
+    let (empty_code, _, empty_err) =
+        invoke(&["lovelycompare", "script", &empty_script.to_string_lossy()]);
+    assert_eq!(empty_code, CliOutcome::Exit(EXIT_ERROR));
+    assert!(empty_err.contains("zero [[step]]"));
+}
+
+#[test]
+fn headless_watch_mode_detects_change_and_exports_html() {
+    let tmp = TempDirGuard::new("watch-mode");
+    let left_dir = tmp.join("left");
+    let right_dir = tmp.join("right");
+    tmp.write("left/readme.txt", "v1\n");
+    tmp.write("right/readme.txt", "v1\n");
+    let html_out = tmp.join("watch_report.html");
+
+    // 1. `--max-events 0` runs baseline snapshot + HTML export and exits immediately
+    let (base_code, base_out, base_err) = invoke(&[
+        "lovelycompare",
+        "watch",
+        &left_dir.to_string_lossy(),
+        &right_dir.to_string_lossy(),
+        "--mode",
+        "blake3",
+        "--export-html",
+        &html_out.to_string_lossy(),
+        "--max-events",
+        "0",
+    ]);
+    assert_eq!(base_code, CliOutcome::Exit(EXIT_OK), "stderr: {base_err}");
+    assert!(base_out.contains("[watch] baseline:"));
+    assert!(base_out.contains("diffs=0"));
+    assert!(html_out.exists());
+
+    // 2. Live `--max-events 1` detects a real filesystem write from another thread
+    let mutate_dir = right_dir.clone();
+    let mutator = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let _ = fs::write(mutate_dir.join("readme.txt"), "v2 updated\n");
+        let _ = fs::write(mutate_dir.join("live_added.txt"), "new file\n");
+    });
+
+    let (watch_code, watch_out, watch_err) = invoke(&[
+        "lovelycompare",
+        "watch",
+        &left_dir.to_string_lossy(),
+        &right_dir.to_string_lossy(),
+        "--debounce-ms",
+        "80",
+        "--mode",
+        "blake3",
+        "--export-html",
+        &html_out.to_string_lossy(),
+        "--max-events",
+        "1",
+    ]);
+    let _ = mutator.join();
+
+    assert_eq!(watch_code, CliOutcome::Exit(EXIT_OK), "stderr: {watch_err}");
+    assert!(watch_out.contains("[watch #1"), "stdout:\n{watch_out}");
+    let rendered = fs::read_to_string(&html_out).expect("read updated watch html");
+    assert!(rendered.contains("<!DOCTYPE html>"));
+    assert!(rendered.contains("live_added.txt"));
+
+    // 3. Missing watch directory fails cleanly with EXIT_ERROR (2)
+    let (bad_code, _, bad_err) = invoke(&[
+        "lovelycompare",
+        "watch",
+        "E:/nonexistent_watch_dir_xyz_999",
+        &right_dir.to_string_lossy(),
+    ]);
+    assert_eq!(bad_code, CliOutcome::Exit(EXIT_ERROR));
+    assert!(bad_err.contains("does not exist"));
+}

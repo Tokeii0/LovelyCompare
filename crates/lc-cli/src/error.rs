@@ -53,6 +53,21 @@ pub enum CliError {
     #[error("APK forensic engine error: {0}")]
     Apk(#[from] lc_apk::ApkError),
 
+    #[error("SQLite forensic engine error: {0}")]
+    Sqlite(#[from] lc_sqlite::SqliteError),
+
+    #[error("binary forensic engine error: {0}")]
+    Binary(#[from] lc_binary::BinaryError),
+
+    #[error("document forensic engine error: {0}")]
+    Docs(#[from] lc_docs::DocsError),
+
+    #[error("audio forensic engine error: {0}")]
+    Media(#[from] lc_media::MediaError),
+
+    #[error("automation script error: {0}")]
+    Script(String),
+
     #[error("git command failed ({command}): {detail}")]
     GitCommandFailed { command: String, detail: String },
 }

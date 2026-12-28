@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use gpui_kit::assets::IconName;
@@ -24,15 +25,17 @@ use lc_core::{
     SyncOptions, VfsScheme, VfsUri,
 };
 use lc_vfs::{
-    DeletePolicy, FilterPreset, FolderCompareResult, FolderDiffNode, GitFs, ScanFilterConfig,
-    ScanOptions, SyncAction, SyncActionKind, SyncPlan, SyncReport, VfsProvider, VfsRouter,
-    compare_folders_with_router, execute_sync, plan_sync,
+    DeletePolicy, FilterPreset, FolderCompareResult, FolderDiffNode, FolderWatchHandle, GitFs,
+    ScanFilterConfig, ScanOptions, SyncAction, SyncActionKind, SyncPlan, SyncReport, VfsProvider,
+    VfsRouter, WatchConfig, WatchEvent, compare_folders_with_router, execute_sync, plan_sync,
+    start_folder_watch,
 };
 use uuid::Uuid;
 
 use crate::i18n::I18n;
 use crate::state::TabKind;
 use crate::theme::DiffThemeColors;
+use crate::ui::file_picker;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
 
@@ -111,6 +114,11 @@ pub struct FolderView {
     cancel_flag: Arc<AtomicBool>,
     last_error: Option<String>,
     last_sync_summary: Option<String>,
+
+    // Real-time local directory watch mode
+    watch_handle: Option<FolderWatchHandle>,
+    watch_generation: u64,
+    watch_event_count: usize,
 }
 
 impl EventEmitter<ViewEvent> for FolderView {}
@@ -137,7 +145,7 @@ impl FolderView {
 
         let left_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("file:///E:/left  |  zip://...  |  git://...  |  sftp://...");
+                .placeholder("file:///E:/left  |  7z://...  |  s3://...  |  webdav://...  |  ftp://...");
             if !initial_left.is_empty() {
                 s.set_value(initial_left.clone(), window, cx);
             }
@@ -145,7 +153,7 @@ impl FolderView {
         });
         let right_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("file:///E:/right  |  tar://...  |  git://...  |  sftp://...");
+                .placeholder("file:///E:/right  |  zip://...  |  tar://...  |  git://...  |  sftp://...");
             if !initial_right.is_empty() {
                 s.set_value(initial_right.clone(), window, cx);
             }
@@ -199,6 +207,9 @@ impl FolderView {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             last_error: None,
             last_sync_summary: None,
+            watch_handle: None,
+            watch_generation: 0,
+            watch_event_count: 0,
         };
 
         if should_autostart {
@@ -347,63 +358,7 @@ impl FolderView {
                 let i18n = view.rt.i18n();
                 match result {
                     Ok(compare) => {
-                        let c = compare.counts.clone();
-                        let elapsed = compare.elapsed_ms;
-                        let summary_text = if i18n.locale() == lc_core::Locale::ZhCn {
-                            format!(
-                                "共 {} 文件 · 相同 {} · 差异 {} (仅左 {} / 仅右 {} / 左新 {} / 右新 {} / 内容异 {}) · {} ms",
-                                c.total_files,
-                                c.same,
-                                c.total_differences(),
-                                c.left_only,
-                                c.right_only,
-                                c.left_newer,
-                                c.right_newer,
-                                c.different,
-                                elapsed
-                            )
-                        } else {
-                            format!(
-                                "{} files · {} same · {} diffs ({} L-only / {} R-only / {} L-newer / {} R-newer / {} diff) · {} ms",
-                                c.total_files,
-                                c.same,
-                                c.total_differences(),
-                                c.left_only,
-                                c.right_only,
-                                c.left_newer,
-                                c.right_newer,
-                                c.different,
-                                elapsed
-                            )
-                        };
-
-                        let ai_excerpt = build_ai_folder_summary(&compare);
-                        let left_scheme = scheme_tag(compare.left_root.scheme());
-                        let right_scheme = scheme_tag(compare.right_root.scheme());
-                        let badge = if c.total_differences() == 0 {
-                            i18n.pick("完全一致", "Identical").to_string()
-                        } else {
-                            format!("{} {}", c.total_differences(), i18n.pick("差异", "diffs"))
-                        };
-
-                        view.last_compare = Some(compare);
-                        view.rebuild_visible_rows();
-
-                        cx.emit(ViewEvent::UpdateStatus {
-                            tab_id: view.tab_id,
-                            badge: Some(badge),
-                            summary: summary_text.clone(),
-                            encoding_eol: Some(format!(
-                                "{left_scheme}↔{right_scheme} · {}",
-                                mode_tag(view.compare_mode)
-                            )),
-                            dirty: false,
-                        });
-                        cx.emit(ViewEvent::UpdateAiContext {
-                            label: i18n.pick("文件夹对比摘要", "Folder Compare Summary").into(),
-                            diff_text: ai_excerpt,
-                        });
-                        cx.emit(ViewEvent::LogOperation(summary_text));
+                        view.apply_compare_result(compare, None, cx);
                     }
                     Err(lc_vfs::VfsError::Cancelled) => {
                         let msg = i18n.pick("已取消目录扫描", "Folder scan cancelled").to_string();
@@ -515,6 +470,247 @@ impl FolderView {
         }
     }
 
+    fn apply_compare_result(
+        &mut self,
+        compare: FolderCompareResult,
+        watch_changed_count: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let i18n = self.rt.i18n();
+        let c = compare.counts.clone();
+        let elapsed = compare.elapsed_ms;
+        let prefix = match watch_changed_count {
+            Some(n) if i18n.locale() == lc_core::Locale::ZhCn => {
+                format!("[实时监控 · {n} 项变更] ")
+            }
+            Some(n) => format!("[Watch · {n} changed] "),
+            None => String::new(),
+        };
+        let summary_text = if i18n.locale() == lc_core::Locale::ZhCn {
+            format!(
+                "{prefix}共 {} 文件 · 相同 {} · 差异 {} (仅左 {} / 仅右 {} / 左新 {} / 右新 {} / 内容异 {}) · {} ms",
+                c.total_files,
+                c.same,
+                c.total_differences(),
+                c.left_only,
+                c.right_only,
+                c.left_newer,
+                c.right_newer,
+                c.different,
+                elapsed
+            )
+        } else {
+            format!(
+                "{prefix}{} files · {} same · {} diffs ({} L-only / {} R-only / {} L-newer / {} R-newer / {} diff) · {} ms",
+                c.total_files,
+                c.same,
+                c.total_differences(),
+                c.left_only,
+                c.right_only,
+                c.left_newer,
+                c.right_newer,
+                c.different,
+                elapsed
+            )
+        };
+
+        let ai_excerpt = build_ai_folder_summary(&compare);
+        let left_scheme = scheme_tag(compare.left_root.scheme());
+        let right_scheme = scheme_tag(compare.right_root.scheme());
+        let badge = if c.total_differences() == 0 {
+            i18n.pick("完全一致", "Identical").to_string()
+        } else {
+            format!("{} {}", c.total_differences(), i18n.pick("差异", "diffs"))
+        };
+
+        self.last_compare = Some(compare);
+        self.rebuild_visible_rows();
+
+        cx.emit(ViewEvent::UpdateStatus {
+            tab_id: self.tab_id,
+            badge: Some(badge),
+            summary: summary_text.clone(),
+            encoding_eol: Some(format!(
+                "{left_scheme}↔{right_scheme} · {}",
+                mode_tag(self.compare_mode)
+            )),
+            dirty: false,
+        });
+        cx.emit(ViewEvent::UpdateAiContext {
+            label: i18n.pick("文件夹对比摘要", "Folder Compare Summary").into(),
+            diff_text: ai_excerpt,
+        });
+        cx.emit(ViewEvent::LogOperation(summary_text));
+    }
+
+    fn stop_watch(&mut self, notify_toast: bool, cx: &mut Context<Self>) {
+        self.watch_generation += 1;
+        if let Some(handle) = self.watch_handle.take() {
+            handle.stop();
+            drop(handle);
+            let i18n = self.rt.i18n();
+            let msg = i18n
+                .pick("已停止实时监控", "Stopped Live Watch Mode")
+                .to_string();
+            cx.emit(ViewEvent::LogOperation(msg.clone()));
+            if notify_toast {
+                cx.emit(ViewEvent::Toast {
+                    is_error: false,
+                    message: msg,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_watch(&mut self, cx: &mut Context<Self>) {
+        if self.watch_handle.is_some() {
+            self.stop_watch(true, cx);
+            return;
+        }
+
+        let i18n = self.rt.i18n();
+        let left_raw = self.left_input.read(cx).value().trim().to_string();
+        let right_raw = self.right_input.read(cx).value().trim().to_string();
+        if left_raw.is_empty() || right_raw.is_empty() {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: i18n
+                    .pick("请先输入左右两侧本地文件夹路径", "Enter both local folder paths first")
+                    .into(),
+            });
+            return;
+        }
+
+        let left_uri = match VfsUri::parse(&left_raw) {
+            Ok(u) => u,
+            Err(err) => {
+                cx.emit(ViewEvent::Toast {
+                    is_error: true,
+                    message: format!("{}: {err}", i18n.pick("左侧路径无效", "Invalid left path")),
+                });
+                return;
+            }
+        };
+        let right_uri = match VfsUri::parse(&right_raw) {
+            Ok(u) => u,
+            Err(err) => {
+                cx.emit(ViewEvent::Toast {
+                    is_error: true,
+                    message: format!("{}: {err}", i18n.pick("右侧路径无效", "Invalid right path")),
+                });
+                return;
+            }
+        };
+
+        let (Some(left_path), Some(right_path)) = (
+            left_uri.local_path().map(PathBuf::from),
+            right_uri.local_path().map(PathBuf::from),
+        ) else {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: i18n
+                    .pick(
+                        "实时监控仅支持本地文件系统文件夹 (file://)",
+                        "Live Watch Mode requires local filesystem folders (file://)",
+                    )
+                    .into(),
+            });
+            return;
+        };
+
+        if !left_path.is_dir() || !right_path.is_dir() {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: i18n
+                    .pick(
+                        "左右两侧路径必须均为已存在的本地文件夹",
+                        "Both paths must be existing local directories",
+                    )
+                    .into(),
+            });
+            return;
+        }
+
+        let config = WatchConfig {
+            debounce: Duration::from_millis(300),
+            scan_options: self.current_scan_options(cx),
+            recursive: true,
+        };
+
+        let handle = match start_folder_watch(left_path, right_path, config) {
+            Ok(h) => h,
+            Err(err) => {
+                cx.emit(ViewEvent::Toast {
+                    is_error: true,
+                    message: format!(
+                        "{}: {err}",
+                        i18n.pick("启动实时监控失败", "Failed to start watch mode")
+                    ),
+                });
+                return;
+            }
+        };
+
+        self.watch_generation += 1;
+        let generation = self.watch_generation;
+        self.watch_event_count = 0;
+        self.watch_handle = Some(handle);
+
+        let started_msg = i18n
+            .pick("已开启实时监控，文件变更将自动刷新对比树", "Live Watch Mode enabled — diff tree auto-refreshes on changes")
+            .to_string();
+        cx.emit(ViewEvent::LogOperation(started_msg.clone()));
+        cx.emit(ViewEvent::Toast {
+            is_error: false,
+            message: started_msg,
+        });
+
+        if self.last_compare.is_none() && !self.is_scanning {
+            self.start_scan(cx);
+        }
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let mut keep_going = false;
+                let updated = this.update(cx, |view, cx| {
+                    if view.watch_generation != generation {
+                        return;
+                    }
+                    let Some(handle) = view.watch_handle.as_ref() else {
+                        return;
+                    };
+                    if !handle.is_running() {
+                        view.watch_handle = None;
+                        cx.notify();
+                        return;
+                    }
+                    keep_going = true;
+                    let mut latest: Option<WatchEvent> = None;
+                    let mut drained = 0usize;
+                    while let Ok(ev) = handle.receiver().try_recv() {
+                        drained += 1;
+                        latest = Some(ev);
+                    }
+                    if let Some(ev) = latest {
+                        view.watch_event_count += drained;
+                        view.apply_compare_result(ev.diff_tree, Some(ev.changed_paths.len()), cx);
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() || !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
     fn rebuild_visible_rows(&mut self) {
         self.visible_rows.clear();
         let Some(compare) = &self.last_compare else {
@@ -560,13 +756,16 @@ impl FolderView {
             return;
         }
 
-        // Archive drill-down: `.zip` -> `zip://`, `.tar`/`.tar.gz`/`.tgz` -> `tar://`
+        // Archive drill-down: `.zip` -> `zip://`, `.tar`/`.tar.gz`/`.tgz` -> `tar://`, `.7z` -> `7z://`
         if row.is_archive {
             let wrap_archive = |uri: &VfsUri| -> VfsUri {
                 if let Some(local) = uri.local_path() {
                     let lower = local.to_string_lossy().to_ascii_lowercase();
                     if lower.ends_with(".zip") {
                         return VfsUri::zip(local, "");
+                    }
+                    if lower.ends_with(".7z") {
+                        return VfsUri::seven_z(local, "");
                     }
                     if lower.ends_with(".tar")
                         || lower.ends_with(".tar.gz")
@@ -872,6 +1071,39 @@ impl FolderView {
                         div()
                             .flex_1()
                             .child(Input::new(&self.left_input).small().cleanable(true)),
+                    )
+                    .child(
+                        Button::new("folder-browse-left")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .tooltip(i18n.t("file.browse_folder"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let title = this
+                                    .rt
+                                    .i18n()
+                                    .pick("选择左侧对比文件夹", "Select Left Folder")
+                                    .to_string();
+                                file_picker::pick_folder_async(
+                                    title,
+                                    window,
+                                    cx,
+                                    |view, path, window, cx| {
+                                        let uri_str = VfsUri::from_local_path(path).to_string();
+                                        view.left_input.update(cx, |s, cx| {
+                                            s.set_value(uri_str, window, cx);
+                                        });
+                                        if view.watch_handle.is_some() {
+                                            view.stop_watch(false, cx);
+                                        }
+                                        if !view.right_input.read(cx).value().trim().is_empty() {
+                                            view.start_scan(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    },
+                                );
+                            })),
                     ),
             )
             // Swap button
@@ -897,6 +1129,39 @@ impl FolderView {
                         div()
                             .flex_1()
                             .child(Input::new(&self.right_input).small().cleanable(true)),
+                    )
+                    .child(
+                        Button::new("folder-browse-right")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .tooltip(i18n.t("file.browse_folder"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let title = this
+                                    .rt
+                                    .i18n()
+                                    .pick("选择右侧对比文件夹", "Select Right Folder")
+                                    .to_string();
+                                file_picker::pick_folder_async(
+                                    title,
+                                    window,
+                                    cx,
+                                    |view, path, window, cx| {
+                                        let uri_str = VfsUri::from_local_path(path).to_string();
+                                        view.right_input.update(cx, |s, cx| {
+                                            s.set_value(uri_str, window, cx);
+                                        });
+                                        if view.watch_handle.is_some() {
+                                            view.stop_watch(false, cx);
+                                        }
+                                        if !view.left_input.read(cx).value().trim().is_empty() {
+                                            view.start_scan(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    },
+                                );
+                            })),
                     ),
             )
             // Scan / Cancel primary button
@@ -1176,6 +1441,60 @@ impl FolderView {
                             .icon(IconName::ChevronsDownUp)
                             .tooltip(i18n.pick("全部折叠", "Collapse All"))
                             .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("folder-toggle-watch")
+                            .px(px(7.))
+                            .h(px(24.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap(px(5.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if self.watch_handle.is_some() {
+                                c.add_bg
+                            } else {
+                                c.surface_toolbar
+                            })
+                            .text_color(if self.watch_handle.is_some() {
+                                c.success
+                            } else {
+                                c.text_secondary
+                            })
+                            .border_1()
+                            .border_color(if self.watch_handle.is_some() {
+                                c.success
+                            } else {
+                                c.border_subtle
+                            })
+                            .hover(|s| s.bg(c.surface_hover))
+                            .child(if self.watch_handle.is_some() {
+                                status_dot(c.success).into_any_element()
+                            } else {
+                                icon_14(IconName::Eye, c.text_secondary).into_any_element()
+                            })
+                            .child(if self.watch_handle.is_some() {
+                                if self.watch_event_count > 0 {
+                                    format!(
+                                        "{} ({})",
+                                        i18n.pick("监控中", "Watching"),
+                                        self.watch_event_count
+                                    )
+                                } else {
+                                    i18n.pick("监控中", "Watching").to_string()
+                                }
+                            } else {
+                                i18n.pick("实时监控", "Watch").to_string()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_watch(cx);
+                                }),
+                            ),
                     )
                     .child(
                         Button::new("folder-toggle-sync-bar")
@@ -2457,8 +2776,11 @@ fn scheme_badge(scheme: VfsScheme, c: &DiffThemeColors) -> impl IntoElement {
 }
 
 fn archive_pill(name: &str, c: &DiffThemeColors) -> impl IntoElement {
-    let label = if name.to_ascii_lowercase().ends_with(".zip") {
+    let lower = name.to_ascii_lowercase();
+    let label = if lower.ends_with(".zip") {
         "ZIP"
+    } else if lower.ends_with(".7z") {
+        "7Z"
     } else {
         "TAR"
     };

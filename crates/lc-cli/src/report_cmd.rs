@@ -1,5 +1,6 @@
-//! Headless comparison report generator supporting Text, Folder, Table, Structured, and APK
-//! diffs exported as HTML, Markdown, JSON, or Unified Patch.
+//! Headless comparison report generator supporting Text, Folder, Table (CSV/TSV/Excel/ODS/
+//! Parquet/NDJSON/SQL), Structured, APK, SQLite, Binary, Document, and Audio diffs exported as
+//! HTML, Markdown, JSON, SQL Migration Patch, or Unified Patch.
 
 use std::fs;
 use std::io::Write;
@@ -8,6 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use lc_apk::{SignatureDiffStatus, compare_apk_files, export_apk_html, export_apk_json, export_apk_markdown};
+use lc_binary::{
+    compare_binary_files, export_binary_html, export_binary_json, export_binary_markdown,
+};
 use lc_core::{
     ComparisonMode, DiffAlgorithmKind, DiffKind, ItemStatus, Locale, ReportDiffLine,
     ReportDocument, ReportSection, ReportSummary, ReportTextHunk, SessionKind, ThemeId, VfsUri,
@@ -16,9 +20,15 @@ use lc_core::{
 };
 use lc_data::{
     CellDiffStatus, StructuredDiffOptions, TableCompareOptions, TableWorkbook,
-    compare_structured_files, compare_tables,
+    compare_parquet_schemas_files, compare_structured_files, compare_tables, is_parquet_extension,
 };
 use lc_diff::{DiffOptions, decode_bytes, diff_text};
+use lc_docs::{compare_document_files, export_doc_html, export_doc_json, export_doc_markdown};
+use lc_media::{compare_audio_files, export_audio_html, export_audio_json, export_audio_markdown};
+use lc_sqlite::{
+    CompareOptions as SqliteCompareOptions, compare_sqlite_files, export_sql_migration_patch,
+    export_sqlite_html, export_sqlite_json, export_sqlite_markdown,
+};
 use lc_vfs::{ScanOptions, VfsProvider, VfsRouter, compare_folders_with_router};
 
 use crate::args::{ReportFormatArg, ReportModeArg, ReportRequest, infer_session_kind, parse_uri};
@@ -93,6 +103,46 @@ pub fn generate_report(req: &ReportRequest) -> CliResult<ReportRunOutput> {
                 req.title.as_deref(),
             );
         }
+        ResolvedReportMode::Sqlite => {
+            return build_sqlite_report(
+                &left_uri,
+                &right_uri,
+                req.format,
+                req.theme,
+                req.locale,
+                req.title.as_deref(),
+            );
+        }
+        ResolvedReportMode::Binary => {
+            return build_binary_report(
+                &left_uri,
+                &right_uri,
+                req.format,
+                req.theme,
+                req.locale,
+                req.title.as_deref(),
+            );
+        }
+        ResolvedReportMode::Doc => {
+            return build_doc_report(
+                &left_uri,
+                &right_uri,
+                req.format,
+                req.theme,
+                req.locale,
+                req.title.as_deref(),
+            );
+        }
+        ResolvedReportMode::Audio => {
+            return build_audio_report(
+                &left_uri,
+                &right_uri,
+                req.format,
+                req.theme,
+                req.locale,
+                req.title.as_deref(),
+            );
+        }
         ResolvedReportMode::Text => build_text_report(
             &left_uri,
             &right_uri,
@@ -124,6 +174,11 @@ pub fn generate_report(req: &ReportRequest) -> CliResult<ReportRunOutput> {
         ReportFormatArg::Md => export_markdown_report(&document),
         ReportFormatArg::Json => export_json_report(&document)?,
         ReportFormatArg::Patch => export_unified_patch(&document),
+        ReportFormatArg::Sql => {
+            return Err(CliError::Usage(
+                "--format sql is only supported for SQLite database comparisons (--mode sqlite or .db/.sqlite/.sqlite3/.db3 files)".into(),
+            ));
+        }
     };
 
     let exit_code = if has_differences {
@@ -147,6 +202,10 @@ enum ResolvedReportMode {
     Table,
     Structured,
     Apk,
+    Sqlite,
+    Binary,
+    Doc,
+    Audio,
 }
 
 fn resolve_report_mode(
@@ -161,6 +220,10 @@ fn resolve_report_mode(
         ReportModeArg::Table => ResolvedReportMode::Table,
         ReportModeArg::Structured => ResolvedReportMode::Structured,
         ReportModeArg::Apk => ResolvedReportMode::Apk,
+        ReportModeArg::Sqlite => ResolvedReportMode::Sqlite,
+        ReportModeArg::Binary => ResolvedReportMode::Binary,
+        ReportModeArg::Doc => ResolvedReportMode::Doc,
+        ReportModeArg::Audio => ResolvedReportMode::Audio,
         ReportModeArg::Auto => {
             let both_apk = left.extension().as_deref().is_some_and(SessionKind::is_apk_extension)
                 && right
@@ -171,15 +234,25 @@ fn resolve_report_mode(
                 return ResolvedReportMode::Apk;
             }
             let inferred = infer_session_kind(left, right);
-            if matches!(inferred, SessionKind::FolderCompare | SessionKind::FolderSync) {
-                return ResolvedReportMode::Folder;
+            match inferred {
+                SessionKind::FolderCompare | SessionKind::FolderSync => {
+                    return ResolvedReportMode::Folder;
+                }
+                SessionKind::ApkCompare => return ResolvedReportMode::Apk,
+                SessionKind::SqliteCompare => return ResolvedReportMode::Sqlite,
+                SessionKind::BinaryCompare => return ResolvedReportMode::Binary,
+                SessionKind::DocCompare => return ResolvedReportMode::Doc,
+                SessionKind::AudioCompare => return ResolvedReportMode::Audio,
+                _ => {}
+            }
+            if format == ReportFormatArg::Sql {
+                return ResolvedReportMode::Sqlite;
             }
             // Unified patch format emits TextDiff hunks; default file-to-file patches to Text mode.
             if format == ReportFormatArg::Patch {
                 return ResolvedReportMode::Text;
             }
             match inferred {
-                SessionKind::ApkCompare => ResolvedReportMode::Apk,
                 SessionKind::TableCompare => ResolvedReportMode::Table,
                 SessionKind::StructuredCompare => ResolvedReportMode::Structured,
                 _ => ResolvedReportMode::Text,
@@ -196,9 +269,9 @@ fn build_apk_report(
     locale: Locale,
     custom_title: Option<&str>,
 ) -> CliResult<ReportRunOutput> {
-    if format == ReportFormatArg::Patch {
+    if matches!(format, ReportFormatArg::Patch | ReportFormatArg::Sql) {
         return Err(CliError::Usage(
-            "APK forensic reports support --format html, md, or json (unified patch is not supported for binary APK packages)".into(),
+            "APK forensic reports support --format html, md, or json (unified patch / SQL patch is not supported for binary APK packages)".into(),
         ));
     }
 
@@ -237,9 +310,9 @@ fn build_apk_report(
         ReportFormatArg::Html => export_apk_html(&apk_report, theme, locale),
         ReportFormatArg::Md => export_apk_markdown(&apk_report),
         ReportFormatArg::Json => export_apk_json(&apk_report)?,
-        ReportFormatArg::Patch => {
+        ReportFormatArg::Patch | ReportFormatArg::Sql => {
             return Err(CliError::Usage(
-                "APK forensic reports support --format html, md, or json (unified patch is not supported for binary APK packages)".into(),
+                "APK forensic reports support --format html, md, or json (unified patch / SQL patch is not supported for binary APK packages)".into(),
             ));
         }
     };
@@ -276,6 +349,304 @@ fn build_apk_report(
         rendered,
         has_differences,
         exit_code,
+    })
+}
+
+fn build_sqlite_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    format: ReportFormatArg,
+    theme: ThemeId,
+    locale: Locale,
+    custom_title: Option<&str>,
+) -> CliResult<ReportRunOutput> {
+    if format == ReportFormatArg::Patch {
+        return Err(CliError::Usage(
+            "SQLite forensic reports support --format html, md, json, or sql (use --format sql for SQL migration patches)".into(),
+        ));
+    }
+
+    let left_path = require_local_path(left_uri, "SQLite forensic report")?;
+    let right_path = require_local_path(right_uri, "SQLite forensic report")?;
+    let report = compare_sqlite_files(left_path, right_path, &SqliteCompareOptions::default())?;
+    let has_differences = !report.is_identical();
+
+    let rendered = match format {
+        ReportFormatArg::Html => export_sqlite_html(&report, theme, locale),
+        ReportFormatArg::Md => export_sqlite_markdown(&report),
+        ReportFormatArg::Json => export_sqlite_json(&report)?,
+        ReportFormatArg::Sql => export_sql_migration_patch(&report),
+        ReportFormatArg::Patch => {
+            return Err(CliError::Usage(
+                "SQLite forensic reports support --format html, md, json, or sql".into(),
+            ));
+        }
+    };
+
+    let left_label = display_label(left_uri);
+    let right_label = display_label(right_uri);
+    let title = custom_title.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "SQLite Forensic Comparison: {} vs {}",
+            left_uri.display_short(),
+            right_uri.display_short()
+        )
+    });
+
+    let mut document =
+        ReportDocument::new(title, SessionKind::SqliteCompare, &left_label, &right_label);
+    let ds = &report.data_summary;
+    document.summary = ReportSummary {
+        total_items: ds.total_added_rows
+            + ds.total_removed_rows
+            + ds.total_modified_rows
+            + ds.total_unchanged_rows,
+        equal: ds.total_unchanged_rows,
+        added: ds.total_added_rows,
+        removed: ds.total_removed_rows,
+        modified: ds.total_modified_rows,
+        moved: 0,
+        conflicts: usize::from(ds.any_truncated),
+    };
+
+    Ok(ReportRunOutput {
+        document,
+        rendered,
+        has_differences,
+        exit_code: if has_differences {
+            EXIT_DIFFERENCES
+        } else {
+            EXIT_OK
+        },
+    })
+}
+
+fn build_binary_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    format: ReportFormatArg,
+    theme: ThemeId,
+    locale: Locale,
+    custom_title: Option<&str>,
+) -> CliResult<ReportRunOutput> {
+    if matches!(format, ReportFormatArg::Patch | ReportFormatArg::Sql) {
+        return Err(CliError::Usage(
+            "Binary forensic reports support --format html, md, or json".into(),
+        ));
+    }
+
+    let left_path = require_local_path(left_uri, "binary forensic report")?;
+    let right_path = require_local_path(right_uri, "binary forensic report")?;
+    let report = compare_binary_files(left_path, right_path)?;
+    let has_differences = !report.verdict.identical_bytes;
+
+    let rendered = match format {
+        ReportFormatArg::Html => export_binary_html(&report, theme, locale),
+        ReportFormatArg::Md => export_binary_markdown(&report),
+        ReportFormatArg::Json => export_binary_json(&report)?,
+        ReportFormatArg::Patch | ReportFormatArg::Sql => {
+            return Err(CliError::Usage(
+                "Binary forensic reports support --format html, md, or json".into(),
+            ));
+        }
+    };
+
+    let left_label = display_label(left_uri);
+    let right_label = display_label(right_uri);
+    let title = custom_title.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "Binary Forensic Comparison: {} vs {}",
+            left_uri.display_short(),
+            right_uri.display_short()
+        )
+    });
+
+    let mut document =
+        ReportDocument::new(title, SessionKind::BinaryCompare, &left_label, &right_label);
+    if let Some(ref archive) = report.archive_diff {
+        document.summary = ReportSummary {
+            total_items: archive.added + archive.removed + archive.modified + archive.unchanged,
+            equal: archive.unchanged,
+            added: archive.added,
+            removed: archive.removed,
+            modified: archive.modified,
+            moved: 0,
+            conflicts: report.verdict.packing_alerts.len()
+                + report.verdict.security_regressions.len(),
+        };
+    } else {
+        let mut equal = 0usize;
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut modified = 0usize;
+        for sec in &report.section_diffs {
+            match sec.status {
+                DiffKind::Unchanged => equal += 1,
+                DiffKind::Added => added += 1,
+                DiffKind::Removed => removed += 1,
+                DiffKind::Modified | DiffKind::Moved | DiffKind::Conflict => modified += 1,
+            }
+        }
+        document.summary = ReportSummary {
+            total_items: report.section_diffs.len(),
+            equal,
+            added,
+            removed,
+            modified,
+            moved: 0,
+            conflicts: report.verdict.packing_alerts.len()
+                + report.verdict.security_regressions.len(),
+        };
+    }
+
+    Ok(ReportRunOutput {
+        document,
+        rendered,
+        has_differences,
+        exit_code: if has_differences {
+            EXIT_DIFFERENCES
+        } else {
+            EXIT_OK
+        },
+    })
+}
+
+fn build_doc_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    format: ReportFormatArg,
+    theme: ThemeId,
+    locale: Locale,
+    custom_title: Option<&str>,
+) -> CliResult<ReportRunOutput> {
+    if matches!(format, ReportFormatArg::Patch | ReportFormatArg::Sql) {
+        return Err(CliError::Usage(
+            "Office/PDF document reports support --format html, md, or json".into(),
+        ));
+    }
+
+    let left_path = require_local_path(left_uri, "document forensic report")?;
+    let right_path = require_local_path(right_uri, "document forensic report")?;
+    let report = compare_document_files(left_path, right_path)?;
+    let has_differences = !report.identical_bytes
+        || report.summary.modified_blocks > 0
+        || report.summary.added_blocks > 0
+        || report.summary.removed_blocks > 0
+        || report.summary.metadata_changed_count > 0
+        || report.summary.forensic_tamper_flags > 0;
+
+    let rendered = match format {
+        ReportFormatArg::Html => export_doc_html(&report, theme, locale),
+        ReportFormatArg::Md => export_doc_markdown(&report),
+        ReportFormatArg::Json => export_doc_json(&report)?,
+        ReportFormatArg::Patch | ReportFormatArg::Sql => {
+            return Err(CliError::Usage(
+                "Office/PDF document reports support --format html, md, or json".into(),
+            ));
+        }
+    };
+
+    let left_label = display_label(left_uri);
+    let right_label = display_label(right_uri);
+    let title = custom_title.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "Document Forensic Comparison: {} vs {}",
+            left_uri.display_short(),
+            right_uri.display_short()
+        )
+    });
+
+    let mut document =
+        ReportDocument::new(title, SessionKind::DocCompare, &left_label, &right_label);
+    document.summary = ReportSummary {
+        total_items: report.summary.total_blocks,
+        equal: report.summary.equal_blocks,
+        added: report.summary.added_blocks,
+        removed: report.summary.removed_blocks,
+        modified: report.summary.modified_blocks,
+        moved: 0,
+        conflicts: report.summary.forensic_tamper_flags,
+    };
+
+    Ok(ReportRunOutput {
+        document,
+        rendered,
+        has_differences,
+        exit_code: if has_differences {
+            EXIT_DIFFERENCES
+        } else {
+            EXIT_OK
+        },
+    })
+}
+
+fn build_audio_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    format: ReportFormatArg,
+    theme: ThemeId,
+    locale: Locale,
+    custom_title: Option<&str>,
+) -> CliResult<ReportRunOutput> {
+    if matches!(format, ReportFormatArg::Patch | ReportFormatArg::Sql) {
+        return Err(CliError::Usage(
+            "Audio forensic reports support --format html, md, or json".into(),
+        ));
+    }
+
+    let left_path = require_local_path(left_uri, "audio forensic report")?;
+    let right_path = require_local_path(right_uri, "audio forensic report")?;
+    let report = compare_audio_files(left_path, right_path)?;
+    let tags_changed = report
+        .tag_diffs
+        .iter()
+        .filter(|t| t.kind != DiffKind::Unchanged)
+        .count();
+    let has_differences =
+        !report.identical_audio || !report.diff_segments.is_empty() || tags_changed > 0;
+
+    let rendered = match format {
+        ReportFormatArg::Html => export_audio_html(&report, theme, locale),
+        ReportFormatArg::Md => export_audio_markdown(&report),
+        ReportFormatArg::Json => export_audio_json(&report)?,
+        ReportFormatArg::Patch | ReportFormatArg::Sql => {
+            return Err(CliError::Usage(
+                "Audio forensic reports support --format html, md, or json".into(),
+            ));
+        }
+    };
+
+    let left_label = display_label(left_uri);
+    let right_label = display_label(right_uri);
+    let title = custom_title.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "Audio Forensic Comparison: {} vs {}",
+            left_uri.display_short(),
+            right_uri.display_short()
+        )
+    });
+
+    let mut document =
+        ReportDocument::new(title, SessionKind::AudioCompare, &left_label, &right_label);
+    document.summary = ReportSummary {
+        total_items: report.diff_segments.len() + report.tag_diffs.len(),
+        equal: report.tag_diffs.len().saturating_sub(tags_changed),
+        added: 0,
+        removed: 0,
+        modified: report.diff_segments.len() + tags_changed,
+        moved: 0,
+        conflicts: 0,
+    };
+
+    Ok(ReportRunOutput {
+        document,
+        rendered,
+        has_differences,
+        exit_code: if has_differences {
+            EXIT_DIFFERENCES
+        } else {
+            EXIT_OK
+        },
     })
 }
 
@@ -468,6 +839,14 @@ fn build_table_report(
     let mut doc = ReportDocument::new(title, SessionKind::TableCompare, &left_label, &right_label);
     let mut summary = ReportSummary::default();
     let mut has_differences = false;
+
+    if is_parquet_extension(&left_path.to_string_lossy())
+        && is_parquet_extension(&right_path.to_string_lossy())
+        && let Ok(schema_diff) = compare_parquet_schemas_files(left_path, right_path)
+        && !schema_diff.is_schema_identical
+    {
+        has_differences = true;
+    }
 
     let sheet_count = left_wb.sheets.len().max(right_wb.sheets.len());
     let empty_sheet = lc_data::TableSheet::new("(empty)", Vec::new(), Vec::new());

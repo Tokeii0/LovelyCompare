@@ -1,16 +1,18 @@
 //! Flagship Android APK Forensic Comparison View (`ApkView`) built on GPUI Kit 1.1.
 //!
 //! Powered by `lc_apk` (100% pure Rust) and `lc_diff` (Universal Syntax Highlighting + diff):
-//! - Dual `.apk` path bar (`InputState`, Enter-to-load) with Swap Left<->Right, async background
-//!   analysis (`cx.background_executor()`), instant built-in Demo APK pair (`build_demo_apk_pair`),
-//!   and one-click HTML / Markdown / JSON forensic report export.
+//! - Dual `.apk` path bar (`InputState`, Enter-to-load, native `FolderOpen` file pickers) with
+//!   Swap Left<->Right, async background analysis (`cx.background_executor()`), instant built-in
+//!   Demo APK pair (`build_demo_apk_pair`), and one-click HTML / Markdown / JSON forensic report
+//!   export.
 //! - 4 Segmented Sub-Tabs:
 //!   1. **Overview & Signature**: Repackaging Alert banner, forensic verdict & metadata table,
 //!      7-category size breakdown horizontal bars, v1/v2/v3/v3.1 schemes & X.509 certificate cards.
 //!   2. **Manifest & Permissions**: Dangerous permission & exported component diff cards +
 //!      side-by-side XML syntax-highlighted decoded `AndroidManifest.xml` diff (`uniform_list`).
 //!   3. **DEX Classes & Methods**: Multi-DEX similarity metrics (Composite / String Jaccard /
-//!      Dalvik Opcode Fingerprint), status & search filters, virtualized class/method delta list.
+//!      Dalvik Opcode Fingerprint), status & search filters, virtualized class/method delta list,
+//!      and interactive side-by-side **Smali Disassembly Diff** panel with syntax highlighting.
 //!   4. **Files & Native `.so`**: Native `.so` ABI + ELF arch breakdown, `resources.arsc` summary,
 //!      category/status/search filters, virtualized archive entry diff list with one-click
 //!      `VfsUri::zip` inner-file drill-down (`TextCompare` / `ImageCompare` / `HexCompare`).
@@ -26,9 +28,9 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_apk::{
-    ApkCertificateInfo, ApkCompareReport, ApkEntryCategory, ApkSignatureInfo, SignatureDiffStatus,
-    build_demo_apk_pair, compare_apk_bytes, compare_apk_files, export_apk_html, export_apk_json,
-    export_apk_markdown,
+    ApkCertificateInfo, ApkCompareReport, ApkEntryCategory, ApkSignatureInfo, DexMethodDiff,
+    SignatureDiffStatus, build_demo_apk_pair, compare_apk_bytes, compare_apk_files,
+    export_apk_html, export_apk_json, export_apk_markdown,
 };
 use lc_core::{DiffKind, Locale, SessionProfile, VfsUri};
 use lc_diff::{
@@ -38,13 +40,20 @@ use uuid::Uuid;
 
 use crate::state::{FocusedLineDetail, TabKind};
 use crate::theme::DiffThemeColors;
+use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
 
 const MANIFEST_ROW_HEIGHT_PX: f32 = 22.0;
+const SMALI_ROW_HEIGHT_PX: f32 = 22.0;
 const DEX_ROW_HEIGHT_PX: f32 = 26.0;
 const FILE_ROW_HEIGHT_PX: f32 = 28.0;
+
+const APK_PICK_FILTERS: &[FileFilter] = &[FileFilter::new(
+    "Android Package (APK / AAB / XAPK)",
+    &["apk", "aab", "xapk"],
+)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApkSubTab {
@@ -84,13 +93,21 @@ enum DexDisplayRow {
         class_name: String,
         kind: DiffKind,
         summary: String,
+        method_diff_idx: Option<usize>,
     },
     MemberDelta {
         prefix: &'static str,
         label: String,
         detail: String,
         kind: DiffKind,
+        method_diff_idx: Option<usize>,
     },
+}
+
+struct PreparedSmaliDiff {
+    diff_result: DiffResult,
+    left_syntax: Vec<Vec<SyntaxSpan>>,
+    right_syntax: Vec<Vec<SyntaxSpan>>,
 }
 
 struct PreparedApkReport {
@@ -138,8 +155,16 @@ pub struct ApkView {
     filtered_dex_rows: Vec<DexDisplayRow>,
     filtered_file_indices: Vec<usize>,
 
+    selected_method_diff_idx: Option<usize>,
+    smali_panel_expanded: bool,
+    smali_diff_result: Option<DiffResult>,
+    left_smali_syntax: Vec<Vec<SyntaxSpan>>,
+    right_smali_syntax: Vec<Vec<SyntaxSpan>>,
+    selected_smali_row: Option<usize>,
+
     manifest_scroll: UniformListScrollHandle,
     dex_scroll: UniformListScrollHandle,
+    smali_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
 
     _subscriptions: Vec<Subscription>,
@@ -256,8 +281,15 @@ impl ApkView {
             selected_manifest_row: None,
             filtered_dex_rows: Vec::new(),
             filtered_file_indices: Vec::new(),
+            selected_method_diff_idx: None,
+            smali_panel_expanded: true,
+            smali_diff_result: None,
+            left_smali_syntax: Vec::new(),
+            right_smali_syntax: Vec::new(),
+            selected_smali_row: None,
             manifest_scroll: UniformListScrollHandle::new(),
             dex_scroll: UniformListScrollHandle::new(),
+            smali_scroll: UniformListScrollHandle::new(),
             files_scroll: UniformListScrollHandle::new(),
             _subscriptions: vec![sub_left, sub_right, sub_dex_search, sub_file_search],
         };
@@ -468,6 +500,57 @@ impl ApkView {
         }
     }
 
+    fn browse_apk_file(&mut self, is_left: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let title = if is_left {
+            i18n.pick("选择左侧 APK/AAB/XAPK 文件", "Select Left APK/AAB/XAPK File")
+        } else {
+            i18n.pick("选择右侧 APK/AAB/XAPK 文件", "Select Right APK/AAB/XAPK File")
+        };
+        pick_file_async(title, APK_PICK_FILTERS, window, cx, move |this, path, window, cx| {
+            let text = path.to_string_lossy().into_owned();
+            if is_left {
+                this.left_path_input.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
+            } else {
+                this.right_path_input.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
+            }
+            let both_ready = !this.left_path_input.read(cx).value().trim().is_empty()
+                && !this.right_path_input.read(cx).value().trim().is_empty();
+            if both_ready {
+                this.load_from_inputs(cx);
+            } else {
+                cx.notify();
+            }
+        });
+    }
+
+    fn select_method_diff(&mut self, method_idx: Option<usize>, cx: &mut Context<Self>) {
+        self.selected_method_diff_idx = method_idx;
+        self.selected_smali_row = None;
+
+        let prepared = method_idx
+            .and_then(|idx| self.report.as_ref()?.dex_diff.method_diffs.get(idx))
+            .map(prepare_smali_method_diff);
+
+        match prepared {
+            Some(p) => {
+                self.smali_diff_result = Some(p.diff_result);
+                self.left_smali_syntax = p.left_syntax;
+                self.right_smali_syntax = p.right_syntax;
+            }
+            None => {
+                self.smali_diff_result = None;
+                self.left_smali_syntax.clear();
+                self.right_smali_syntax.clear();
+            }
+        }
+        cx.notify();
+    }
+
     fn apply_prepared_report(&mut self, prepared: PreparedApkReport, cx: &mut Context<Self>) {
         self.is_demo = prepared.is_demo;
         self.left_disk_path = prepared.left_disk_path;
@@ -475,11 +558,13 @@ impl ApkView {
         self.left_xml_syntax = prepared.left_xml_syntax;
         self.right_xml_syntax = prepared.right_xml_syntax;
         self.manifest_diff_result = Some(prepared.manifest_diff_result);
+        let default_method_idx = pick_default_method_diff_idx(&prepared.report.dex_diff);
         self.report = Some(prepared.report);
         self.selected_manifest_row = None;
 
         self.rebuild_dex_rows(cx);
         self.rebuild_file_indices(cx);
+        self.select_method_diff(default_method_idx, cx);
         self.emit_status_and_ai(cx);
 
         if let Some(report) = &self.report {
@@ -766,42 +851,15 @@ impl ApkView {
     }
 
     fn emit_manifest_row_detail(&self, row_ix: usize, cx: &mut Context<Self>) {
-        let Some(diff) = &self.manifest_diff_result else {
-            return;
-        };
-        let Some(row) = diff.rows.get(row_ix) else {
-            return;
-        };
-        let left_spans = row
-            .inline
-            .as_ref()
-            .map(|inl| {
-                inl.left_spans
-                    .iter()
-                    .filter(|s| s.tag != InlineTag::Equal)
-                    .map(|s| (s.byte_range.start, s.byte_range.end))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let right_spans = row
-            .inline
-            .as_ref()
-            .map(|inl| {
-                inl.right_spans
-                    .iter()
-                    .filter(|s| s.tag != InlineTag::Equal)
-                    .map(|s| (s.byte_range.start, s.byte_range.end))
-                    .collect()
-            })
-            .unwrap_or_default();
-        cx.emit(ViewEvent::UpdateLineDetail(Some(FocusedLineDetail {
-            left_line: row.left_line.map(|n| n + 1),
-            right_line: row.right_line.map(|n| n + 1),
-            left_text: row.left_text.clone().unwrap_or_default(),
-            right_text: row.right_text.clone().unwrap_or_default(),
-            left_spans,
-            right_spans,
-        })));
+        if let Some(diff) = &self.manifest_diff_result {
+            emit_diff_row_detail(diff, row_ix, cx);
+        }
+    }
+
+    fn emit_smali_row_detail(&self, row_ix: usize, cx: &mut Context<Self>) {
+        if let Some(diff) = &self.smali_diff_result {
+            emit_diff_row_detail(diff, row_ix, cx);
+        }
     }
 
     // ========================================================================
@@ -835,7 +893,17 @@ impl ApkView {
                             .text_color(c.text_muted)
                             .child("L"),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.left_path_input).small().cleanable(true))),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.left_path_input).small().cleanable(true)))
+                    .child(
+                        Button::new("apk-browse-left")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FolderOpen)
+                            .disabled(loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_apk_file(true, window, cx);
+                            })),
+                    ),
             )
             .child(
                 Button::new("apk-swap-sides")
@@ -861,7 +929,17 @@ impl ApkView {
                             .text_color(c.text_muted)
                             .child("R"),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.right_path_input).small().cleanable(true))),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.right_path_input).small().cleanable(true)))
+                    .child(
+                        Button::new("apk-browse-right")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FolderOpen)
+                            .disabled(loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_apk_file(false, window, cx);
+                            })),
+                    ),
             )
             .child(
                 Button::new("apk-analyze-btn")
@@ -1920,6 +1998,7 @@ impl ApkView {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .p(px(10.))
                     .gap(px(8.))
                     .bg(c.surface_window)
@@ -1983,6 +2062,7 @@ impl ApkView {
                 h_flex()
                     .h(px(36.))
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(10.))
                     .gap(px(6.))
                     .bg(c.surface_panel)
@@ -2054,9 +2134,9 @@ impl ApkView {
                         uniform_list(
                             "apk-dex-diff-list",
                             self.filtered_dex_rows.len(),
-                            cx.processor(|this, range: Range<usize>, _window, _cx| {
+                            cx.processor(|this, range: Range<usize>, _window, cx| {
                                 range
-                                    .map(|ix| this.render_dex_row(ix))
+                                    .map(|ix| this.render_dex_row(ix, cx))
                                     .collect::<Vec<_>>()
                             }),
                         )
@@ -2065,6 +2145,483 @@ impl ApkView {
                         .into_any_element()
                     }),
             )
+            // Bottom/Split Smali Disassembly Side-by-Side Diff Panel
+            .when(!d.method_diffs.is_empty(), |el| {
+                el.child(hairline_h(&c))
+                    .child(self.render_smali_diff_panel(report, cx))
+            })
+    }
+
+    fn render_smali_diff_panel(
+        &self,
+        report: &ApkCompareReport,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let method_diffs = &report.dex_diff.method_diffs;
+        let selected_method = self
+            .selected_method_diff_idx
+            .and_then(|idx| method_diffs.get(idx));
+        let expanded = self.smali_panel_expanded;
+        let smali_row_count = self
+            .smali_diff_result
+            .as_ref()
+            .map(|d| d.rows.len())
+            .unwrap_or(0);
+
+        let class_sibling_indices: Vec<usize> = match selected_method {
+            Some(m) => method_diffs
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| other.class_name == m.class_name)
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let container = if expanded {
+            v_flex().flex_1().w_full().min_h_0().bg(c.surface_editor)
+        } else {
+            v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .bg(c.surface_editor)
+        };
+
+        container
+            // Header bar: class + method signature, status badge, insns delta, Collapse/Expand toggle
+            .child(
+                h_flex()
+                    .h(px(30.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .bg(c.surface_toolbar)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(icon_14(IconName::Code, c.accent))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child(i18n.pick(
+                                        "Smali 反汇编并排对比",
+                                        "Smali Disassembly Diff",
+                                    )),
+                            )
+                            .when_some(selected_method, |hdr, m| {
+                                let (badge_bg, badge_fg, badge_tag) =
+                                    kind_badge_colors(m.status, &c);
+                                hdr.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(badge_bg)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(badge_fg)
+                                        .child(badge_tag),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text_secondary)
+                                        .child(format!("{}.{}", m.class_name, m.method_key)),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap(px(8.))
+                            .items_center()
+                            .when_some(selected_method, |rhs, m| {
+                                rhs.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(c.surface_panel)
+                                        .border_1()
+                                        .border_color(c.border_subtle)
+                                        .text_size(px(11.))
+                                        .text_color(c.text_secondary)
+                                        .child(format_insns_delta(
+                                            m.left_insns_size,
+                                            m.right_insns_size,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(c.text_muted)
+                                        .child(format!("{smali_row_count} lines")),
+                                )
+                            })
+                            .child(
+                                Button::new("apk-smali-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronUp
+                                    })
+                                    .label(if expanded {
+                                        i18n.pick("收起", "Collapse")
+                                    } else {
+                                        i18n.pick("展开", "Expand")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.smali_panel_expanded = !this.smali_panel_expanded;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            // Compact sibling method switcher bar when selected class has multiple method diffs
+            .when(expanded && class_sibling_indices.len() > 1, |el| {
+                el.child(hairline_h(&c)).child(
+                    h_flex()
+                        .h(px(26.))
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .gap(px(6.))
+                        .bg(c.surface_panel)
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(c.text_muted)
+                                .child(i18n.pick("类内方法:", "Class methods:")),
+                        )
+                        .children(class_sibling_indices.into_iter().take(12).map(|m_idx| {
+                            let is_active = self.selected_method_diff_idx == Some(m_idx);
+                            let label = method_diffs
+                                .get(m_idx)
+                                .map(|m| short_method_name(&m.method_key))
+                                .unwrap_or("method");
+                            let status = method_diffs
+                                .get(m_idx)
+                                .map(|m| m.status)
+                                .unwrap_or(DiffKind::Unchanged);
+                            let (_, status_fg, _) = kind_badge_colors(status, &c);
+                            h_flex()
+                                .id(("apk-smali-method-pill", m_idx))
+                                .h(px(20.))
+                                .px(px(6.))
+                                .gap(px(4.))
+                                .rounded(px(3.))
+                                .bg(if is_active {
+                                    c.accent_subtle
+                                } else {
+                                    c.surface_editor
+                                })
+                                .border_1()
+                                .border_color(if is_active {
+                                    c.accent
+                                } else {
+                                    c.border_default
+                                })
+                                .items_center()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_method_diff(Some(m_idx), cx);
+                                    }),
+                                )
+                                .child(status_dot(status_fg))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(if is_active {
+                                            c.accent
+                                        } else {
+                                            c.text_secondary
+                                        })
+                                        .child(label.to_string()),
+                                )
+                        })),
+                )
+            })
+            // Side-by-side column sub-header + virtualized Smali diff list
+            .when(expanded, |el| {
+                let has_smali = selected_method
+                    .is_some_and(|m| m.left_smali.is_some() || m.right_smali.is_some());
+                el.child(hairline_h(&c))
+                    .child(
+                        h_flex()
+                            .h(px(22.))
+                            .w_full()
+                            .flex_shrink_0()
+                            .bg(c.surface_gutter)
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .w_0()
+                                    .min_w_0()
+                                    .px(px(10.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(status_dot(c.del_gutter))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(c.text_muted)
+                                            .child(format!(
+                                                "{} — {}",
+                                                i18n.pick("左侧 Smali", "Left Smali"),
+                                                report.left.file_name
+                                            )),
+                                    ),
+                            )
+                            .child(hairline_v(&c))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .w_0()
+                                    .min_w_0()
+                                    .px(px(10.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(status_dot(c.add_gutter))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(c.text_muted)
+                                            .child(format!(
+                                                "{} — {}",
+                                                i18n.pick("右侧 Smali", "Right Smali"),
+                                                report.right.file_name
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(hairline_h(&c))
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .bg(c.surface_editor)
+                            .child(if !has_smali || smali_row_count == 0 {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(c.text_muted)
+                                    .child(i18n.pick(
+                                        "点击上方任意新增/删除/修改方法以查看 Smali 反汇编对比（抽象/Native 方法无字节码）",
+                                        "Select any added/removed/modified method above to view Smali disassembly diff (abstract/native methods have no bytecode)",
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                uniform_list(
+                                    "apk-smali-diff-list",
+                                    smali_row_count,
+                                    cx.processor(|this, range: Range<usize>, _window, cx| {
+                                        range
+                                            .map(|ix| this.render_smali_diff_row(ix, cx))
+                                            .collect::<Vec<_>>()
+                                    }),
+                                )
+                                .size_full()
+                                .track_scroll(&self.smali_scroll)
+                                .into_any_element()
+                            }),
+                    )
+            })
+    }
+
+    fn render_smali_diff_row(&self, row_ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let c = self.rt.colors;
+        let Some(diff) = &self.smali_diff_result else {
+            return div().h(px(SMALI_ROW_HEIGHT_PX)).into_any_element();
+        };
+        let Some(row) = diff.rows.get(row_ix) else {
+            return div().h(px(SMALI_ROW_HEIGHT_PX)).into_any_element();
+        };
+        let is_selected = self.selected_smali_row == Some(row_ix);
+
+        let (l_bg, l_gutter) = manifest_side_colors(row, true, is_selected, &c);
+        let (r_bg, r_gutter) = manifest_side_colors(row, false, is_selected, &c);
+
+        let left_syn = row
+            .left_line
+            .and_then(|l| self.left_smali_syntax.get(l))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let right_syn = row
+            .right_line
+            .and_then(|r| self.right_smali_syntax.get(r))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let left_words: Vec<(Range<usize>, Hsla)> = row
+            .inline
+            .as_ref()
+            .map(|inl| {
+                inl.left_spans
+                    .iter()
+                    .filter(|s| s.tag != InlineTag::Equal)
+                    .map(|s| (s.byte_range.clone(), c.del_word))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let right_words: Vec<(Range<usize>, Hsla)> = row
+            .inline
+            .as_ref()
+            .map(|inl| {
+                inl.right_spans
+                    .iter()
+                    .filter(|s| s.tag != InlineTag::Equal)
+                    .map(|s| (s.byte_range.clone(), c.add_word))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let left_styled = build_styled_code_line(
+            row.left_text.as_deref().unwrap_or(""),
+            left_syn,
+            &left_words,
+            c.text_primary,
+            &c.syntax,
+        );
+        let right_styled = build_styled_code_line(
+            row.right_text.as_deref().unwrap_or(""),
+            right_syn,
+            &right_words,
+            c.text_primary,
+            &c.syntax,
+        );
+
+        h_flex()
+            .id(("apk-smali-row", row_ix))
+            .h(px(SMALI_ROW_HEIGHT_PX))
+            .w_full()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.selected_smali_row = Some(row_ix);
+                    this.emit_smali_row_detail(row_ix, cx);
+                    cx.notify();
+                }),
+            )
+            // Left Smali pane
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_0()
+                    .min_w_0()
+                    .h_full()
+                    .bg(l_bg)
+                    .items_center()
+                    .overflow_hidden()
+                    .child(div().w(px(3.)).h_full().bg(l_gutter).flex_shrink_0())
+                    .child(
+                        div()
+                            .w(px(38.))
+                            .h_full()
+                            .px(px(6.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .bg(c.surface_gutter)
+                            .border_r_1()
+                            .border_color(c.border_subtle)
+                            .text_size(px(11.))
+                            .text_color(c.text_muted)
+                            .child(
+                                row.left_line
+                                    .map(|n| (n + 1).to_string())
+                                    .unwrap_or_default(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(8.))
+                            .text_size(px(12.))
+                            .text_color(c.text_primary)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(left_styled),
+                    ),
+            )
+            .child(hairline_v(&c))
+            // Right Smali pane
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_0()
+                    .min_w_0()
+                    .h_full()
+                    .bg(r_bg)
+                    .items_center()
+                    .overflow_hidden()
+                    .child(div().w(px(3.)).h_full().bg(r_gutter).flex_shrink_0())
+                    .child(
+                        div()
+                            .w(px(38.))
+                            .h_full()
+                            .px(px(6.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .bg(c.surface_gutter)
+                            .border_r_1()
+                            .border_color(c.border_subtle)
+                            .text_size(px(11.))
+                            .text_color(c.text_muted)
+                            .child(
+                                row.right_line
+                                    .map(|n| (n + 1).to_string())
+                                    .unwrap_or_default(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(8.))
+                            .text_size(px(12.))
+                            .text_color(c.text_primary)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(right_styled),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_dex_filter_pill(
@@ -2100,7 +2657,7 @@ impl ApkView {
             .child(label)
     }
 
-    fn render_dex_row(&self, ix: usize) -> AnyElement {
+    fn render_dex_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let c = self.rt.colors;
         let Some(row) = self.filtered_dex_rows.get(ix) else {
             return div().h(px(DEX_ROW_HEIGHT_PX)).into_any_element();
@@ -2111,17 +2668,32 @@ impl ApkView {
                 class_name,
                 kind,
                 summary,
+                method_diff_idx,
             } => {
                 let (bg, fg, tag) = kind_badge_colors(*kind, &c);
+                let target_idx = *method_diff_idx;
+                let is_selected = target_idx.is_some() && self.selected_method_diff_idx == target_idx;
                 h_flex()
+                    .id(("apk-dex-class-row", ix))
                     .h(px(DEX_ROW_HEIGHT_PX))
                     .w_full()
                     .px(px(12.))
                     .gap(px(8.))
                     .items_center()
-                    .bg(bg)
+                    .bg(if is_selected { c.selection_bg } else { bg })
                     .border_b_1()
                     .border_color(c.border_subtle)
+                    .when_some(target_idx, |el, m_idx| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(c.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.smali_panel_expanded = true;
+                                    this.select_method_diff(Some(m_idx), cx);
+                                }),
+                            )
+                    })
                     .child(
                         div()
                             .w(px(54.))
@@ -2156,18 +2728,37 @@ impl ApkView {
                 label,
                 detail,
                 kind,
+                method_diff_idx,
             } => {
                 let (_, fg, _) = kind_badge_colors(*kind, &c);
+                let target_idx = *method_diff_idx;
+                let is_selected = target_idx.is_some() && self.selected_method_diff_idx == target_idx;
                 h_flex()
+                    .id(("apk-dex-member-row", ix))
                     .h(px(DEX_ROW_HEIGHT_PX))
                     .w_full()
                     .pl(px(40.))
                     .pr(px(12.))
                     .gap(px(8.))
                     .items_center()
-                    .bg(c.surface_editor)
+                    .bg(if is_selected {
+                        c.selection_bg
+                    } else {
+                        c.surface_editor
+                    })
                     .border_b_1()
                     .border_color(c.border_subtle)
+                    .when_some(target_idx, |el, m_idx| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(c.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.smali_panel_expanded = true;
+                                    this.select_method_diff(Some(m_idx), cx);
+                                }),
+                            )
+                    })
                     .child(
                         div()
                             .w(px(16.))
@@ -2183,9 +2774,39 @@ impl ApkView {
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .text_color(c.text_primary)
+                            .font_weight(if is_selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_selected {
+                                c.accent
+                            } else {
+                                c.text_primary
+                            })
                             .child(label.clone()),
                     )
+                    .when(target_idx.is_some(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(if is_selected {
+                                    c.accent_subtle
+                                } else {
+                                    c.surface_panel
+                                })
+                                .text_size(px(10.))
+                                .text_color(if is_selected {
+                                    c.accent
+                                } else {
+                                    c.text_muted
+                                })
+                                .child("Smali"),
+                        )
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2773,6 +3394,124 @@ fn prepare_apk_report(
     }
 }
 
+fn emit_diff_row_detail(diff: &DiffResult, row_ix: usize, cx: &mut Context<ApkView>) {
+    let Some(row) = diff.rows.get(row_ix) else {
+        return;
+    };
+    let left_spans = row
+        .inline
+        .as_ref()
+        .map(|inl| {
+            inl.left_spans
+                .iter()
+                .filter(|s| s.tag != InlineTag::Equal)
+                .map(|s| (s.byte_range.start, s.byte_range.end))
+                .collect()
+        })
+        .unwrap_or_default();
+    let right_spans = row
+        .inline
+        .as_ref()
+        .map(|inl| {
+            inl.right_spans
+                .iter()
+                .filter(|s| s.tag != InlineTag::Equal)
+                .map(|s| (s.byte_range.start, s.byte_range.end))
+                .collect()
+        })
+        .unwrap_or_default();
+    cx.emit(ViewEvent::UpdateLineDetail(Some(FocusedLineDetail {
+        left_line: row.left_line.map(|n| n + 1),
+        right_line: row.right_line.map(|n| n + 1),
+        left_text: row.left_text.clone().unwrap_or_default(),
+        right_text: row.right_text.clone().unwrap_or_default(),
+        left_spans,
+        right_spans,
+    })));
+}
+
+fn pick_default_method_diff_idx(dex_diff: &lc_apk::DexDiff) -> Option<usize> {
+    // Prefer the first modified method that carries Smali disassembly (e.g. ApiClient.fetchConfig).
+    if let Some(idx) = dex_diff.method_diffs.iter().position(|m| {
+        m.status == DiffKind::Modified && (m.left_smali.is_some() || m.right_smali.is_some())
+    }) {
+        return Some(idx);
+    }
+    // Otherwise pick the first added/removed method with Smali, or the first method diff overall.
+    dex_diff
+        .method_diffs
+        .iter()
+        .position(|m| m.left_smali.is_some() || m.right_smali.is_some())
+        .or_else(|| (!dex_diff.method_diffs.is_empty()).then_some(0))
+}
+
+fn prepare_smali_method_diff(method: &DexMethodDiff) -> PreparedSmaliDiff {
+    let left_text = method.left_smali.as_deref().unwrap_or("");
+    let right_text = method.right_smali.as_deref().unwrap_or("");
+    let diff_result = diff_text_default(left_text, right_text);
+    let left_lines: Vec<&str> = left_text.lines().collect();
+    let right_lines: Vec<&str> = right_text.lines().collect();
+    let left_syntax = highlight_lines("smali", &left_lines);
+    let right_syntax = highlight_lines("smali", &right_lines);
+    PreparedSmaliDiff {
+        diff_result,
+        left_syntax,
+        right_syntax,
+    }
+}
+
+fn format_insns_delta(left: Option<u32>, right: Option<u32>) -> String {
+    match (left, right) {
+        (Some(l), Some(r)) => {
+            let delta = i64::from(r) - i64::from(l);
+            format!("insns {l} -> {r} ({delta:+})")
+        }
+        (None, Some(r)) => format!("insns + {r}"),
+        (Some(l), None) => format!("insns - {l}"),
+        (None, None) => "insns 0".to_string(),
+    }
+}
+
+fn short_method_name(method_key: &str) -> &str {
+    method_key
+        .split_once('(')
+        .map(|(name, _)| name)
+        .unwrap_or(method_key)
+}
+
+fn find_method_diff_index(
+    dex_diff: &lc_apk::DexDiff,
+    class_name: &str,
+    method_key: &str,
+) -> Option<usize> {
+    dex_diff
+        .method_diffs
+        .iter()
+        .position(|m| m.class_name == class_name && m.method_key == method_key)
+}
+
+fn find_primary_class_method_idx(dex_diff: &lc_apk::DexDiff, class_name: &str) -> Option<usize> {
+    dex_diff
+        .method_diffs
+        .iter()
+        .position(|m| {
+            m.class_name == class_name
+                && m.status == DiffKind::Modified
+                && (m.left_smali.is_some() || m.right_smali.is_some())
+        })
+        .or_else(|| {
+            dex_diff.method_diffs.iter().position(|m| {
+                m.class_name == class_name && (m.left_smali.is_some() || m.right_smali.is_some())
+            })
+        })
+        .or_else(|| {
+            dex_diff
+                .method_diffs
+                .iter()
+                .position(|m| m.class_name == class_name)
+        })
+}
+
 fn flatten_dex_rows(
     dex_diff: &lc_apk::DexDiff,
     filter: DexStatusFilter,
@@ -2784,11 +3523,32 @@ fn flatten_dex_rows(
 
     if matches!(filter, DexStatusFilter::All | DexStatusFilter::Added) {
         for cls in &dex_diff.added_classes {
-            if matches_q(cls) {
+            let class_hit = matches_q(cls);
+            let matching_method_idx = dex_diff
+                .method_diffs
+                .iter()
+                .position(|m| m.class_name == *cls && matches_q(&m.method_key));
+            if class_hit || matching_method_idx.is_some() {
+                let class_method_count = dex_diff
+                    .method_diffs
+                    .iter()
+                    .filter(|m| m.class_name == *cls)
+                    .count();
+                let summary = if class_method_count > 0 {
+                    format!("New class ({class_method_count} methods)")
+                } else {
+                    "New class".to_string()
+                };
+                let target_idx = if !class_hit {
+                    matching_method_idx
+                } else {
+                    find_primary_class_method_idx(dex_diff, cls)
+                };
                 rows.push(DexDisplayRow::ClassHeader {
                     class_name: cls.clone(),
                     kind: DiffKind::Added,
-                    summary: "New class".to_string(),
+                    summary,
+                    method_diff_idx: target_idx,
                 });
             }
         }
@@ -2842,6 +3602,7 @@ fn flatten_dex_rows(
                     mc.removed_methods.len(),
                     mc.modified_methods.len()
                 ),
+                method_diff_idx: find_primary_class_method_idx(dex_diff, &mc.class_name),
             });
 
             for m in matching_added {
@@ -2850,6 +3611,7 @@ fn flatten_dex_rows(
                     label: m.clone(),
                     detail: "added method".to_string(),
                     kind: DiffKind::Added,
+                    method_diff_idx: find_method_diff_index(dex_diff, &mc.class_name, m),
                 });
             }
             for m in matching_mod {
@@ -2871,6 +3633,11 @@ fn flatten_dex_rows(
                     label: m.method_key.clone(),
                     detail: tag,
                     kind: DiffKind::Modified,
+                    method_diff_idx: find_method_diff_index(
+                        dex_diff,
+                        &mc.class_name,
+                        &m.method_key,
+                    ),
                 });
             }
             for m in matching_removed {
@@ -2879,6 +3646,7 @@ fn flatten_dex_rows(
                     label: m.clone(),
                     detail: "removed method".to_string(),
                     kind: DiffKind::Removed,
+                    method_diff_idx: find_method_diff_index(dex_diff, &mc.class_name, m),
                 });
             }
             for f in matching_f_add {
@@ -2887,6 +3655,7 @@ fn flatten_dex_rows(
                     label: format!("field {f}"),
                     detail: "added field".to_string(),
                     kind: DiffKind::Added,
+                    method_diff_idx: None,
                 });
             }
             for f in matching_f_del {
@@ -2895,6 +3664,7 @@ fn flatten_dex_rows(
                     label: format!("field {f}"),
                     detail: "removed field".to_string(),
                     kind: DiffKind::Removed,
+                    method_diff_idx: None,
                 });
             }
         }
@@ -2902,11 +3672,32 @@ fn flatten_dex_rows(
 
     if matches!(filter, DexStatusFilter::All | DexStatusFilter::Removed) {
         for cls in &dex_diff.removed_classes {
-            if matches_q(cls) {
+            let class_hit = matches_q(cls);
+            let matching_method_idx = dex_diff
+                .method_diffs
+                .iter()
+                .position(|m| m.class_name == *cls && matches_q(&m.method_key));
+            if class_hit || matching_method_idx.is_some() {
+                let class_method_count = dex_diff
+                    .method_diffs
+                    .iter()
+                    .filter(|m| m.class_name == *cls)
+                    .count();
+                let summary = if class_method_count > 0 {
+                    format!("Removed class ({class_method_count} methods)")
+                } else {
+                    "Removed class".to_string()
+                };
+                let target_idx = if !class_hit {
+                    matching_method_idx
+                } else {
+                    find_primary_class_method_idx(dex_diff, cls)
+                };
                 rows.push(DexDisplayRow::ClassHeader {
                     class_name: cls.clone(),
                     kind: DiffKind::Removed,
-                    summary: "Removed class".to_string(),
+                    summary,
+                    method_diff_idx: target_idx,
                 });
             }
         }
@@ -3571,11 +4362,13 @@ fn parse_local_apk_path(raw: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use lc_apk::{build_demo_apk_pair, compare_apk_bytes};
+    use lc_core::DiffKind;
 
     use super::{
-        DexStatusFilter, build_ai_forensic_summary, flatten_dex_rows, format_bytes,
-        format_opt_bool, format_signed_bytes, infer_inner_tab_kind, parse_local_apk_path,
-        prepare_apk_report,
+        DexDisplayRow, DexStatusFilter, build_ai_forensic_summary, flatten_dex_rows, format_bytes,
+        format_insns_delta, format_opt_bool, format_signed_bytes, infer_inner_tab_kind,
+        parse_local_apk_path, pick_default_method_diff_idx, prepare_apk_report,
+        prepare_smali_method_diff, short_method_name,
     };
     use crate::state::TabKind;
 
@@ -3618,5 +4411,75 @@ mod tests {
         let ai_txt = build_ai_forensic_summary(&prepared.report);
         assert!(ai_txt.contains("repackaging_alert=true"));
         assert!(ai_txt.contains("AdInjector"));
+    }
+
+    #[test]
+    fn demo_apk_pair_auto_selects_and_highlights_smali_method_diff() {
+        let (left, right) = build_demo_apk_pair();
+        let report = compare_apk_bytes("v1.apk", &left, "v2.apk", &right).unwrap();
+        let dex_diff = &report.dex_diff;
+
+        // Auto-select picks ApiClient.fetchConfig (first modified method with Smali)
+        let default_idx =
+            pick_default_method_diff_idx(dex_diff).expect("default Smali method must be selected");
+        let default_method = &dex_diff.method_diffs[default_idx];
+        assert_eq!(default_method.class_name, "com.lovelycompare.demo.ApiClient");
+        assert!(default_method.method_key.starts_with("fetchConfig("));
+        assert_eq!(default_method.status, DiffKind::Modified);
+
+        let prepared = prepare_smali_method_diff(default_method);
+        assert!(!prepared.diff_result.rows.is_empty());
+        assert!(!prepared.left_syntax.is_empty());
+        assert!(!prepared.right_syntax.is_empty());
+        assert!(
+            prepared
+                .diff_result
+                .rows
+                .iter()
+                .any(|r| r.kind != DiffKind::Unchanged)
+        );
+
+        // Added AdInjector.uploadDeviceProfile prepares cleanly as Added Smali diff
+        let ad_method = dex_diff
+            .method_diffs
+            .iter()
+            .find(|m| {
+                m.class_name == "com.lovelycompare.demo.AdInjector"
+                    && m.method_key.starts_with("uploadDeviceProfile(")
+            })
+            .expect("AdInjector.uploadDeviceProfile must exist");
+        let ad_prepared = prepare_smali_method_diff(ad_method);
+        assert!(!ad_prepared.diff_result.rows.is_empty());
+        assert!(
+            ad_prepared
+                .diff_result
+                .rows
+                .iter()
+                .all(|r| r.kind == DiffKind::Added)
+        );
+        assert!(!ad_prepared.right_syntax.is_empty());
+
+        // Flattened DEX rows wire clickable method_diff_idx onto both ClassHeader and MemberDelta
+        let rows = flatten_dex_rows(dex_diff, DexStatusFilter::All, "");
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DexDisplayRow::MemberDelta {
+                method_diff_idx: Some(_),
+                ..
+            }
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DexDisplayRow::ClassHeader {
+                class_name,
+                method_diff_idx: Some(_),
+                ..
+            } if class_name == "com.lovelycompare.demo.AdInjector"
+        )));
+
+        assert_eq!(format_insns_delta(Some(12), Some(17)), "insns 12 -> 17 (+5)");
+        assert_eq!(format_insns_delta(None, Some(17)), "insns + 17");
+        assert_eq!(format_insns_delta(Some(10), None), "insns - 10");
+        assert_eq!(short_method_name("fetchConfig() -> java.lang.String"), "fetchConfig");
     }
 }

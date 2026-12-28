@@ -15,10 +15,27 @@ chrono.workspace = true
 # LocalFS Recycle Bin
 trash = "5"
 
-# ArchiveFS (pure-Rust ZIP & TAR/TAR.GZ)
+# ArchiveFS (pure-Rust ZIP, TAR/TAR.GZ & 7z)
 zip = { version = "9", default-features = false, features = ["deflate-flate2", "time"] }
 tar = "0.4"
 flate2 = "1"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "util", "deflate", "ppmd"] }
+
+# WebDAV & S3 / OSS / MinIO (pure-Rust rustls HTTP, XML parsing, AWS SigV4)
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+roxmltree = "0.21"
+sha2 = "0.11"
+hmac = "0.13"
+hex = "0.4"
+base64 = "0.22"
+percent-encoding = "2"
+
+# FTP / FTPS (pure-Rust rustls + aws-lc-rs; zero OpenSSL)
+suppaftp = { version = "13", features = ["rustls-aws-lc-rs"] }
+webpki-roots = "1"
+
+# Real-time directory watcher
+notify = "9"
 
 # SftpFS (pure-Rust SSH/SFTP using ring backend; zero OpenSSL/libssh2 dependency)
 russh = { version = "0.67", default-features = false, features = [

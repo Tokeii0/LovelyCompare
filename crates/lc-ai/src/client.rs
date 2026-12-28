@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lc_core::{AiConfig, AiPrivacyPolicy};
+use lc_core::{AiConfig, AiPrivacyPolicy, AiProviderPreset};
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
@@ -21,8 +21,74 @@ use crate::types::{
 
 type EnvLookupFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Returns `true` when `config` explicitly selects an offline local LLM preset
+/// (`OllamaLocal` or `LmStudioLocal`).
+#[must_use]
+pub const fn is_offline_preset(config: &AiConfig) -> bool {
+    matches!(
+        config.provider_preset,
+        AiProviderPreset::OllamaLocal | AiProviderPreset::LmStudioLocal
+    )
+}
+
+/// Returns `true` when `base_url` targets a strictly local loopback address
+/// (`127.0.0.1`, `localhost`, or `[::1]`) with no URL userinfo (`@`) or spoofed suffix.
+#[must_use]
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    let after_scheme = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or("");
+    if after_scheme.is_empty() {
+        return false;
+    }
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if inside != "::1" {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+
+    let (host, port_ok) = match authority.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().is_ok()),
+        None => (authority, true),
+    };
+    port_ok && matches!(host, "127.0.0.1" | "localhost")
+}
+
+/// Guard ensuring that offline local LLM presets (`OllamaLocal` / `LmStudioLocal`)
+/// can never transmit diffs to a non-loopback / cloud host.
+pub fn ensure_offline_localhost_guard(config: &AiConfig) -> AiResult<()> {
+    if is_offline_preset(config) && !is_loopback_base_url(&config.base_url) {
+        return Err(AiError::InvalidBaseUrl {
+            url: config.base_url.clone(),
+            reason: "offline local AI preset requires a localhost loopback URL (127.0.0.1, localhost, or [::1]) to prevent cloud data leakage".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Resolve an API key from [`lc_core::AiConfig`] with fallback to `LOVELYCOMPARE_AI_KEY`
 /// and then `OPENAI_API_KEY` from the process environment.
+///
+/// When an offline local preset (`OllamaLocal` or `LmStudioLocal`) is active, API keys are
+/// optional: explicit `config.api_key` is honored if set, otherwise an empty key is returned
+/// cleanly (without failing with `MissingApiKey` or leaking cloud env keys).
 pub fn resolve_credential(config: &AiConfig) -> AiResult<(String, CredentialSource)> {
     resolve_credential_with(config, |var| std::env::var(var).ok())
 }
@@ -39,6 +105,10 @@ pub fn resolve_credential_with(
         .filter(|k| !k.is_empty())
     {
         return Ok((key.to_string(), CredentialSource::Config));
+    }
+
+    if is_offline_preset(config) {
+        return Ok((String::new(), CredentialSource::Config));
     }
 
     if let Some(key) = env_lookup(AiConfig::ENV_PRIMARY_KEY)
@@ -358,6 +428,103 @@ impl AiClient {
         })
     }
 
+    /// Manually discover available local/compatible models by querying Ollama (`/api/tags`)
+    /// or OpenAI-compatible (`/v1/models`) endpoints.
+    ///
+    /// Enforces the localhost-only guard whenever an offline preset (`OllamaLocal` / `LmStudioLocal`)
+    /// is selected, and never requires an API key in offline mode.
+    pub fn list_local_models(&self, invocation: ManualInvocation) -> AiResult<Vec<String>> {
+        self.ensure_ready_for_remote_call(&invocation)?;
+        // Validate base_url syntax up front.
+        let _ = chat_completions_endpoint(&self.config.base_url)?;
+        let api_key = self
+            .resolve_credential()
+            .ok()
+            .map(|(k, _)| k)
+            .filter(|k| !k.trim().is_empty());
+
+        let (ollama_url, openai_models_url) = model_discovery_endpoints(&self.config.base_url);
+        let attempts: [(&str, bool); 2] = match self.config.provider_preset {
+            AiProviderPreset::OllamaLocal => [(&ollama_url, true), (&openai_models_url, false)],
+            AiProviderPreset::LmStudioLocal | AiProviderPreset::OpenAiCompatible => {
+                [(&openai_models_url, false), (&ollama_url, true)]
+            }
+        };
+
+        let mut last_err: Option<AiError> = None;
+        for (url, is_ollama_tags) in attempts {
+            match self.fetch_model_list(url, api_key.as_deref(), is_ollama_tags) {
+                Ok(models) => return Ok(models),
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            AiError::InvalidResponse("unable to discover models from endpoint".into())
+        }))
+    }
+
+    fn fetch_model_list(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+        is_ollama_tags: bool,
+    ) -> AiResult<Vec<String>> {
+        let mut req = self
+            .agent
+            .get(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", concat!("LovelyCompare/", env!("CARGO_PKG_VERSION")));
+        if let Some(key) = api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+
+        let mut response = req
+            .call()
+            .map_err(|err| self.map_transport_error(url, err))?;
+        let status = response.status().as_u16();
+        let retry_after_secs = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let raw_body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| self.map_transport_error(url, err))?;
+
+        if !(200..300).contains(&status) {
+            return Err(parse_http_error(status, &raw_body, retry_after_secs));
+        }
+
+        let mut names = Vec::new();
+        if is_ollama_tags {
+            let parsed: OllamaTagsResponse = serde_json::from_str(&raw_body).map_err(|err| {
+                AiError::InvalidResponse(format!("failed to decode Ollama /api/tags JSON: {err}"))
+            })?;
+            for entry in parsed.models {
+                let candidate = entry.name.or(entry.model).unwrap_or_default();
+                let trimmed = candidate.trim();
+                if !trimmed.is_empty() && !names.iter().any(|n| n == trimmed) {
+                    names.push(trimmed.to_string());
+                }
+            }
+        } else {
+            let parsed: OpenAiModelsResponse = serde_json::from_str(&raw_body).map_err(|err| {
+                AiError::InvalidResponse(format!("failed to decode /v1/models JSON: {err}"))
+            })?;
+            for entry in parsed.data {
+                let trimmed = entry.id.trim();
+                if !trimmed.is_empty() && !names.iter().any(|n| n == trimmed) {
+                    names.push(trimmed.to_string());
+                }
+            }
+        }
+        Ok(names)
+    }
+
     fn ensure_ready_for_remote_call(&self, invocation: &ManualInvocation) -> AiResult<()> {
         // Explicit acknowledgement of manual invocation source and privacy policy invariant.
         let _ = (invocation.source(), invocation.action_label());
@@ -367,6 +534,7 @@ impl AiClient {
         if !self.config.enabled {
             return Err(AiError::Disabled);
         }
+        ensure_offline_localhost_guard(&self.config)?;
         Ok(())
     }
 
@@ -386,13 +554,17 @@ impl AiClient {
     ) -> AiResult<ChatCompletionOutput> {
         let body_json = serde_json::to_string(payload)?;
 
-        let mut response = self
+        let mut req = self
             .agent
             .post(endpoint)
-            .header("Authorization", &format!("Bearer {api_key}"))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
-            .header("User-Agent", concat!("LovelyCompare/", env!("CARGO_PKG_VERSION")))
+            .header("User-Agent", concat!("LovelyCompare/", env!("CARGO_PKG_VERSION")));
+        if !api_key.trim().is_empty() {
+            req = req.header("Authorization", &format!("Bearer {api_key}"));
+        }
+
+        let mut response = req
             .send(body_json)
             .map_err(|err| self.map_transport_error(endpoint, err))?;
 
@@ -516,6 +688,50 @@ struct OpenAiErrorBody {
     error_type: Option<String>,
     #[serde(default)]
     code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagsResponse {
+    #[serde(default)]
+    models: Vec<OllamaTagEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagEntry {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiModelsResponse {
+    #[serde(default)]
+    data: Vec<OpenAiModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiModelEntry {
+    id: String,
+}
+
+fn model_discovery_endpoints(base_url: &str) -> (String, String) {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let without_completions = trimmed
+        .strip_suffix("/chat/completions")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let origin = without_completions
+        .strip_suffix("/v1")
+        .unwrap_or(without_completions)
+        .trim_end_matches('/');
+    let ollama_tags = format!("{origin}/api/tags");
+    let openai_models = if without_completions.ends_with("/v1") {
+        format!("{without_completions}/models")
+    } else {
+        format!("{origin}/v1/models")
+    };
+    (ollama_tags, openai_models)
 }
 
 struct ChatCompletionOutput {

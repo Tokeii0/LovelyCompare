@@ -1651,3 +1651,128 @@ fn tokenizer_and_engine_never_panic_on_truncated_malformed_or_unicode_inputs() {
     }
 }
 
+// =============================================================================
+// 11. Office & PDF Document Plagiarism Ingestion Bridge (DOCX / PPTX / PDF)
+// =============================================================================
+
+#[test]
+fn batch_plagiarism_detects_similar_docx_files_on_disk() {
+    let (left_docx, right_docx) = lc_docs::build_demo_docx_pair().expect("demo docx pair");
+
+    let dir = tempdir().expect("tempdir");
+    let left_dir = dir.path().join("bid_a");
+    let right_dir = dir.path().join("bid_b");
+    fs::create_dir_all(&left_dir).expect("mkdir left");
+    fs::create_dir_all(&right_dir).expect("mkdir right");
+
+    let left_file = left_dir.join("proposal_original.docx");
+    let right_file = right_dir.join("proposal_vendor_copy.docx");
+    fs::write(&left_file, &left_docx).expect("write left docx");
+    fs::write(&right_file, &right_docx).expect("write right docx");
+
+    let cfg = SimilarityConfig {
+        threshold: 0.30,
+        ..SimilarityConfig::default()
+    };
+
+    // 1. Cross-directory batch scan automatically discovers & extracts .docx files
+    let report = compare_batch_directories(
+        &[CodeSource::path(&left_dir)],
+        &[CodeSource::path(&right_dir)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("batch compare docx directories");
+
+    assert_eq!(report.left_file_count, 1);
+    assert_eq!(report.right_file_count, 1);
+    assert!(
+        !report.matches.is_empty(),
+        "expected similar .docx files to produce a plagiarism match"
+    );
+    let top = &report.matches[0];
+    assert!(
+        top.breakdown.overall >= 0.50,
+        "expected high similarity between revised contract DOCX files, got {:.3}",
+        top.breakdown.overall
+    );
+    assert!(!top.passages.is_empty(), "expected matched passages from extracted DOCX text");
+    assert_eq!(top.left_digest.byte_len, left_docx.len() as u64);
+    assert_eq!(top.right_digest.byte_len, right_docx.len() as u64);
+
+    // 2. Direct single-file CodeSource::Path on .docx files works identically
+    let direct = compare_batch_directories(
+        &[CodeSource::path(&left_file)],
+        &[CodeSource::path(&right_file)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("direct single-file docx compare");
+    assert_eq!(direct.matches.len(), 1);
+    assert!(direct.matches[0].breakdown.overall >= 0.50);
+}
+
+#[test]
+fn batch_plagiarism_ingests_pptx_and_pdf_from_directories_and_zip_archives() {
+    let (pptx_left, pptx_right) = lc_docs::build_demo_pptx_pair().expect("demo pptx pair");
+    let (pdf_left, pdf_right) = lc_docs::build_demo_pdf_pair().expect("demo pdf pair");
+
+    let dir = tempdir().expect("tempdir");
+    let left_dir = dir.path().join("submissions_left");
+    fs::create_dir_all(&left_dir).expect("mkdir left");
+    fs::write(left_dir.join("review_deck.pptx"), &pptx_left).expect("write pptx");
+    fs::write(left_dir.join("audit_report.pdf"), &pdf_left).expect("write pdf");
+
+    // Pack the right-hand PPTX & PDF inside a ZIP archive to verify ZIP ingestion too!
+    let zip_path = dir.path().join("submissions_right.zip");
+    {
+        let file = fs::File::create(&zip_path).expect("create zip");
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("nested/review_deck_copy.pptx", opts)
+            .expect("start pptx");
+        zip.write_all(&pptx_right).expect("write pptx zip");
+        zip.start_file("nested/audit_report_copy.pdf", opts)
+            .expect("start pdf");
+        zip.write_all(&pdf_right).expect("write pdf zip");
+        zip.finish().expect("finish zip");
+    }
+
+    let cfg = SimilarityConfig {
+        threshold: 0.25,
+        ..SimilarityConfig::default()
+    };
+    let report = compare_batch_directories(
+        &[CodeSource::path(&left_dir)],
+        &[CodeSource::zip_file(&zip_path)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("batch compare pptx+pdf dir vs zip");
+
+    assert_eq!(report.left_file_count, 2);
+    assert_eq!(report.right_file_count, 2);
+    assert!(
+        report
+            .matches
+            .iter()
+            .any(|m| m.left_id.ends_with(".pptx") && m.right_id.ends_with(".pptx") && m.breakdown.overall >= 0.40),
+        "expected PPTX pair match in batch report: {:?}",
+        report
+            .matches
+            .iter()
+            .map(|m| (&m.left_id, &m.right_id, m.breakdown.overall))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report
+            .matches
+            .iter()
+            .any(|m| m.left_id.ends_with(".pdf") && m.right_id.ends_with(".pdf") && m.breakdown.overall >= 0.40),
+        "expected PDF pair match in batch report"
+    );
+}
+

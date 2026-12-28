@@ -62,6 +62,65 @@ pub struct GitRepoSummary {
     pub recent_commits: Vec<GitCommitInfo>,
 }
 
+/// Semantic change classification for a file changed across a `base_ref..head_ref` commit range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitChangeCategory {
+    Added,
+    Removed,
+    FormattingOnly,
+    Moved,
+    LogicModified,
+}
+
+/// File-level semantic change entry in a [`GitRangeReview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRangeFileChange {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub category: GitChangeCategory,
+    pub base_size: Option<u64>,
+    pub head_size: Option<u64>,
+    pub is_binary: bool,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+}
+
+/// Aggregated semantic file counts across a Git commit range review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRangeSummaryCounts {
+    pub total_files: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub formatting_only: usize,
+    pub moved: usize,
+    pub logic_modified: usize,
+}
+
+/// PR / multi-commit range semantic review comparing `base_ref..head_ref`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRangeReview {
+    pub repo_root: PathBuf,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub base_commit: String,
+    pub head_commit: String,
+    pub commits: Vec<GitCommitInfo>,
+    pub files: Vec<GitRangeFileChange>,
+    pub counts: GitRangeSummaryCounts,
+}
+
+/// Compare a Git revision range (`base_ref..head_ref`), listing all commits in the range
+/// and classifying every changed file into [`GitChangeCategory`] (`Added`, `Removed`,
+/// `FormattingOnly`, `Moved`, or `LogicModified`).
+pub fn compare_git_range(
+    repo_path: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> VfsResult<GitRangeReview> {
+    GitFs::compare_git_range(repo_path, base_ref, head_ref)
+}
+
 /// Pure-Rust Git virtual filesystem powered by `gix` (Gitoxide) and `ignore` (`.gitignore`).
 ///
 /// Supports browsing and reading blobs from:
@@ -319,6 +378,230 @@ impl GitFs {
             branches,
             tags,
             recent_commits,
+        })
+    }
+
+    /// Compare two Git refs (`base_ref..head_ref`), returning the commits between them and
+    /// semantically classifying each changed file (`Added`, `Removed`, `FormattingOnly`,
+    /// `Moved`, or `LogicModified`).
+    pub fn compare_git_range(
+        repo_path: &Path,
+        base_ref: &str,
+        head_ref: &str,
+    ) -> VfsResult<GitRangeReview> {
+        let repo_root = Self::discover_repo(repo_path)?;
+        let repo = open_repo(&repo_root)?;
+
+        let base_commit = resolve_rev_commit(&repo, base_ref)?;
+        let head_commit = resolve_rev_commit(&repo, head_ref)?;
+        let base_id = base_commit.id().detach();
+        let head_id = head_commit.id().detach();
+
+        let base_tree = base_commit
+            .tree()
+            .map_err(|e| VfsError::Git(format!("failed to load base tree '{base_ref}': {e}")))?;
+        let head_tree = head_commit
+            .tree()
+            .map_err(|e| VfsError::Git(format!("failed to load head tree '{head_ref}': {e}")))?;
+
+        let commits = walk_commits_between(&repo, base_id, head_id)?;
+
+        let mut base_files = BTreeMap::new();
+        collect_tree_blobs(&repo, &base_tree, "", &mut base_files)?;
+        let mut head_files = BTreeMap::new();
+        collect_tree_blobs(&repo, &head_tree, "", &mut head_files)?;
+
+        let mut raw_removed: Vec<String> = Vec::new();
+        let mut raw_added: Vec<String> = Vec::new();
+        let mut files: Vec<GitRangeFileChange> = Vec::new();
+
+        for (path, (base_oid, base_bytes)) in &base_files {
+            match head_files.get(path) {
+                None => raw_removed.push(path.clone()),
+                Some((head_oid, head_bytes)) if head_oid != base_oid => {
+                    let is_binary = looks_binary(base_bytes) || looks_binary(head_bytes);
+                    let (category, lines_added, lines_removed) = if is_binary {
+                        (GitChangeCategory::LogicModified, 0, 0)
+                    } else {
+                        let base_txt = String::from_utf8_lossy(base_bytes);
+                        let head_txt = String::from_utf8_lossy(head_bytes);
+                        let (added, removed) = count_line_delta(&base_txt, &head_txt);
+                        if strip_formatting(&base_txt) == strip_formatting(&head_txt) {
+                            (GitChangeCategory::FormattingOnly, added, removed)
+                        } else {
+                            (GitChangeCategory::LogicModified, added, removed)
+                        }
+                    };
+                    files.push(GitRangeFileChange {
+                        path: path.clone(),
+                        previous_path: None,
+                        category,
+                        base_size: Some(base_bytes.len() as u64),
+                        head_size: Some(head_bytes.len() as u64),
+                        is_binary,
+                        lines_added,
+                        lines_removed,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        for path in head_files.keys() {
+            if !base_files.contains_key(path) {
+                raw_added.push(path.clone());
+            }
+        }
+
+        // Detect renames/moves between removed and added entries (exact OID match first, then
+        // formatting-normalized text identity for moved+reformatted files).
+        let mut matched_removed: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut matched_added: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        // Pass 1: exact blob OID match
+        for add_path in &raw_added {
+            let Some((head_oid, head_bytes)) = head_files.get(add_path) else {
+                continue;
+            };
+            if let Some(rem_path) = raw_removed.iter().find(|r| {
+                !matched_removed.contains(*r)
+                    && base_files.get(*r).is_some_and(|(oid, _)| oid == head_oid)
+            }) {
+                let base_size = base_files.get(rem_path).map(|(_, b)| b.len() as u64);
+                matched_removed.insert(rem_path.clone());
+                matched_added.insert(add_path.clone());
+                files.push(GitRangeFileChange {
+                    path: add_path.clone(),
+                    previous_path: Some(rem_path.clone()),
+                    category: GitChangeCategory::Moved,
+                    base_size,
+                    head_size: Some(head_bytes.len() as u64),
+                    is_binary: looks_binary(head_bytes),
+                    lines_added: 0,
+                    lines_removed: 0,
+                });
+            }
+        }
+
+        // Pass 2: formatting-normalized text identity match (moved + whitespace-reformatted)
+        for add_path in &raw_added {
+            if matched_added.contains(add_path) {
+                continue;
+            }
+            let Some((_, head_bytes)) = head_files.get(add_path) else {
+                continue;
+            };
+            if looks_binary(head_bytes) {
+                continue;
+            }
+            let head_txt = String::from_utf8_lossy(head_bytes);
+            let head_norm = strip_formatting(&head_txt);
+            if head_norm.is_empty() {
+                continue;
+            }
+            if let Some(rem_path) = raw_removed.iter().find(|r| {
+                if matched_removed.contains(*r) {
+                    return false;
+                }
+                base_files.get(*r).is_some_and(|(_, b)| {
+                    !looks_binary(b) && strip_formatting(&String::from_utf8_lossy(b)) == head_norm
+                })
+            }) {
+                let base_bytes = base_files.get(rem_path).map(|(_, b)| b.as_slice()).unwrap_or(&[]);
+                let base_txt = String::from_utf8_lossy(base_bytes);
+                let (lines_added, lines_removed) = count_line_delta(&base_txt, &head_txt);
+                matched_removed.insert(rem_path.clone());
+                matched_added.insert(add_path.clone());
+                files.push(GitRangeFileChange {
+                    path: add_path.clone(),
+                    previous_path: Some(rem_path.clone()),
+                    category: GitChangeCategory::Moved,
+                    base_size: Some(base_bytes.len() as u64),
+                    head_size: Some(head_bytes.len() as u64),
+                    is_binary: false,
+                    lines_added,
+                    lines_removed,
+                });
+            }
+        }
+
+        // Remaining unmatched removed files
+        for rem_path in raw_removed {
+            if matched_removed.contains(&rem_path) {
+                continue;
+            }
+            if let Some((_, base_bytes)) = base_files.get(&rem_path) {
+                let is_binary = looks_binary(base_bytes);
+                let lines_removed = if is_binary {
+                    0
+                } else {
+                    String::from_utf8_lossy(base_bytes).lines().count()
+                };
+                files.push(GitRangeFileChange {
+                    path: rem_path,
+                    previous_path: None,
+                    category: GitChangeCategory::Removed,
+                    base_size: Some(base_bytes.len() as u64),
+                    head_size: None,
+                    is_binary,
+                    lines_added: 0,
+                    lines_removed,
+                });
+            }
+        }
+
+        // Remaining unmatched added files
+        for add_path in raw_added {
+            if matched_added.contains(&add_path) {
+                continue;
+            }
+            if let Some((_, head_bytes)) = head_files.get(&add_path) {
+                let is_binary = looks_binary(head_bytes);
+                let lines_added = if is_binary {
+                    0
+                } else {
+                    String::from_utf8_lossy(head_bytes).lines().count()
+                };
+                files.push(GitRangeFileChange {
+                    path: add_path,
+                    previous_path: None,
+                    category: GitChangeCategory::Added,
+                    base_size: None,
+                    head_size: Some(head_bytes.len() as u64),
+                    is_binary,
+                    lines_added,
+                    lines_removed: 0,
+                });
+            }
+        }
+
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let mut counts = GitRangeSummaryCounts {
+            total_files: files.len(),
+            ..GitRangeSummaryCounts::default()
+        };
+        for f in &files {
+            match f.category {
+                GitChangeCategory::Added => counts.added += 1,
+                GitChangeCategory::Removed => counts.removed += 1,
+                GitChangeCategory::FormattingOnly => counts.formatting_only += 1,
+                GitChangeCategory::Moved => counts.moved += 1,
+                GitChangeCategory::LogicModified => counts.logic_modified += 1,
+            }
+        }
+
+        Ok(GitRangeReview {
+            repo_root,
+            base_ref: base_ref.to_string(),
+            head_ref: head_ref.to_string(),
+            base_commit: base_id.to_string(),
+            head_commit: head_id.to_string(),
+            commits,
+            files,
+            counts,
         })
     }
 
@@ -923,4 +1206,138 @@ fn sort_entries(entries: &mut [VfsDirEntry]) {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+fn resolve_rev_commit<'repo>(
+    repo: &'repo gix::Repository,
+    rev: &str,
+) -> VfsResult<gix::Commit<'repo>> {
+    let spec = if rev.is_empty() { "HEAD" } else { rev };
+    repo.rev_parse_single(spec)
+        .map_err(|e| VfsError::Git(format!("cannot resolve revision '{spec}': {e}")))?
+        .object()
+        .map_err(|e| VfsError::Git(format!("cannot load object for revision '{spec}': {e}")))?
+        .peel_to_commit()
+        .map_err(|e| VfsError::Git(format!("revision '{spec}' does not peel to a commit: {e}")))
+}
+
+fn walk_commits_between(
+    repo: &gix::Repository,
+    base_id: gix::ObjectId,
+    head_id: gix::ObjectId,
+) -> VfsResult<Vec<GitCommitInfo>> {
+    let walk = repo
+        .rev_walk([head_id])
+        .with_hidden([base_id])
+        .all()
+        .map_err(|e| VfsError::Git(format!("failed to walk commit range: {e}")))?;
+
+    let mut commits = Vec::new();
+    for info_res in walk {
+        let info = info_res.map_err(|e| VfsError::Git(format!("commit walk error: {e}")))?;
+        let commit = repo
+            .find_commit(info.id)
+            .map_err(|e| VfsError::Git(format!("failed to read commit {}: {e}", info.id)))?;
+
+        let full_id = commit.id().to_string();
+        let short_id = full_id.chars().take(7).collect();
+        let summary = commit
+            .message()
+            .map(|m| m.title.to_str_lossy().trim().to_string())
+            .unwrap_or_default();
+        let (author_name, author_email) = commit
+            .author()
+            .map(|a| {
+                (
+                    a.name.to_str_lossy().into_owned(),
+                    a.email.to_str_lossy().into_owned(),
+                )
+            })
+            .unwrap_or_default();
+        let committed_at = commit
+            .time()
+            .ok()
+            .and_then(|t| DateTime::<Utc>::from_timestamp(t.seconds, 0))
+            .unwrap_or_else(Utc::now);
+        let parent_ids = commit.parent_ids().map(|id| id.to_string()).collect();
+
+        commits.push(GitCommitInfo {
+            id: full_id,
+            short_id,
+            summary,
+            author_name,
+            author_email,
+            committed_at,
+            parent_ids,
+        });
+    }
+    Ok(commits)
+}
+
+fn collect_tree_blobs(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    prefix: &str,
+    out: &mut BTreeMap<String, (gix::ObjectId, Vec<u8>)>,
+) -> VfsResult<()> {
+    for item_res in tree.iter() {
+        let item = item_res.map_err(|e| VfsError::Git(format!("tree iter error: {e}")))?;
+        let name = item.filename().to_str_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match item.mode().kind() {
+            EntryKind::Tree => {
+                let sub = repo
+                    .find_tree(item.oid())
+                    .map_err(|e| VfsError::Git(format!("find_tree '{rel}': {e}")))?;
+                collect_tree_blobs(repo, &sub, &rel, out)?;
+            }
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+                let blob = repo
+                    .find_blob(item.oid())
+                    .map_err(|e| VfsError::Git(format!("find_blob '{rel}': {e}")))?;
+                out.insert(rel, (item.oid().to_owned(), blob.data.to_vec()));
+            }
+            EntryKind::Commit => {}
+        }
+    }
+    Ok(())
+}
+
+fn looks_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    sample.contains(&0) || matches!(std::str::from_utf8(sample), Err(e) if e.error_len().is_some())
+}
+
+fn strip_formatting(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn count_line_delta(base: &str, head: &str) -> (usize, usize) {
+    let mut base_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in base.lines() {
+        *base_counts.entry(line).or_insert(0) += 1;
+    }
+    let mut head_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in head.lines() {
+        *head_counts.entry(line).or_insert(0) += 1;
+    }
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for (line, &h) in &head_counts {
+        let b = base_counts.get(line).copied().unwrap_or(0);
+        if h > b {
+            added += h - b;
+        }
+    }
+    for (line, &b) in &base_counts {
+        let h = head_counts.get(line).copied().unwrap_or(0);
+        if b > h {
+            removed += b - h;
+        }
+    }
+    (added, removed)
 }

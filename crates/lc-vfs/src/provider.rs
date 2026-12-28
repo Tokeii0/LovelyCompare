@@ -7,9 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::{TarFs, ZipFs};
 use crate::error::{VfsError, VfsResult};
+use crate::ftp::FtpFs;
 use crate::git::GitFs;
 use crate::local::LocalFs;
+use crate::s3::S3Fs;
+use crate::sevenz::SevenZFs;
 use crate::sftp::SftpFs;
+use crate::webdav::WebDavFs;
 
 /// Type of entry stored in a virtual filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -164,69 +168,6 @@ pub trait VfsProvider: Send + Sync {
     }
 }
 
-/// Placeholder read-only provider for newly registered VFS schemes (`7z://`, `s3://`,
-/// `webdav://`, `ftp://`) until their dedicated transport/archive engines plug into `VfsRouter`.
-#[derive(Debug, Clone, Copy)]
-struct UnsupportedSchemeProvider {
-    scheme: VfsScheme,
-}
-
-impl UnsupportedSchemeProvider {
-    const fn new(scheme: VfsScheme) -> Self {
-        Self { scheme }
-    }
-
-    fn err(&self, operation: &'static str) -> VfsError {
-        VfsError::Unsupported {
-            scheme: self.scheme,
-            operation,
-        }
-    }
-}
-
-impl VfsProvider for UnsupportedSchemeProvider {
-    fn scheme(&self) -> VfsScheme {
-        self.scheme
-    }
-
-    fn capabilities(&self) -> VfsCapabilities {
-        VfsCapabilities::default()
-    }
-
-    fn list_dir(&self, _uri: &VfsUri) -> VfsResult<Vec<VfsDirEntry>> {
-        Err(self.err("list_dir"))
-    }
-
-    fn stat(&self, _uri: &VfsUri) -> VfsResult<VfsMetadata> {
-        Err(self.err("stat"))
-    }
-
-    fn read_bytes(&self, _uri: &VfsUri) -> VfsResult<Vec<u8>> {
-        Err(self.err("read_bytes"))
-    }
-
-    fn write_bytes(&self, _uri: &VfsUri, _data: &[u8]) -> VfsResult<()> {
-        Err(self.err("write_bytes"))
-    }
-
-    fn create_dir_all(&self, _uri: &VfsUri) -> VfsResult<()> {
-        Err(self.err("create_dir_all"))
-    }
-
-    fn delete(&self, _uri: &VfsUri, _policy: DeletePolicy) -> VfsResult<()> {
-        Err(self.err("delete"))
-    }
-
-    fn rename(&self, _from: &VfsUri, _to: &VfsUri) -> VfsResult<()> {
-        Err(self.err("rename"))
-    }
-}
-
-static SEVEN_Z_STUB: UnsupportedSchemeProvider = UnsupportedSchemeProvider::new(VfsScheme::SevenZ);
-static S3_STUB: UnsupportedSchemeProvider = UnsupportedSchemeProvider::new(VfsScheme::S3);
-static WEBDAV_STUB: UnsupportedSchemeProvider = UnsupportedSchemeProvider::new(VfsScheme::WebDav);
-static FTP_STUB: UnsupportedSchemeProvider = UnsupportedSchemeProvider::new(VfsScheme::Ftp);
-
 /// Multi-scheme router dispatching `file://`, `zip://`, `tar://`, `7z://`, `sftp://`, `git://`,
 /// `s3://`, `webdav://`, and `ftp://` URIs to their corresponding [`VfsProvider`] implementations.
 #[derive(Clone)]
@@ -234,8 +175,12 @@ pub struct VfsRouter {
     local: Arc<LocalFs>,
     zip: Arc<ZipFs>,
     tar: Arc<TarFs>,
+    seven_z: Arc<SevenZFs>,
     sftp: Arc<SftpFs>,
     git: Arc<GitFs>,
+    s3: Arc<S3Fs>,
+    webdav: Arc<WebDavFs>,
+    ftp: Arc<FtpFs>,
 }
 
 impl Default for VfsRouter {
@@ -247,20 +192,27 @@ impl Default for VfsRouter {
 impl std::fmt::Debug for VfsRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VfsRouter")
-            .field("schemes", &["file", "zip", "tar", "sftp", "git"])
+            .field(
+                "schemes",
+                &["file", "zip", "tar", "7z", "sftp", "git", "s3", "webdav", "ftp"],
+            )
             .finish()
     }
 }
 
 impl VfsRouter {
-    /// Create a router wired with default providers for all 5 VFS schemes.
+    /// Create a router wired with default providers for all 9 VFS schemes.
     pub fn new() -> Self {
         Self {
             local: Arc::new(LocalFs::new()),
             zip: Arc::new(ZipFs::new()),
             tar: Arc::new(TarFs::new()),
+            seven_z: Arc::new(SevenZFs::new()),
             sftp: Arc::new(SftpFs::new()),
             git: Arc::new(GitFs::new()),
+            s3: Arc::new(S3Fs::new()),
+            webdav: Arc::new(WebDavFs::new()),
+            ftp: Arc::new(FtpFs::new()),
         }
     }
 
@@ -279,6 +231,11 @@ impl VfsRouter {
         self
     }
 
+    pub fn with_seven_z(mut self, seven_z: Arc<SevenZFs>) -> Self {
+        self.seven_z = seven_z;
+        self
+    }
+
     pub fn with_sftp(mut self, sftp: Arc<SftpFs>) -> Self {
         self.sftp = sftp;
         self
@@ -286,6 +243,21 @@ impl VfsRouter {
 
     pub fn with_git(mut self, git: Arc<GitFs>) -> Self {
         self.git = git;
+        self
+    }
+
+    pub fn with_s3(mut self, s3: Arc<S3Fs>) -> Self {
+        self.s3 = s3;
+        self
+    }
+
+    pub fn with_webdav(mut self, webdav: Arc<WebDavFs>) -> Self {
+        self.webdav = webdav;
+        self
+    }
+
+    pub fn with_ftp(mut self, ftp: Arc<FtpFs>) -> Self {
+        self.ftp = ftp;
         self
     }
 
@@ -301,6 +273,10 @@ impl VfsRouter {
         &self.tar
     }
 
+    pub fn seven_z(&self) -> &Arc<SevenZFs> {
+        &self.seven_z
+    }
+
     pub fn sftp(&self) -> &Arc<SftpFs> {
         &self.sftp
     }
@@ -309,18 +285,30 @@ impl VfsRouter {
         &self.git
     }
 
+    pub fn s3(&self) -> &Arc<S3Fs> {
+        &self.s3
+    }
+
+    pub fn webdav(&self) -> &Arc<WebDavFs> {
+        &self.webdav
+    }
+
+    pub fn ftp(&self) -> &Arc<FtpFs> {
+        &self.ftp
+    }
+
     /// Resolve the concrete provider for a given [`VfsUri`].
     pub fn provider_for(&self, uri: &VfsUri) -> &dyn VfsProvider {
         match uri.scheme() {
             VfsScheme::File => self.local.as_ref(),
             VfsScheme::Zip => self.zip.as_ref(),
             VfsScheme::Tar => self.tar.as_ref(),
-            VfsScheme::SevenZ => &SEVEN_Z_STUB,
+            VfsScheme::SevenZ => self.seven_z.as_ref(),
             VfsScheme::Sftp => self.sftp.as_ref(),
             VfsScheme::Git => self.git.as_ref(),
-            VfsScheme::S3 => &S3_STUB,
-            VfsScheme::WebDav => &WEBDAV_STUB,
-            VfsScheme::Ftp => &FTP_STUB,
+            VfsScheme::S3 => self.s3.as_ref(),
+            VfsScheme::WebDav => self.webdav.as_ref(),
+            VfsScheme::Ftp => self.ftp.as_ref(),
         }
     }
 }

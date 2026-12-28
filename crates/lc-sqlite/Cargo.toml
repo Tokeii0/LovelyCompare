@@ -12,3 +12,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
+
+# Bundled SQLite3 compiles cleanly on Windows MSVC with zero external DLL dependencies
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Pure-Rust cryptographic digests for forensic chain-of-custody and BLOB deduplication
+sha2 = "0.11"
+blake3 = "1"
+
+[dev-dependencies]
+tempfile = "3"

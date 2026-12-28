@@ -14,7 +14,7 @@ use crate::analyzer::{
     ApkAnalysis, ApkEntryCategory, NativeLibInfo, analyze_apk_bytes, analyze_apk_file,
 };
 use crate::axml::{ComponentKind, ManifestComponent, ManifestPermission, ParsedManifest};
-use crate::dex::{DexDiff, diff_dex_summaries};
+use crate::dex::{DexDiff, DexMethodDiff, diff_dex_summaries};
 use crate::signature::{SignatureDiff, diff_signatures};
 
 /// Size and file-count delta for a single [`ApkEntryCategory`].
@@ -173,6 +173,29 @@ pub struct ApkCompareReport {
     pub entries: Vec<ApkEntryDiff>,
     pub entry_summary: EntryDiffSummary,
     pub forensic_verdict: ApkForensicVerdict,
+}
+
+impl ApkCompareReport {
+    /// Return all method-level DEX/Smali diffs across added, removed, and modified classes.
+    pub fn method_smali_diffs(&self) -> &[DexMethodDiff] {
+        &self.dex_diff.method_diffs
+    }
+
+    /// Look up a method-level Smali diff by class name (e.g. `"com.lovelycompare.demo.ApiClient"`)
+    /// and method name or full method key (e.g. `"fetchConfig"` or `"fetchConfig() -> java.lang.String"`).
+    pub fn find_method_smali_diff(
+        &self,
+        class_name: &str,
+        method_name_or_key: &str,
+    ) -> Option<&DexMethodDiff> {
+        self.dex_diff.method_diffs.iter().find(|m| {
+            m.class_name == class_name
+                && (m.method_key == method_name_or_key
+                    || m.method_key
+                        .split_once('(')
+                        .is_some_and(|(name, _)| name == method_name_or_key))
+        })
+    }
 }
 
 /// Compare two APK files on disk and produce an [`ApkCompareReport`].

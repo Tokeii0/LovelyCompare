@@ -13,7 +13,12 @@ lc-vfs.workspace = true
 lc-data.workspace = true
 lc-plagiarism = { workspace = true }
 lc-apk = { workspace = true }
+lc-sqlite = { workspace = true }
+lc-binary = { workspace = true }
+lc-docs = { workspace = true }
+lc-media = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
+toml = { workspace = true }
 thiserror.workspace = true

@@ -20,18 +20,37 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_core::{SessionKind, SessionProfile, VfsUri};
 use lc_data::{
-    CellDiffStatus, FlatStructuredRow, RowDiffStatus, StructuredDiffOptions, StructuredDiffResult,
+    CellDiffStatus, FlatStructuredRow, ParquetColumnChangeKind, ParquetLoadOptions,
+    ParquetSchemaDiff, RowDiffStatus, StructuredDiffOptions, StructuredDiffResult,
     StructuredFormat, StructuredNodeStatus, TableCompareOptions, TableCompareSession,
-    TableDiffResult, TableFormat, TableSide, TableWorkbook, compare_structured_str,
+    TableDiffResult, TableFormat, TableSide, TableWorkbook, compare_parquet_files,
+    compare_parquet_schemas_bytes, compare_structured_str, is_parquet_extension,
 };
 use lc_diff::{SyntaxSpan, highlight_lines};
 use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
 use crate::theme::DiffThemeColors;
+use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+
+const TABLE_PICK_FILTERS: &[FileFilter] = &[
+    FileFilter::new(
+        "Table, Big Data & Structured",
+        &[
+            "csv", "tsv", "xlsx", "xls", "xlsb", "ods", "parquet", "parq", "ndjson", "jsonl",
+            "ldjson", "sql", "json", "yaml", "yml", "toml", "xml",
+        ],
+    ),
+    FileFilter::new(
+        "Big Data (Parquet / NDJSON / SQL)",
+        &["parquet", "parq", "ndjson", "jsonl", "ldjson", "sql"],
+    ),
+    FileFilter::new("Spreadsheets & CSV", &["csv", "tsv", "xlsx", "xls", "xlsb", "ods"]),
+    FileFilter::new("Structured Data", &["json", "yaml", "yml", "toml", "xml"]),
+];
 
 const SAMPLE_LEFT_CSV: &str = "\
 SKU,Product,Region,UnitPrice,Stock,Status
@@ -136,6 +155,9 @@ pub struct TableView {
     filtered_table_rows: Vec<usize>,
     selected_cell: Option<SelectedTableCell>,
     table_scroll: UniformListScrollHandle,
+    parquet_schema_diff: Option<ParquetSchemaDiff>,
+    parquet_schema_expanded: bool,
+    parquet_truncated: (bool, bool),
 
     // Structured mode state
     structured_format: StructuredFormat,
@@ -181,12 +203,12 @@ impl TableView {
 
         let i18n = rt.i18n();
         let left_ph = i18n.pick(
-            "左侧 CSV / XLSX / JSON / YAML / TOML / XML 路径或 URI...",
-            "Left CSV / XLSX / JSON / YAML / TOML / XML path or URI...",
+            "左侧 CSV / XLSX / Parquet / NDJSON / SQL / JSON 路径或 URI...",
+            "Left CSV / XLSX / Parquet / NDJSON / SQL / JSON path or URI...",
         );
         let right_ph = i18n.pick(
-            "右侧 CSV / XLSX / JSON / YAML / TOML / XML 路径或 URI...",
-            "Right CSV / XLSX / JSON / YAML / TOML / XML path or URI...",
+            "右侧 CSV / XLSX / Parquet / NDJSON / SQL / JSON 路径或 URI...",
+            "Right CSV / XLSX / Parquet / NDJSON / SQL / JSON path or URI...",
         );
         let cell_ph = i18n.pick("选中单元格以编辑内容...", "Select a cell to edit value...");
 
@@ -256,6 +278,9 @@ impl TableView {
             filtered_table_rows: Vec::new(),
             selected_cell: None,
             table_scroll: UniformListScrollHandle::new(),
+            parquet_schema_diff: None,
+            parquet_schema_expanded: true,
+            parquet_truncated: (false, false),
             structured_format: initial_fmt,
             structured_left_raw: SAMPLE_LEFT_JSON.to_string(),
             structured_right_raw: SAMPLE_RIGHT_JSON.to_string(),
@@ -322,6 +347,8 @@ impl TableView {
 
     fn load_sample(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status_error = None;
+        self.parquet_schema_diff = None;
+        self.parquet_truncated = (false, false);
         if self.is_structured {
             self.structured_format = StructuredFormat::Json;
             self.structured_left_raw = SAMPLE_LEFT_JSON.to_string();
@@ -352,6 +379,45 @@ impl TableView {
         cx.notify();
     }
 
+    fn browse_side(&mut self, is_left: bool, window: &Window, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let title = if is_left {
+            i18n.pick(
+                "选择左侧表格 / 大数据 / 结构化文件",
+                "Select Left Table / Big Data / Structured File",
+            )
+        } else {
+            i18n.pick(
+                "选择右侧表格 / 大数据 / 结构化文件",
+                "Select Right Table / Big Data / Structured File",
+            )
+        };
+
+        pick_file_async(title, TABLE_PICK_FILTERS, window, cx, move |this, path, window, cx| {
+            let display = path.to_string_lossy().into_owned();
+            if is_left {
+                this.left_path_input
+                    .update(cx, |s, cx| s.set_value(display, window, cx));
+                this.profile.left = Some(VfsUri::from_local_path(&path));
+            } else {
+                this.right_path_input
+                    .update(cx, |s, cx| s.set_value(display, window, cx));
+                this.profile.right = Some(VfsUri::from_local_path(&path));
+            }
+            let l_val = this.left_path_input.read(cx).value().trim().to_string();
+            let r_val = this.right_path_input.read(cx).value().trim().to_string();
+            if !l_val.is_empty()
+                && !r_val.is_empty()
+                && !l_val.ends_with("(sample)")
+                && !r_val.ends_with("(sample)")
+            {
+                this.load_from_inputs(window, cx);
+            } else {
+                cx.notify();
+            }
+        });
+    }
+
     fn swap_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let l = self.left_path_input.read(cx).value().to_string();
         let r = self.right_path_input.read(cx).value().to_string();
@@ -365,6 +431,13 @@ impl TableView {
             self.recompute_structured_diff(cx);
         } else if let Some(sess) = &mut self.table_session {
             std::mem::swap(&mut sess.left, &mut sess.right);
+            if let Some(prev) = &self.parquet_schema_diff {
+                self.parquet_schema_diff = Some(lc_data::diff_parquet_schemas(
+                    &prev.right_summary,
+                    &prev.left_summary,
+                ));
+                self.parquet_truncated = (self.parquet_truncated.1, self.parquet_truncated.0);
+            }
             self.selected_cell = None;
             self.recompute_table_diff(cx);
         }
@@ -404,7 +477,21 @@ impl TableView {
             if let Some(fmt) = StructuredFormat::from_extension(ext_s) {
                 self.is_structured = true;
                 self.structured_format = fmt;
-            } else if matches!(ext_s, "csv" | "tsv" | "xlsx" | "xls" | "xlsb" | "ods") {
+            } else if matches!(
+                ext_s,
+                "csv"
+                    | "tsv"
+                    | "xlsx"
+                    | "xls"
+                    | "xlsb"
+                    | "ods"
+                    | "parquet"
+                    | "parq"
+                    | "ndjson"
+                    | "jsonl"
+                    | "ldjson"
+                    | "sql"
+            ) {
                 self.is_structured = false;
             }
         }
@@ -412,6 +499,8 @@ impl TableView {
         self.profile.left = left_uri.clone();
         self.profile.right = right_uri.clone();
         self.status_error = None;
+        self.parquet_schema_diff = None;
+        self.parquet_truncated = (false, false);
 
         let router = VfsRouter::new();
         if self.is_structured {
@@ -445,6 +534,33 @@ impl TableView {
                         .as_ref()
                         .map(|s| s.options.clone())
                         .unwrap_or_default();
+
+                    let both_parquet =
+                        l.format == TableFormat::Parquet && r.format == TableFormat::Parquet;
+                    if both_parquet {
+                        if let (Some(lp), Some(rp)) = (
+                            left_uri.as_ref().and_then(|u| u.local_path()),
+                            right_uri.as_ref().and_then(|u| u.local_path()),
+                        ) && let Ok(cmp) = compare_parquet_files(
+                            lp,
+                            rp,
+                            &ParquetLoadOptions::default(),
+                            &prev_opts,
+                        ) {
+                            self.parquet_schema_expanded = !cmp.schema_diff.is_schema_identical;
+                            self.parquet_truncated = (cmp.left_truncated, cmp.right_truncated);
+                            self.parquet_schema_diff = Some(cmp.schema_diff);
+                        } else if let (Some(lu), Some(ru)) =
+                            (left_uri.as_ref(), right_uri.as_ref())
+                            && let (Ok(lb), Ok(rb)) =
+                                (router.read_bytes(lu), router.read_bytes(ru))
+                            && let Ok(sdiff) = compare_parquet_schemas_bytes(&lb, &rb)
+                        {
+                            self.parquet_schema_expanded = !sdiff.is_schema_identical;
+                            self.parquet_schema_diff = Some(sdiff);
+                        }
+                    }
+
                     self.table_session = Some(TableCompareSession::new(l, r, prev_opts));
                     self.selected_cell = None;
                     self.recompute_table_diff(cx);
@@ -890,7 +1006,18 @@ impl TableView {
             .items_center()
             .bg(c.surface_panel)
             .child(status_dot(c.del_gutter))
-            .child(div().flex_1().child(Input::new(&self.left_path_input).small()))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.left_path_input).small()))
+            .child(
+                Button::new("tbl-browse-left")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(i18n.pick(
+                        "浏览左侧表格/大数据/结构化文件...",
+                        "Browse left table / big data / structured file...",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.browse_side(true, window, cx))),
+            )
             .child(
                 Button::new("tbl-swap")
                     .ghost()
@@ -900,7 +1027,18 @@ impl TableView {
                     .on_click(cx.listener(|this, _, window, cx| this.swap_paths(window, cx))),
             )
             .child(status_dot(c.add_gutter))
-            .child(div().flex_1().child(Input::new(&self.right_path_input).small()))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.right_path_input).small()))
+            .child(
+                Button::new("tbl-browse-right")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(i18n.pick(
+                        "浏览右侧表格/大数据/结构化文件...",
+                        "Browse right table / big data / structured file...",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.browse_side(false, window, cx))),
+            )
             .child(
                 Button::new("tbl-load")
                     .primary()
@@ -944,7 +1082,10 @@ impl TableView {
                         mode_pill(
                             "mode-table",
                             IconName::Table,
-                            i18n.pick("表格 (CSV/Excel)", "Table (CSV/Excel)"),
+                            i18n.pick(
+                                "表格 / 大数据 (CSV/Excel/Parquet/SQL)",
+                                "Table / Big Data (CSV/Excel/Parquet/SQL)",
+                            ),
                             !self.is_structured,
                             &c,
                         )
@@ -2089,6 +2230,263 @@ impl TableView {
 
         out
     }
+    fn render_parquet_schema_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.is_structured {
+            return None;
+        }
+        let diff = self.parquet_schema_diff.as_ref()?;
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let expanded = self.parquet_schema_expanded;
+        let change_count = diff.column_changes.len();
+
+        let status_label = if diff.is_schema_identical {
+            i18n.pick("Schema 完全一致", "Schema Identical").to_string()
+        } else if i18n.locale() == lc_core::Locale::ZhCn {
+            format!("{change_count} 处 Schema 演进变更")
+        } else {
+            format!("{change_count} schema evolution change(s)")
+        };
+
+        let rg_summary = format!(
+            "RG: {} -> {} ({:+})",
+            diff.left_summary.num_row_groups,
+            diff.right_summary.num_row_groups,
+            diff.row_group_delta
+        );
+        let row_summary = format!(
+            "Rows: {} -> {} ({:+})",
+            diff.left_summary.total_rows,
+            diff.right_summary.total_rows,
+            diff.total_row_delta
+        );
+
+        let mut panel = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .bg(c.surface_panel)
+            .border_b_1()
+            .border_color(c.border_default)
+            .child(
+                h_flex()
+                    .h(px(30.))
+                    .w_full()
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        Button::new("parquet-schema-toggle")
+                            .ghost()
+                            .xsmall()
+                            .icon(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.parquet_schema_expanded = !this.parquet_schema_expanded;
+                                cx.notify();
+                            })),
+                    )
+                    .child(icon_14(IconName::Database, c.accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_primary)
+                            .child(i18n.pick("Parquet Schema 演进对比", "Parquet Schema Evolution")),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(if diff.is_schema_identical {
+                                c.add_bg
+                            } else {
+                                c.mod_bg
+                            })
+                            .border_1()
+                            .border_color(c.border_subtle)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if diff.is_schema_identical {
+                                c.add_fg
+                            } else {
+                                c.mod_fg
+                            })
+                            .child(status_label),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("Cascadia Code")
+                            .text_color(c.text_secondary)
+                            .child(rg_summary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("Cascadia Code")
+                            .text_color(c.text_secondary)
+                            .child(row_summary),
+                    )
+                    .when(self.parquet_truncated.0 || self.parquet_truncated.1, |row| {
+                        row.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(c.conflict_bg)
+                                .text_xs()
+                                .text_color(c.conflict_fg)
+                                .child(i18n.pick("已按行上限抽样加载", "Bounded Row Sample")),
+                        )
+                    }),
+            );
+
+        if expanded {
+            if diff.column_changes.is_empty() {
+                let cols_preview: String = diff
+                    .left_summary
+                    .columns
+                    .iter()
+                    .take(12)
+                    .map(|col| format!("{}:{}", col.name, col.physical_type))
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                panel = panel.child(
+                    div()
+                        .w_full()
+                        .px(px(14.))
+                        .py(px(6.))
+                        .bg(c.surface_editor)
+                        .border_t_1()
+                        .border_color(c.border_subtle)
+                        .text_xs()
+                        .font_family("Cascadia Code")
+                        .text_color(c.text_secondary)
+                        .truncate()
+                        .child(cols_preview),
+                );
+            } else {
+                panel = panel.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .bg(c.surface_editor)
+                        .border_t_1()
+                        .border_color(c.border_subtle)
+                        .children(diff.column_changes.iter().map(|chg| {
+                            let (tag, bg, fg, detail) = match chg.kind {
+                                ParquetColumnChangeKind::Added => (
+                                    i18n.pick("+ 新增列", "+ Added"),
+                                    c.add_bg,
+                                    c.add_fg,
+                                    chg.right
+                                        .as_ref()
+                                        .map(|r| r.physical_type.clone())
+                                        .unwrap_or_default(),
+                                ),
+                                ParquetColumnChangeKind::Removed => (
+                                    i18n.pick("- 删除列", "- Removed"),
+                                    c.del_bg,
+                                    c.del_fg,
+                                    chg.left
+                                        .as_ref()
+                                        .map(|l| l.physical_type.clone())
+                                        .unwrap_or_default(),
+                                ),
+                                ParquetColumnChangeKind::PhysicalTypeChanged => (
+                                    i18n.pick("~ 物理类型", "~ PhysType"),
+                                    c.conflict_bg,
+                                    c.conflict_fg,
+                                    format!(
+                                        "{} -> {}",
+                                        chg.left
+                                            .as_ref()
+                                            .map(|l| l.physical_type.as_str())
+                                            .unwrap_or("-"),
+                                        chg.right
+                                            .as_ref()
+                                            .map(|r| r.physical_type.as_str())
+                                            .unwrap_or("-"),
+                                    ),
+                                ),
+                                ParquetColumnChangeKind::LogicalTypeChanged => (
+                                    i18n.pick("~ 逻辑类型", "~ LogicalType"),
+                                    c.mod_bg,
+                                    c.mod_fg,
+                                    format!(
+                                        "{} -> {}",
+                                        chg.left
+                                            .as_ref()
+                                            .and_then(|l| l.logical_type.as_deref())
+                                            .unwrap_or("None"),
+                                        chg.right
+                                            .as_ref()
+                                            .and_then(|r| r.logical_type.as_deref())
+                                            .unwrap_or("None"),
+                                    ),
+                                ),
+                                ParquetColumnChangeKind::NullabilityChanged => (
+                                    i18n.pick("~ 可空性", "~ Nullable"),
+                                    c.mod_bg,
+                                    c.mod_fg,
+                                    format!(
+                                        "{} -> {}",
+                                        chg.left
+                                            .as_ref()
+                                            .map(|l| l.repetition.as_str())
+                                            .unwrap_or("-"),
+                                        chg.right
+                                            .as_ref()
+                                            .map(|r| r.repetition.as_str())
+                                            .unwrap_or("-"),
+                                    ),
+                                ),
+                            };
+
+                            h_flex()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .gap(px(5.))
+                                .items_center()
+                                .rounded(px(4.))
+                                .bg(bg)
+                                .border_1()
+                                .border_color(c.border_subtle)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(tag),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Cascadia Code")
+                                        .text_color(c.text_primary)
+                                        .child(chg.column_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Cascadia Code")
+                                        .text_color(c.text_secondary)
+                                        .child(detail),
+                                )
+                        })),
+                );
+            }
+        }
+
+        Some(panel.into_any_element())
+    }
 }
 
 impl Render for TableView {
@@ -2103,6 +2501,9 @@ impl Render for TableView {
             .child(hairline_h(&c))
             .child(self.render_toolbar(cx))
             .child(hairline_h(&c))
+            .when_some(self.render_parquet_schema_strip(cx), |col, strip| {
+                col.child(strip)
+            })
             .when_some(self.status_error.clone(), |col, err| {
                 col.child(
                     h_flex()
@@ -2349,19 +2750,19 @@ fn load_workbook_uri(router: &VfsRouter, uri: Option<&VfsUri>) -> Result<TableWo
         return TableWorkbook::from_delimited_str("", None, true).map_err(|e| e.to_string());
     };
     if let Some(local) = u.local_path() {
-        return TableWorkbook::from_file(local).map_err(|e| format!("{}: {e}", local.display()));
+        return TableWorkbook::load_file(local).map_err(|e| format!("{}: {e}", local.display()));
     }
     let bytes = router.read_bytes(u).map_err(|e| format!("{}: {e}", u.display_short()))?;
-    let ext = u.extension();
-    match ext.as_deref() {
-        Some("xlsx" | "xlsm" | "xlam") => {
-            TableWorkbook::from_spreadsheet_bytes(&bytes, TableFormat::Xlsx)
-        }
-        Some("xls" | "xla") => TableWorkbook::from_spreadsheet_bytes(&bytes, TableFormat::Xls),
-        Some("xlsb") => TableWorkbook::from_spreadsheet_bytes(&bytes, TableFormat::Xlsb),
-        Some("ods") => TableWorkbook::from_spreadsheet_bytes(&bytes, TableFormat::Ods),
-        Some("tsv" | "tab") => TableWorkbook::from_delimited_bytes(&bytes, Some(b'\t'), true),
-        _ => TableWorkbook::from_delimited_bytes(&bytes, None, true),
-    }
-    .map_err(|e| e.to_string())
+    let hint = u
+        .extension()
+        .or_else(|| {
+            let short = u.display_short();
+            if is_parquet_extension(&short) {
+                Some("parquet".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    TableWorkbook::load_bytes(&hint, &bytes).map_err(|e| e.to_string())
 }

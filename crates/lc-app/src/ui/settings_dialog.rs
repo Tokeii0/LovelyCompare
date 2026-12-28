@@ -7,10 +7,10 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
-use lc_ai::{ConnectionStatus, CredentialSource, resolve_credential};
+use lc_ai::{AiClient, ConnectionStatus, CredentialSource, ManualInvocation, resolve_credential};
 use lc_core::{
-    AiConfig, AppConfig, ComparisonMode, DiffAlgorithmKind, FileFormatRule, GrammarElementKind,
-    GrammarRule, Locale, SftpAuthKind, SftpProfile, ThemeId,
+    AiConfig, AiProviderPreset, AppConfig, ComparisonMode, DiffAlgorithmKind, FileFormatRule,
+    GrammarElementKind, GrammarRule, Locale, SftpAuthKind, SftpProfile, ThemeId,
 };
 use uuid::Uuid;
 
@@ -62,6 +62,10 @@ pub struct SettingsDialogState {
     pub ai_api_key: Entity<InputState>,
     pub show_api_key: bool,
     pub ai_test_state: AiConnectionCheckState,
+    pub local_models: Vec<String>,
+    pub local_models_loading: bool,
+    pub local_models_error: Option<String>,
+    pub local_models_generation: u64,
 
     // Custom Grammar regex inputs
     pub grammar_name: Entity<InputState>,
@@ -108,6 +112,10 @@ impl SettingsDialogState {
             ai_api_key,
             show_api_key: false,
             ai_test_state: AiConnectionCheckState::Idle,
+            local_models: Vec::new(),
+            local_models_loading: false,
+            local_models_error: None,
+            local_models_generation: 0,
             grammar_name,
             grammar_pattern,
             grammar_end_pattern,
@@ -134,6 +142,10 @@ impl SettingsDialogState {
         self.selected_format_ix = self.selected_format_ix.min(self.draft_rules.len().saturating_sub(1));
         self.show_api_key = false;
         self.ai_test_state = AiConnectionCheckState::Idle;
+        self.local_models.clear();
+        self.local_models_loading = false;
+        self.local_models_error = None;
+        self.local_models_generation += 1;
 
         let base_url = self.draft_config.ai.base_url.clone();
         let model = self.draft_config.ai.model.clone();
@@ -167,11 +179,53 @@ impl SettingsDialogState {
         self.draft_config = AppConfig::default();
         self.draft_rules = FileFormatRule::builtin_defaults();
         self.selected_format_ix = 0;
+        self.ai_test_state = AiConnectionCheckState::Idle;
+        self.local_models.clear();
+        self.local_models_loading = false;
+        self.local_models_error = None;
+        self.local_models_generation += 1;
         let base_url = self.draft_config.ai.base_url.clone();
         let model = self.draft_config.ai.model.clone();
         self.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
         self.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
         self.ai_api_key.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    /// Apply a one-click AI provider preset (`OpenAI Compatible`, `Ollama Local`, `LM Studio Local`),
+    /// updating `draft_config.ai` and synchronizing the live input boxes immediately.
+    pub fn apply_ai_preset(
+        &mut self,
+        preset: AiProviderPreset,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let prev = &self.draft_config.ai;
+        let mut next = match preset {
+            AiProviderPreset::OpenAiCompatible => {
+                let mut cfg = AiConfig::default();
+                cfg.api_key = prev.api_key.clone();
+                cfg
+            }
+            AiProviderPreset::OllamaLocal => AiConfig::ollama_default(),
+            AiProviderPreset::LmStudioLocal => AiConfig::lm_studio_default(),
+        };
+        next.enabled = prev.enabled;
+        next.max_context_chars = prev.max_context_chars;
+        next.timeout_secs = prev.timeout_secs;
+
+        let base_url = next.base_url.clone();
+        let model = next.model.clone();
+        let api_key = next.api_key.clone().unwrap_or_default();
+        self.draft_config.ai = next;
+        self.ai_test_state = AiConnectionCheckState::Idle;
+        self.local_models.clear();
+        self.local_models_loading = false;
+        self.local_models_error = None;
+        self.local_models_generation += 1;
+
+        self.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
+        self.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
+        self.ai_api_key.update(cx, |s, cx| s.set_value(api_key, window, cx));
     }
 
     /// Add a custom regex grammar rule to the selected `FileFormatRule`.
@@ -1102,8 +1156,20 @@ fn render_ai_tab<V: 'static>(
     on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
+    let raw_base_url = state.ai_base_url.read(cx).value().trim().to_string();
+    let raw_model = state.ai_model.read(cx).value().trim().to_string();
     let raw_key = state.ai_api_key.read(cx).value().to_string();
     let probe_cfg = AiConfig {
+        base_url: if raw_base_url.is_empty() {
+            state.draft_config.ai.base_url.clone()
+        } else {
+            raw_base_url
+        },
+        model: if raw_model.is_empty() {
+            state.draft_config.ai.model.clone()
+        } else {
+            raw_model.clone()
+        },
         api_key: if raw_key.trim().is_empty() {
             None
         } else {
@@ -1111,6 +1177,8 @@ fn render_ai_tab<V: 'static>(
         },
         ..state.draft_config.ai.clone()
     };
+    let is_local_offline = probe_cfg.is_local_offline();
+    let active_preset = probe_cfg.provider_preset;
 
     let (status_color, status_text) = match resolve_credential(&probe_cfg) {
         Ok((_, CredentialSource::Config)) => (
@@ -1131,17 +1199,50 @@ fn render_ai_tab<V: 'static>(
                 "Active: Fallback to OPENAI_API_KEY",
             ),
         ),
+        Err(_) if is_local_offline => (
+            colors.success,
+            i18n.pick(
+                "本地离线模式已就绪（API Key 为可选项）",
+                "Local offline mode ready (API Key optional)",
+            ),
+        ),
         Err(_) => (colors.warning, i18n.t("ai.not_configured")),
     };
 
+    let on_preset_click = on_action.clone();
+    let on_refresh_models = on_action.clone();
+    let on_pick_model = on_action.clone();
     let on_toggle_mask = on_action.clone();
     let on_test_conn = on_action;
     let is_testing = matches!(state.ai_test_state, AiConnectionCheckState::Testing);
+    let expected_models_gen = state.local_models_generation + 1;
+    let fetch_cfg = probe_cfg.clone();
+
+    let preset_button = |id: &'static str, preset: AiProviderPreset, icon: IconName, label: &'static str| {
+        let selected = active_preset == preset;
+        let dispatch = on_preset_click.clone();
+        let mut btn = Button::new(id)
+            .xsmall()
+            .icon(icon)
+            .label(label)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                dispatch(
+                    SettingsAction::Mutate(Box::new(move |st, window, cx| {
+                        st.apply_ai_preset(preset, window, cx);
+                    })),
+                    this,
+                    window,
+                    cx,
+                );
+            }));
+        btn = if selected { btn.primary() } else { btn.secondary() };
+        btn
+    };
 
     v_flex()
         .w_full()
         .min_w_0()
-        .gap(px(16.))
+        .gap(px(14.))
         // Privacy guarantee callout
         .child(
             h_flex()
@@ -1175,6 +1276,85 @@ fn render_ai_tab<V: 'static>(
                         ),
                 ),
         )
+        // One-click provider presets
+        .child(
+            v_flex()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_secondary)
+                        .child(i18n.pick("一键推理服务预设", "Provider Presets")),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(preset_button(
+                            "ai-preset-openai",
+                            AiProviderPreset::OpenAiCompatible,
+                            IconName::Globe,
+                            i18n.pick("OpenAI 兼容云端", "OpenAI Cloud"),
+                        ))
+                        .child(preset_button(
+                            "ai-preset-ollama",
+                            AiProviderPreset::OllamaLocal,
+                            IconName::Cpu,
+                            i18n.pick("Ollama 本地离线", "Ollama Local"),
+                        ))
+                        .child(preset_button(
+                            "ai-preset-lmstudio",
+                            AiProviderPreset::LmStudioLocal,
+                            IconName::Server,
+                            i18n.pick("LM Studio 本地离线", "LM Studio Local"),
+                        )),
+                )
+                .children(if is_local_offline {
+                    vec![
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .gap(px(8.))
+                            .rounded(px(6.))
+                            .bg(colors.add_bg)
+                            .border_1()
+                            .border_color(colors.add_gutter)
+                            .items_start()
+                            .child(icon_14(IconName::ShieldCheck, colors.success))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.add_fg)
+                                            .child(i18n.pick(
+                                                "100% 离线本地推理 · 零外发 (仅限 localhost)",
+                                                "100% Offline Local Inference · Zero Cloud (localhost only)",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.text_secondary)
+                                            .child(i18n.pick(
+                                                "API Key 为可选项（可留空），所有代码与差异仅在本机回环地址处理。",
+                                                "API Key is optional (may stay blank); all code & diff context stays on localhost.",
+                                            )),
+                                    ),
+                            )
+                            .into_any_element(),
+                    ]
+                } else {
+                    Vec::new()
+                }),
+        )
         // Base URL
         .child(
             v_flex()
@@ -1188,18 +1368,134 @@ fn render_ai_tab<V: 'static>(
                 )
                 .child(Input::new(&state.ai_base_url).small()),
         )
-        // Model
+        // Model + Local Model Refresh & Clickable Chips
         .child(
             v_flex()
                 .gap(px(6.))
                 .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.text_secondary)
+                                .child(i18n.t("ai.model")),
+                        )
+                        .child(
+                            Button::new("ai-refresh-local-models")
+                                .secondary()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .disabled(state.local_models_loading)
+                                .label(if state.local_models_loading {
+                                    i18n.pick("拉取本地模型中...", "Loading models...")
+                                } else {
+                                    i18n.pick("刷新本地模型", "Refresh Local Models")
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let dispatch_start = on_refresh_models.clone();
+                                    let dispatch_done = on_refresh_models.clone();
+                                    let cfg = fetch_cfg.clone();
+                                    dispatch_start(
+                                        SettingsAction::Mutate(Box::new(|st, _, _| {
+                                            st.local_models_loading = true;
+                                            st.local_models_error = None;
+                                            st.local_models_generation += 1;
+                                        })),
+                                        this,
+                                        window,
+                                        cx,
+                                    );
+                                    let bg = cx.background_executor().spawn(async move {
+                                        let client = AiClient::new(cfg);
+                                        client.list_local_models(ManualInvocation::ui_click(
+                                            "settings-list-local-models",
+                                        ))
+                                    });
+                                    cx.spawn_in(window, async move |this, cx| {
+                                        let outcome = bg.await;
+                                        let _ = this.update_in(cx, |view, window, cx| {
+                                            let res = outcome.map_err(|e| e.to_string());
+                                            dispatch_done(
+                                                SettingsAction::Mutate(Box::new(
+                                                    move |st, _, _| {
+                                                        if st.local_models_generation
+                                                            != expected_models_gen
+                                                        {
+                                                            return;
+                                                        }
+                                                        st.local_models_loading = false;
+                                                        match res {
+                                                            Ok(models) => {
+                                                                st.local_models = models;
+                                                                st.local_models_error = None;
+                                                            }
+                                                            Err(err) => {
+                                                                st.local_models_error = Some(err);
+                                                            }
+                                                        }
+                                                    },
+                                                )),
+                                                view,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        ),
+                )
+                .child(Input::new(&state.ai_model).small())
+                .children(if !state.local_models.is_empty() {
+                    vec![
+                        h_flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .children(state.local_models.iter().enumerate().map(|(ix, m)| {
+                                let is_active = raw_model == *m;
+                                let model_name = m.clone();
+                                let dispatch = on_pick_model.clone();
+                                let mut chip = Button::new(("ai-local-model-chip", ix))
+                                    .xsmall()
+                                    .label(m.clone())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let chosen = model_name.clone();
+                                        dispatch(
+                                            SettingsAction::Mutate(Box::new(
+                                                move |st, window, cx| {
+                                                    st.draft_config.ai.model = chosen.clone();
+                                                    st.ai_model.update(cx, |s, cx| {
+                                                        s.set_value(chosen.clone(), window, cx);
+                                                    });
+                                                },
+                                            )),
+                                            this,
+                                            window,
+                                            cx,
+                                        );
+                                    }));
+                                chip = if is_active {
+                                    chip.primary()
+                                } else {
+                                    chip.ghost()
+                                };
+                                chip
+                            }))
+                            .into_any_element(),
+                    ]
+                } else {
+                    Vec::new()
+                })
+                .children(state.local_models_error.as_ref().map(|err| {
                     div()
                         .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.text_secondary)
-                        .child(i18n.t("ai.model")),
-                )
-                .child(Input::new(&state.ai_model).small()),
+                        .text_color(colors.danger)
+                        .child(err.clone())
+                        .into_any_element()
+                })),
         )
         // API Key with masked preview & show/hide toggle
         .child(
@@ -1214,7 +1510,11 @@ fn render_ai_tab<V: 'static>(
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors.text_secondary)
-                                .child(i18n.t("ai.api_key")),
+                                .child(if is_local_offline {
+                                    i18n.pick("API Key (本地离线可选)", "API Key (Optional for Local)")
+                                } else {
+                                    i18n.t("ai.api_key")
+                                }),
                         )
                         .child(
                             Button::new("toggle-key-mask")

@@ -8,7 +8,22 @@ description = "Office document (PDF, DOCX, PPTX) structural & text comparison en
 
 [dependencies]
 lc-core = { workspace = true }
+lc-diff = { path = "../lc-diff" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
+
+# Pure-Rust OOXML (DOCX / PPTX) ZIP & XML parsing
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+roxmltree = "0.21"
+
+# Pure-Rust PDF parser & writer
+lopdf = "0.35"
+
+# Pure-Rust forensic cryptographic digests
+sha2 = "0.11"
+blake3 = "1"
+
+[dev-dependencies]
+tempfile = "3"

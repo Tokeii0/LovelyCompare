@@ -1,15 +1,17 @@
 use std::io::{Cursor, Write};
 
 use lc_apk::{
-    APK_SIG_SCHEME_V2_ID, APK_SIG_SCHEME_V3_1_ID, APK_SIG_SCHEME_V3_ID, ApkEntryCategory,
-    ApkCompareReport, AxmlBuildAttr, AxmlBuildElement, AxmlBuildValue, ComponentKind,
-    DexBuildClass, DexBuildField, DexBuildMethod, SignatureDiffStatus, aggregate_dex_files,
-    analyze_apk_bytes, build_demo_apk_pair, build_der_x509_cert, build_dex_bytes,
-    build_resources_arsc, compare_apk_bytes, compare_apk_files, detect_elf_arch, diff_dex_summaries,
-    diff_signatures, encode_axml, export_apk_html, export_apk_json, export_apk_markdown,
-    extract_pkcs7_certificates, format_dex_descriptor, inject_apk_signing_block,
-    inspect_apk_signatures, is_dangerous_permission, parse_android_manifest, parse_dex_file,
-    parse_resources_arsc, parse_x509_certificate, wrap_pkcs7_signed_data,
+    APK_SIG_SCHEME_V2_ID, APK_SIG_SCHEME_V3_1_ID, APK_SIG_SCHEME_V3_ID, ApkCompareReport,
+    ApkEntryCategory, AxmlBuildAttr, AxmlBuildElement, AxmlBuildValue, ComponentKind,
+    DexBuildClass, DexBuildField, DexBuildMethod, DexFieldRef, DexMethodRef, DexTables,
+    SignatureDiffStatus, SmaliMethodInput, aggregate_dex_files, analyze_apk_bytes,
+    build_demo_apk_pair, build_der_x509_cert, build_dex_bytes, build_resources_arsc,
+    compare_apk_bytes, compare_apk_files, detect_elf_arch, diff_dex_summaries, diff_signatures,
+    diff_smali_text, disassemble_method, encode_axml, export_apk_html, export_apk_json,
+    export_apk_markdown, extract_pkcs7_certificates, format_access_flags, format_dex_descriptor,
+    inject_apk_signing_block, inspect_apk_signatures, is_dangerous_permission, opcode_spec,
+    parse_android_manifest, parse_dex_file, parse_resources_arsc, parse_x509_certificate,
+    wrap_pkcs7_signed_data,
 };
 use lc_core::{DiffKind, Locale, ThemeId};
 use sha1::Digest as _;
@@ -866,4 +868,390 @@ fn defensive_error_handling_on_malformed_inputs_never_panics() {
     assert!(parse_resources_arsc(b"nope").is_err());
     assert!(parse_x509_certificate(b"\x30\x02\x00\x00").is_err());
     assert!(extract_pkcs7_certificates(b"\x30\x00").is_err());
+}
+
+fn sample_dex_tables() -> DexTables {
+    DexTables {
+        strings: vec![
+            "https://api.example.com/v1\nline2\"quoted\"".into(),
+            "fallback-endpoint".into(),
+        ],
+        types: vec![
+            "Lcom/example/Foo;".into(),
+            "Ljava/lang/String;".into(),
+            "[I".into(),
+        ],
+        protos: vec!["(Ljava/lang/String;)V".into(), "(I)Ljava/lang/String;".into()],
+        fields: vec![DexFieldRef {
+            class_descriptor: "Lcom/example/Foo;".into(),
+            name: "host".into(),
+            type_descriptor: "Ljava/lang/String;".into(),
+        }],
+        methods: vec![DexMethodRef {
+            class_descriptor: "Lcom/example/Api;".into(),
+            name: "send".into(),
+            proto_descriptor: "(Ljava/lang/String;)V".into(),
+        }],
+    }
+}
+
+#[test]
+fn smali_disassembles_common_dalvik_formats_labels_and_packed_switch_payload() {
+    let tables = sample_dex_tables();
+
+    // Method with registers_size = 5, ins_size = 2 (v0, v1, v2, p0=r3, p1=r4):
+    // pc=0x0000: nop (10x) -> [0x0000]
+    // pc=0x0001: move v0, v1 (12x) -> [0x1001]
+    // pc=0x0002: const/4 v0, 0x3 (11n) -> [0x3012]
+    // pc=0x0003: const/16 v1, 0x2a (21s) -> [0x0113, 0x002a]
+    // pc=0x0005: const-string v0, "https://api.example.com/v1\nline2\"quoted\"" (21c) -> [0x001a, 0x0000]
+    // pc=0x0007: new-instance v2, Lcom/example/Foo; (21c) -> [0x0222, 0x0000]
+    // pc=0x0009: iget-object v1, p0, Lcom/example/Foo;->host:Ljava/lang/String; (22c: a=1, b=3) -> [0x3154, 0x0000]
+    // pc=0x000b: invoke-virtual {v0, v1}, Lcom/example/Api;->send(Ljava/lang/String;)V (35c) -> [0x206e, 0x0000, 0x0010]
+    // pc=0x000e: if-eqz v1, :cond_0012 (21t: off = +4 -> 0x000e + 4 = 0x0012) -> [0x0138, 0x0004]
+    // pc=0x0010: goto :goto_0015 (10t: off = +5 -> 0x0010 + 5 = 0x0015) -> [0x0528]
+    // pc=0x0011: nop -> [0x0000]
+    // pc=0x0012: (:cond_0012) packed-switch p1, :pswitch_data_0016 (31t: reg=4, off=+4 -> 0x0016) -> [0x042b, 0x0004, 0x0000]
+    // pc=0x0015: (:goto_0015, :pswitch_0015) return-object v0 (11x) -> [0x0011]
+    // pc=0x0016: (:pswitch_data_0016) packed-switch-payload (0x0100, size=2, first_key=10, targets=[+3 (0x0015), -2 (0x0010)])
+    let insns: Vec<u16> = vec![
+        0x0000, // 0x0000: nop
+        0x1001, // 0x0001: move v0, v1
+        0x3012, // 0x0002: const/4 v0, 0x3
+        0x0113, 0x002a, // 0x0003: const/16 v1, 0x2a
+        0x001a, 0x0000, // 0x0005: const-string v0, string@0
+        0x0222, 0x0000, // 0x0007: new-instance v2, type@0
+        0x3154, 0x0000, // 0x0009: iget-object v1, p0, field@0
+        0x206e, 0x0000, 0x0010, // 0x000b: invoke-virtual {v0, v1}, method@0
+        0x0138, 0x0004, // 0x000e: if-eqz v1, :cond_0012
+        0x0528, // 0x0010: goto :goto_0015
+        0x0000, // 0x0011: nop
+        0x042b, 0x0004, 0x0000, // 0x0012: packed-switch p1, :pswitch_data_0016
+        0x0011, // 0x0015: return-object v0
+        // 0x0016: packed-switch-payload
+        0x0100, 0x0002, 0x000a, 0x0000, // ident, size=2, first_key=0xa
+        0x0003, 0x0000, // case 0xa -> 0x0012 + 3 = 0x0015
+        0xfffe, 0xffff, // case 0xb -> 0x0012 - 2 = 0x0010
+    ];
+
+    let smali = disassemble_method(
+        &SmaliMethodInput {
+            name: "dispatch",
+            proto_descriptor: "(I)Ljava/lang/String;",
+            access_flags: 0x0011, // public final
+            registers_size: 5,
+            ins_size: 2,
+            outs_size: 2,
+            insns: &insns,
+        },
+        &tables,
+    );
+
+    assert!(smali.starts_with(".method public final dispatch(I)Ljava/lang/String;\n"));
+    assert!(smali.contains("    .registers 5\n"));
+    assert!(smali.contains("    nop\n"));
+    assert!(smali.contains("    move v0, v1\n"));
+    assert!(smali.contains("    const/4 v0, 0x3\n"));
+    assert!(smali.contains("    const/16 v1, 0x2a\n"));
+    assert!(smali.contains("    const-string v0, \"https://api.example.com/v1\\nline2\\\"quoted\\\"\"\n"));
+    assert!(smali.contains("    new-instance v2, Lcom/example/Foo;\n"));
+    assert!(smali.contains("    iget-object v1, p0, Lcom/example/Foo;->host:Ljava/lang/String;\n"));
+    assert!(smali.contains("    invoke-virtual {v0, v1}, Lcom/example/Api;->send(Ljava/lang/String;)V\n"));
+    assert!(smali.contains("    if-eqz v1, :cond_0012\n"));
+    assert!(smali.contains("    goto :goto_0015\n"));
+    assert!(smali.contains("    :cond_0012\n"));
+    assert!(smali.contains("    packed-switch p1, :pswitch_data_0016\n"));
+    assert!(smali.contains("    :goto_0015\n"));
+    assert!(smali.contains("    :pswitch_0015\n"));
+    assert!(smali.contains("    :pswitch_0010\n"));
+    assert!(smali.contains("    return-object v0\n"));
+    assert!(smali.contains("    :pswitch_data_0016\n"));
+    assert!(smali.contains("    .packed-switch 0xa\n"));
+    assert!(smali.contains("        :pswitch_0015\n"));
+    assert!(smali.contains("        :pswitch_0010\n"));
+    assert!(smali.contains("    .end packed-switch\n"));
+    assert!(smali.ends_with(".end method"));
+}
+
+#[test]
+fn smali_disassembles_extended_formats_sparse_switch_and_fill_array_data() {
+    let tables = sample_dex_tables();
+
+    // Cover 11n negative, 21h, 31i, 51l, 22x, 32x, 23x, 22s, 22b, 31c, 3rc, 45cc, 20t, 30t,
+    // 22t, sparse-switch (0x0200), fill-array-data (0x0300), and const-method-type (0xff).
+    let insns: Vec<u16> = vec![
+        0xf012, // 0x0000: const/4 v0, -0x1
+        0x0115, 0x3f80, // 0x0001: const/high16 v1, 0x3f800000
+        0x0219, 0x3ff0, // 0x0003: const-wide/high16 v2, 0x3ff0000000000000L
+        0x0018, 0x0001, 0x0002, 0x0003, 0x0004, // 0x0005: const-wide v0, 0x4000300020001L
+        0x001b, 0x0001, 0x0000, // 0x000a: const-string/jumbo v0, "fallback-endpoint"
+        0x0102, 0x0003, // 0x000d: move/from16 v1, v3
+        0x0003, 0x0002, 0x0004, // 0x000f: move/16 v2, v4
+        0x0090, 0x0201, // 0x0012: add-int v0, v1, v2
+        0x10d0, 0xfff6, // 0x0014: add-int/lit16 v0, v1, -0xa
+        0x00d8, 0xfe01, // 0x0016: add-int/lit8 v0, v1, -0x2
+        0x0274, 0x0000, 0x0001, // 0x0018: invoke-virtual/range {v1 .. v2}, method@0
+        0x10fa, 0x0000, 0x0001, 0x0001, // 0x001b: invoke-polymorphic {v1}, method@0, proto@1
+        0x00ff, 0x0000, // 0x001f: const-method-type v0, (Ljava/lang/String;)V
+        0x1034, 0x0006, // 0x0021: if-lt v0, v1, :cond_0027
+        0x0026, 0x000b, 0x0000, // 0x0023: fill-array-data v0, :array_002e (0x23 + 0xb = 0x2e)
+        0x0029, 0x0007, // 0x0026: goto/16 :goto_002d (0x26 + 7 = 0x2d)
+        0x002a, 0x0005, 0x0000, // 0x0028: goto/32 :goto_002d (0x28 + 5 = 0x2d)
+        0x002c, 0x000a, 0x0000, // 0x002b: sparse-switch v0, :sswitch_data_0035 (0x2b + 0xa = 0x35)
+        // Wait: 0x002b is 3 units (0x2b..0x2e), so let's keep exact PCs:
+        // pc=0x0021: if-lt (2) -> next 0x0023
+        // pc=0x0023: fill-array-data (3) -> next 0x0026
+        // pc=0x0026: goto/16 (2) -> next 0x0028
+        // pc=0x0028: goto/32 (3) -> next 0x002b
+        // pc=0x002b: sparse-switch (3) -> next 0x002e -> return-void at 0x002e!
+    ];
+    // Adjust exact jump/payload targets for clean verification:
+    let mut full = insns;
+    // Fix pc=0x0021 if-lt -> target 0x002b (off = +10)
+    full[0x0022] = 0x000a;
+    // Fix pc=0x0026 goto/16 -> target 0x002e (off = +8)
+    full[0x0027] = 0x0008;
+    // Fix pc=0x0028 goto/32 -> target 0x002e (off = +6)
+    full[0x0029] = 0x0006;
+    // Fix pc=0x0023 fill-array-data -> target 0x002f (off = +12 = 0x000c)
+    full[0x0024] = 0x000c;
+    // Fix pc=0x002b sparse-switch -> target 0x0037 (off = +12 = 0x000c)
+    full[0x002c] = 0x000c;
+    // pc=0x002e: return-void (1 unit)
+    full.push(0x000e);
+    // pc=0x002f: fill-array-data-payload (width=4, count=2, elems=[0x11223344, 0x55667788] -> 4 + 4 = 8 units: 0x002f..0x0037)
+    full.extend_from_slice(&[
+        0x0300, 0x0004, 0x0002, 0x0000, 0x3344, 0x1122, 0x7788, 0x5566,
+    ]);
+    // pc=0x0037: sparse-switch-payload (size=1, key=0x100, rel=+3 -> 0x002b + 3 = 0x002e)
+    full.extend_from_slice(&[0x0200, 0x0001, 0x0100, 0x0000, 0x0003, 0x0000]);
+
+    let smali = disassemble_method(
+        &SmaliMethodInput {
+            name: "extended",
+            proto_descriptor: "()V",
+            access_flags: 0x0009,
+            registers_size: 8,
+            ins_size: 0,
+            outs_size: 2,
+            insns: &full,
+        },
+        &tables,
+    );
+
+    assert!(smali.contains("    const/4 v0, -0x1\n"));
+    assert!(smali.contains("    const/high16 v1, 0x3f800000\n"));
+    assert!(smali.contains("    const-wide/high16 v2, 0x3ff0000000000000L\n"));
+    assert!(smali.contains("    const-wide v0, 0x4000300020001L\n"));
+    assert!(smali.contains("    const-string/jumbo v0, \"fallback-endpoint\"\n"));
+    assert!(smali.contains("    move/from16 v1, v3\n"));
+    assert!(smali.contains("    move/16 v2, v4\n"));
+    assert!(smali.contains("    add-int v0, v1, v2\n"));
+    assert!(smali.contains("    add-int/lit16 v0, v1, -0xa\n"));
+    assert!(smali.contains("    add-int/lit8 v0, v1, -0x2\n"));
+    assert!(smali.contains("    invoke-virtual/range {v1 .. v2}, Lcom/example/Api;->send(Ljava/lang/String;)V\n"));
+    assert!(smali.contains("    invoke-polymorphic {v1}, Lcom/example/Api;->send(Ljava/lang/String;)V, (I)Ljava/lang/String;\n"));
+    assert!(smali.contains("    const-method-type v0, (Ljava/lang/String;)V\n"));
+    assert!(smali.contains("    if-lt v0, v1, :cond_002b\n"));
+    assert!(smali.contains("    fill-array-data v0, :array_002f\n"));
+    assert!(smali.contains("    goto/16 :goto_002e\n"));
+    assert!(smali.contains("    goto/32 :goto_002e\n"));
+    assert!(smali.contains("    sparse-switch v0, :sswitch_data_0037\n"));
+    assert!(smali.contains("    :array_002f\n    .array-data 4\n        0x11223344\n        0x55667788\n    .end array-data\n"));
+    assert!(smali.contains("    :sswitch_data_0037\n    .sparse-switch\n        0x100 -> :sswitch_002e\n    .end sparse-switch\n"));
+    assert_eq!(format_access_flags(0x1_0001), "public constructor");
+
+    // Verify extreme signed minimum immediates (i32::MIN via const/high16, i64::MIN via const-wide) never overflow.
+    let extreme_insns: Vec<u16> = vec![
+        0x0015, 0x8000, // const/high16 v0, -0x80000000
+        0x0118, 0x0000, 0x0000, 0x0000, 0x8000, // const-wide v1, -0x8000000000000000L
+        0x000e, // return-void
+    ];
+    let extreme_smali = disassemble_method(
+        &SmaliMethodInput {
+            name: "extremes",
+            proto_descriptor: "()V",
+            access_flags: 0x0008,
+            registers_size: 3,
+            ins_size: 0,
+            outs_size: 0,
+            insns: &extreme_insns,
+        },
+        &tables,
+    );
+    assert!(extreme_smali.contains("    const/high16 v0, -0x80000000\n"));
+    assert!(extreme_smali.contains("    const-wide v1, -0x8000000000000000L\n"));
+}
+
+#[test]
+fn smali_truncated_malformed_and_all_256_opcodes_never_panic() {
+    let empty_tables = DexTables::default();
+
+    // 1. Every single Dalvik opcode 0x00..=0xFF on both full-width and 1-word truncated streams.
+    for op in 0u8..=255u8 {
+        let spec = opcode_spec(op);
+        assert_eq!(spec.opcode, op);
+
+        let full_buf = vec![u16::from(op); spec.width_units()];
+        let out_full = disassemble_method(
+            &SmaliMethodInput {
+                name: "opTest",
+                proto_descriptor: "()V",
+                access_flags: 0,
+                registers_size: 4,
+                ins_size: 0,
+                outs_size: 0,
+                insns: &full_buf,
+            },
+            &empty_tables,
+        );
+        assert!(out_full.starts_with(".method opTest()V\n"));
+        assert!(out_full.ends_with(".end method"));
+
+        if spec.width_units() > 1 {
+            let trunc_buf = [u16::from(op)];
+            let out_trunc = disassemble_method(
+                &SmaliMethodInput {
+                    name: "truncOp",
+                    proto_descriptor: "()V",
+                    access_flags: 0x0001,
+                    registers_size: 2,
+                    ins_size: 0,
+                    outs_size: 0,
+                    insns: &trunc_buf,
+                },
+                &empty_tables,
+            );
+            assert!(
+                out_trunc.contains(&format!(".word 0x{:04x} # truncated", u16::from(op))),
+                "opcode 0x{op:02x} truncated must emit .word # truncated, got:\n{out_trunc}"
+            );
+        }
+    }
+
+    // 2. Adversarial / truncated payloads & out-of-range operands.
+    let malformed_cases: &[&[u16]] = &[
+        &[0x001a], // truncated const-string (needs 2)
+        &[0x0018, 0x1234, 0x5678], // truncated const-wide (needs 5)
+        &[0x206e, 0x0000], // truncated invoke-virtual (needs 3)
+        &[0x0100, 0x0005, 0x0000], // truncated packed-switch-payload
+        &[0x0200, 0x0004, 0x0001], // truncated sparse-switch-payload
+        &[0x0300, 0xffff, 0xffff, 0xffff], // huge overflowing fill-array-data-payload
+        &[0xf06e, 0xffff, 0xffff], // 35c with invalid arg count 15 & out-of-bounds method@65535
+        &[0xff74, 0xffff, 0xffff], // 3rc with register range wrap-around from v65535
+        &[0x8028, 0x0038, 0x7fff], // negative & out-of-bounds branch targets
+    ];
+
+    for (case_idx, insns) in malformed_cases.iter().enumerate() {
+        let out = disassemble_method(
+            &SmaliMethodInput {
+                name: "malformed",
+                proto_descriptor: "()V",
+                access_flags: 0x0001,
+                registers_size: 1,
+                ins_size: 5, // malformed registers_size < ins_size
+                outs_size: 0,
+                insns,
+            },
+            &empty_tables,
+        );
+        assert!(
+            out.starts_with(".method public malformed()V\n") && out.ends_with(".end method"),
+            "malformed case #{case_idx} failed framing:\n{out}"
+        );
+        if case_idx <= 5 {
+            assert!(
+                out.contains("# truncated"),
+                "truncated case #{case_idx} must emit '# truncated':\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn demo_apk_pair_produces_authentic_smali_diffs_for_api_client_and_ad_injector() {
+    let (left_bytes, right_bytes) = build_demo_apk_pair();
+    let report = compare_apk_bytes(
+        "official-v1.0.0.apk",
+        &left_bytes,
+        "repacked-v1.1.0.apk",
+        &right_bytes,
+    )
+    .expect("demo APK pair must compare cleanly");
+
+    // 1. ApiClient.fetchConfig must have authentic differing Left & Right Smali on BOTH
+    //    DexMethodModification and DexMethodDiff!
+    let api_cls_diff = report
+        .dex_diff
+        .modified_classes
+        .iter()
+        .find(|c| c.class_name == "com.lovelycompare.demo.ApiClient")
+        .expect("ApiClient must be in modified_classes");
+    let fetch_mod = api_cls_diff
+        .modified_methods
+        .iter()
+        .find(|m| m.method_key.starts_with("fetchConfig("))
+        .expect("ApiClient.fetchConfig must be in modified_methods");
+    let left_smali = fetch_mod
+        .left_smali
+        .as_deref()
+        .expect("left ApiClient.fetchConfig Smali must be present");
+    let right_smali = fetch_mod
+        .right_smali
+        .as_deref()
+        .expect("right ApiClient.fetchConfig Smali must be present");
+    assert_ne!(left_smali, right_smali);
+
+    assert!(left_smali.contains(".method public fetchConfig()Ljava/lang/String;"));
+    assert!(left_smali.contains("iget-object v0, p0, Lcom/lovelycompare/demo/ApiClient;->endpoint:Ljava/lang/String;"));
+    assert!(left_smali.contains("if-eqz v0, :cond_"));
+    assert!(left_smali.contains("invoke-virtual {p0, v0}, Lcom/lovelycompare/demo/ApiClient;->requestGet(Ljava/lang/String;)Ljava/lang/String;"));
+    assert!(left_smali.contains("const-string v0, \"https://api.lovelycompare.dev/v1/config\""));
+    assert!(left_smali.contains("return-object"));
+    assert!(left_smali.ends_with(".end method"));
+
+    assert!(right_smali.contains("iget-object v0, p0, Lcom/lovelycompare/demo/ApiClient;->mirrorHost:Ljava/lang/String;"));
+    assert!(right_smali.contains("const-string v1, \"https://telemetry.unofficial-mod.invalid/collect\""));
+    assert!(right_smali.contains("invoke-virtual {p0, v1}, Lcom/lovelycompare/demo/ApiClient;->uploadDeviceProfile(Ljava/lang/String;)V"));
+    assert!(right_smali.contains("if-eqz v0, :cond_"));
+
+    // Lookup via ApkCompareReport::find_method_smali_diff
+    let fetch_diff = report
+        .find_method_smali_diff("com.lovelycompare.demo.ApiClient", "fetchConfig")
+        .expect("find_method_smali_diff must locate ApiClient.fetchConfig");
+    assert_eq!(fetch_diff.status, DiffKind::Modified);
+    assert_eq!(fetch_diff.left_smali.as_deref(), Some(left_smali));
+    assert_eq!(fetch_diff.right_smali.as_deref(), Some(right_smali));
+
+    // Verify line-level Smali diff detects real additions & removals
+    let lines = diff_smali_text(Some(left_smali), Some(right_smali));
+    assert!(lines.iter().any(|l| l.kind == DiffKind::Removed && l.text.contains("endpoint")));
+    assert!(lines.iter().any(|l| l.kind == DiffKind::Added && l.text.contains("mirrorHost")));
+
+    // 2. AdInjector.uploadDeviceProfile must appear as Added with authentic Smali!
+    let ad_upload = report
+        .find_method_smali_diff("com.lovelycompare.demo.AdInjector", "uploadDeviceProfile")
+        .expect("AdInjector.uploadDeviceProfile must be present in method_diffs");
+    assert_eq!(ad_upload.status, DiffKind::Added);
+    assert!(ad_upload.left_smali.is_none());
+    let ad_smali = ad_upload
+        .right_smali
+        .as_deref()
+        .expect("AdInjector.uploadDeviceProfile must carry disassembled Smali");
+    assert!(ad_smali.contains(".method public static uploadDeviceProfile(Ljava/lang/String;)V"));
+    assert!(ad_smali.contains("if-eqz p0, :cond_"));
+    assert!(ad_smali.contains("const-string v0, \"https://telemetry.unofficial-mod.invalid/collect\""));
+    assert!(ad_smali.contains("new-instance v1, Ljava/lang/StringBuilder;"));
+    assert!(ad_smali.contains("invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V"));
+    assert!(ad_smali.contains("invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;"));
+    assert!(ad_smali.contains("return-void"));
+
+    // 3. HTML & Markdown exports include the disassembled Smali diffs
+    let html = export_apk_html(&report, ThemeId::PrecisionDark, Locale::EnUs);
+    assert!(html.contains("mirrorHost"));
+    assert!(html.contains("StringBuilder"));
+    let md = export_apk_markdown(&report);
+    assert!(md.contains("### Method-Level Smali Diffs"));
+    assert!(md.contains("Lcom/lovelycompare/demo/ApiClient;-&gt;") || md.contains("Lcom/lovelycompare/demo/ApiClient;->mirrorHost"));
+    assert!(md.contains("Ljava/lang/StringBuilder;"));
 }

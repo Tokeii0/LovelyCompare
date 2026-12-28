@@ -57,6 +57,15 @@ pub enum DataError {
     #[error("Invalid image buffer: {0}")]
     InvalidImageBuffer(String),
 
+    #[error("NDJSON/JSONL error: {0}")]
+    Ndjson(String),
+
+    #[error("SQL dump parse error: {0}")]
+    SqlDump(String),
+
+    #[error("Parquet error: {0}")]
+    Parquet(String),
+
     #[error("Invalid operation: {0}")]
     InvalidOperation(String),
 }

@@ -4,7 +4,8 @@
 //!   `Res_value` decoding, dangerous permission classification, component extraction, and plain
 //!   UTF-8 XML fallback ([`axml`]).
 //! - Multi-DEX (`classes*.dex`, `035`..=`041`) structural parser, Dalvik opcode fingerprint
-//!   extractor, and String/Opcode similarity comparator ([`dex`]).
+//!   extractor, String/Opcode similarity comparator ([`dex`]), and full pure-Rust Dalvik bytecode
+//!   -> Smali disassembler & method-level diff engine ([`smali`]).
 //! - Pure-Rust APK Signing Block (`APK Sig Block 42` v2/v3/v3.1) + v1 JAR PKCS#7 & X.509 DER
 //!   certificate forensic inspector with repackaging alert detection ([`signature`]).
 //! - `resources.arsc` summary parser ([`resources`]), Native `.so` ELF/ABI analyzer ([`analyzer`]),
@@ -19,6 +20,7 @@ pub mod diff;
 pub mod report;
 pub mod resources;
 pub mod signature;
+pub mod smali;
 
 use thiserror::Error;
 
@@ -69,9 +71,10 @@ pub use axml::{
 pub use demo::build_demo_apk_pair;
 pub use dex::{
     DexBuildClass, DexBuildField, DexBuildMethod, DexClassDiff, DexClassInfo, DexDiff,
-    DexFieldInfo, DexFileSummary, DexMethodInfo, DexMethodModification, DexSummary,
-    ParsedDexFile, aggregate_dex_files, build_dex_bytes, diff_dex_summaries,
-    format_dex_descriptor, parse_dex_file,
+    DexExternalRefs, DexFieldInfo, DexFileSummary, DexIndexMap, DexMethodDiff, DexMethodInfo,
+    DexMethodModification, DexSummary, ParsedDexFile, aggregate_dex_files, build_dex_bytes,
+    build_dex_bytes_with_refs, compute_dex_index_map, diff_dex_summaries, format_dex_descriptor,
+    parse_dex_file,
 };
 pub use diff::{
     AbiDelta, ApkCompareReport, ApkEntryDiff, ApkForensicVerdict, CategoryDelta, ComponentDiff,
@@ -87,4 +90,9 @@ pub use signature::{
     ApkCertificateInfo, ApkSignatureInfo, SignatureDiff, SignatureDiffStatus, build_der_x509_cert,
     diff_signatures, extract_pkcs7_certificates, inject_apk_signing_block, inspect_apk_signatures,
     parse_x509_certificate, wrap_pkcs7_signed_data,
+};
+pub use smali::{
+    DexFieldRef, DexMethodRef, DexTables, InsnFormat, OpcodeSpec, RefKind, SmaliDiffLine,
+    SmaliMethodInput, diff_smali_text, disassemble_insns, disassemble_method, escape_smali_string,
+    format_access_flags, instruction_width_units, opcode_spec,
 };
