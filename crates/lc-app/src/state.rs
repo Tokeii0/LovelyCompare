@@ -136,12 +136,14 @@ pub struct ToastMessage {
     pub text: String,
 }
 
-/// Semantic symbol entry shown in the Left Dock AST Outline panel (populated by Wave 3B `text_diff_view`).
+/// Semantic symbol entry shown in the Left Dock AST Outline panel (populated by `TextDiffView`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AstOutlineItem {
     pub name: String,
     pub kind_label: String,
     pub line: usize,
+    pub left_line: Option<usize>,
+    pub right_line: Option<usize>,
     pub diff_kind: DiffKind,
 }
 
@@ -161,6 +163,7 @@ pub struct FocusedLineDetail {
 /// Per-session live metrics displayed in the crisp 24px Status Bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStatusInfo {
+    pub badge: Option<String>,
     pub encoding: String,
     pub eol: String,
     pub diff_count: usize,
@@ -175,6 +178,7 @@ pub struct SessionStatusInfo {
 impl Default for SessionStatusInfo {
     fn default() -> Self {
         Self {
+            badge: None,
             encoding: "UTF-8".into(),
             eol: "LF".into(),
             diff_count: 0,
@@ -221,6 +225,8 @@ pub struct Wave3bViewHooks {
 #[derive(Debug, Clone)]
 pub struct SessionTab {
     pub id: TabId,
+    /// Stable UUID linking this tab to its GPUI view entity (`ViewEvent::UpdateStatus`, etc.).
+    pub uuid: Uuid,
     pub kind: TabKind,
     pub title: String,
     pub dirty: bool,
@@ -236,6 +242,7 @@ impl SessionTab {
     pub fn home(id: TabId, title: impl Into<String>) -> Self {
         Self {
             id,
+            uuid: Uuid::new_v4(),
             kind: TabKind::Home,
             title: title.into(),
             dirty: false,
@@ -251,6 +258,7 @@ impl SessionTab {
     pub fn new_session(id: TabId, kind: TabKind, title: impl Into<String>, profile: SessionProfile) -> Self {
         Self {
             id,
+            uuid: Uuid::new_v4(),
             kind,
             title: title.into(),
             dirty: false,
@@ -463,6 +471,14 @@ impl WorkspaceState {
     pub fn active_tab_mut(&mut self) -> &mut SessionTab {
         let idx = self.active_tab_index();
         &mut self.tabs[idx]
+    }
+
+    pub fn tab_by_uuid(&self, uuid: Uuid) -> Option<&SessionTab> {
+        self.tabs.iter().find(|t| t.uuid == uuid)
+    }
+
+    pub fn tab_by_uuid_mut(&mut self, uuid: Uuid) -> Option<&mut SessionTab> {
+        self.tabs.iter_mut().find(|t| t.uuid == uuid)
     }
 
     fn alloc_tab_id(&mut self) -> TabId {

@@ -25,5 +25,6 @@ gpui-kit.workspace = true
 lc-ai.workspace = true
 lc-core.workspace = true
 lc-data.workspace = true
+lc-diff.workspace = true
 lc-vfs.workspace = true
 uuid.workspace = true

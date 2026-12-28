@@ -1,17 +1,17 @@
 //! Modular GPUI Kit 1.1 desktop UI components for LovelyCompare.
 
 pub mod command_palette;
+pub mod folder_view;
+pub mod git_dialog;
+pub mod hex_view;
 pub mod home_view;
+pub mod image_view;
+pub mod merge_view;
 pub mod settings_dialog;
 pub mod shell;
-pub mod views_placeholder;
-
-// Wave 3B drop-in view module hooks:
-// Replace each re-export below with `pub mod <name>;` once its Wave 3B implementation lands.
-pub use views_placeholder::{
-    ViewSlotContext, folder_view, git_dialog, hex_view, image_view, merge_view, table_view,
-    text_diff_view,
-};
+pub mod table_view;
+pub mod text_diff_view;
+pub mod view_bridge;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex};

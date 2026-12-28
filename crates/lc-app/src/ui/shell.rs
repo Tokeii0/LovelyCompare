@@ -10,6 +10,8 @@
 //! - Crisp 24px Status Bar (`tabular-nums` stats, encoding/EOL, theme/locale, GPUI Kit 1.1 backend).
 //! - Floating `Ctrl+K` Command Palette, Tabbed Settings Modal, and subtle Toast banner.
 
+use std::collections::{HashMap, HashSet};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,10 +21,11 @@ use gpui_kit::component::{Disableable as _, Sizable as _, TitleBar, h_flex, v_fl
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_ai::{
-    AiClient, CredentialSource, DiffSummaryRequest, ManualInvocation, RiskSeverity,
-    resolve_credential,
+    AiClient, CredentialSource, DiffSummaryRequest, ManualInvocation, MergeAdviceRequest,
+    RiskSeverity, resolve_credential,
 };
-use lc_core::{DiffKind, ThemeId};
+use lc_core::{DiffKind, SessionProfile, ThemeId};
+use uuid::Uuid;
 
 use crate::i18n::I18n;
 use crate::state::{
@@ -31,11 +34,18 @@ use crate::state::{
 };
 use crate::theme::{DiffThemeColors, apply_theme};
 use crate::ui::command_palette::{CommandPaletteState, render_command_palette};
+use crate::ui::folder_view::FolderView;
+use crate::ui::git_dialog::GitPanelView;
+use crate::ui::hex_view::HexView;
 use crate::ui::home_view::{HomeInputs, render_home_view};
+use crate::ui::image_view::ImageView;
+use crate::ui::merge_view::MergeView;
 use crate::ui::settings_dialog::{
     AiConnectionCheckState, SettingsAction, SettingsDialogState, render_settings_dialog,
 };
-use crate::ui::views_placeholder::{ViewSlotContext, git_dialog, render_session_slot};
+use crate::ui::table_view::TableView;
+use crate::ui::text_diff_view::TextDiffView;
+use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{brand_mark, hairline_h, hairline_v, icon_14, keycap, status_dot};
 
 actions!(
@@ -81,6 +91,41 @@ pub fn bind_shell_keys(cx: &mut App) {
     ]);
 }
 
+/// Polymorphic live GPUI entity backing an open non-Home session tab.
+#[derive(Clone)]
+pub enum SessionViewEntity {
+    TextDiff(Entity<TextDiffView>),
+    Merge(Entity<MergeView>),
+    Folder(Entity<FolderView>),
+    Table(Entity<TableView>),
+    Hex(Entity<HexView>),
+    Image(Entity<ImageView>),
+}
+
+impl SessionViewEntity {
+    fn sync_runtime(&self, rt: ViewRuntimeContext, cx: &mut App) {
+        match self {
+            Self::TextDiff(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Merge(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Folder(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Table(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Hex(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Image(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+        }
+    }
+
+    fn into_any_element(&self) -> AnyElement {
+        match self {
+            Self::TextDiff(e) => e.clone().into_any_element(),
+            Self::Merge(e) => e.clone().into_any_element(),
+            Self::Folder(e) => e.clone().into_any_element(),
+            Self::Table(e) => e.clone().into_any_element(),
+            Self::Hex(e) => e.clone().into_any_element(),
+            Self::Image(e) => e.clone().into_any_element(),
+        }
+    }
+}
+
 /// Root desktop shell entity rendered inside GPUI Kit's `Root`.
 pub struct LovelyCompareShell {
     pub workspace: WorkspaceState,
@@ -89,6 +134,9 @@ pub struct LovelyCompareShell {
     pub home_inputs: HomeInputs,
     pub command_palette: CommandPaletteState,
     pub settings_dialog: SettingsDialogState,
+    pub git_panel: Entity<GitPanelView>,
+    pub view_entities: HashMap<Uuid, SessionViewEntity>,
+    view_subscriptions: HashMap<Uuid, Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -100,6 +148,16 @@ impl LovelyCompareShell {
         let home_inputs = HomeInputs::new(window, cx);
         let command_palette = CommandPaletteState::new(workspace.locale(), window, cx);
         let settings_dialog = SettingsDialogState::new(window, cx);
+
+        let rt = ViewRuntimeContext::from_workspace(&workspace, colors);
+        let git_panel = cx.new(|cx| GitPanelView::new(rt, window, cx));
+        let git_sub = cx.subscribe_in(
+            &git_panel,
+            window,
+            |this, _, event: &ViewEvent, window, cx| {
+                this.handle_view_event(event.clone(), window, cx);
+            },
+        );
 
         // Live-filter Command Palette on every keystroke and execute on Enter.
         let palette_sub = cx.subscribe_in(
@@ -129,8 +187,252 @@ impl LovelyCompareShell {
             home_inputs,
             command_palette,
             settings_dialog,
-            _subscriptions: vec![palette_sub],
+            git_panel,
+            view_entities: HashMap::new(),
+            view_subscriptions: HashMap::new(),
+            _subscriptions: vec![palette_sub, git_sub],
         }
+    }
+
+    pub fn runtime_context(&self) -> ViewRuntimeContext {
+        ViewRuntimeContext::from_workspace(&self.workspace, self.colors)
+    }
+
+    /// Instantiate the backing GPUI entity and subscribe to `ViewEvent` for a non-Home tab.
+    fn ensure_view_entity_for_active_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.workspace.active_tab();
+        if tab.kind == TabKind::Home || self.view_entities.contains_key(&tab.uuid) {
+            return;
+        }
+        let tab_uuid = tab.uuid;
+        let kind = tab.kind;
+        let profile = tab.profile.clone();
+        let rt = self.runtime_context();
+
+        let (entity, sub) = match kind {
+            TabKind::TextCompare => {
+                let e = cx.new(|cx| TextDiffView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::TextDiff(e), s)
+            }
+            TabKind::TextMerge => {
+                let e = cx.new(|cx| MergeView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Merge(e), s)
+            }
+            TabKind::FolderCompare | TabKind::FolderSync => {
+                let e = cx.new(|cx| FolderView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Folder(e), s)
+            }
+            TabKind::TableCompare | TabKind::StructuredCompare => {
+                let e = cx.new(|cx| TableView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Table(e), s)
+            }
+            TabKind::HexCompare => {
+                let e = cx.new(|cx| HexView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Hex(e), s)
+            }
+            TabKind::ImageCompare => {
+                let e = cx.new(|cx| ImageView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Image(e), s)
+            }
+            TabKind::Home => return,
+        };
+
+        self.view_entities.insert(tab_uuid, entity);
+        self.view_subscriptions.insert(tab_uuid, sub);
+    }
+
+    fn prune_closed_view_entities(&mut self) {
+        let open_uuids: HashSet<Uuid> = self.workspace.tabs.iter().map(|t| t.uuid).collect();
+        self.view_entities.retain(|uuid, _| open_uuids.contains(uuid));
+        self.view_subscriptions
+            .retain(|uuid, _| open_uuids.contains(uuid));
+    }
+
+    fn sync_all_views_runtime(&mut self, cx: &mut Context<Self>) {
+        let rt = self.runtime_context();
+        self.git_panel.update(cx, |v, cx| v.sync_runtime(rt.clone(), cx));
+        for view in self.view_entities.values() {
+            view.sync_runtime(rt.clone(), cx);
+        }
+    }
+
+    /// Central handler routing [`ViewEvent`] emitted by any session view or `GitPanelView`.
+    pub fn handle_view_event(
+        &mut self,
+        event: ViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ViewEvent::OpenCompare {
+                kind,
+                left,
+                right,
+                base,
+                output,
+                title,
+            } => {
+                let profile = SessionProfile {
+                    kind: kind.to_session_kind(),
+                    left,
+                    right,
+                    base,
+                    output,
+                    rules: self.workspace.config.default_rules.clone(),
+                    sync: self.workspace.config.default_sync.clone(),
+                    ..SessionProfile::default()
+                };
+                self.workspace.open_profile(title, profile);
+                self.ensure_view_entity_for_active_tab(window, cx);
+            }
+            ViewEvent::UpdateStatus {
+                tab_id,
+                badge,
+                summary,
+                encoding_eol,
+                dirty,
+            } => {
+                if let Some(tab) = self.workspace.tab_by_uuid_mut(tab_id) {
+                    tab.dirty = dirty;
+                    tab.status.badge = badge;
+                    tab.status.summary_note = if summary.trim().is_empty() {
+                        None
+                    } else {
+                        Some(summary)
+                    };
+                    if let Some(enc_eol) = encoding_eol {
+                        let mut parts = enc_eol.split_whitespace();
+                        if let Some(enc) = parts.next() {
+                            tab.status.encoding = enc.to_string();
+                        }
+                        if let Some(eol) = parts.next() {
+                            tab.status.eol = eol.to_string();
+                        }
+                    }
+                }
+            }
+            ViewEvent::UpdateAstOutline { tab_id, items } => {
+                if let Some(tab) = self.workspace.tab_by_uuid_mut(tab_id) {
+                    tab.ast_outline = items;
+                }
+            }
+            ViewEvent::UpdateLineDetail(detail) => {
+                self.workspace.active_tab_mut().focused_line = detail;
+            }
+            ViewEvent::UpdateAiContext { label, diff_text } => {
+                let tab = self.workspace.active_tab_mut();
+                tab.ai.selected_diff_snippet = Some(diff_text);
+                if let Some((_, ext)) = label.rsplit_once('.') {
+                    if !ext.is_empty() && !ext.contains('/') && !ext.contains('\\') {
+                        tab.ai.selected_language = Some(ext.to_ascii_lowercase());
+                    }
+                }
+            }
+            ViewEvent::RequestAiMergeAdvice {
+                tab_id,
+                conflict_id,
+                left,
+                base,
+                right,
+            } => {
+                self.trigger_manual_ai_merge_advice(tab_id, conflict_id, left, base, right, cx);
+            }
+            ViewEvent::LogOperation(message) => {
+                self.workspace.push_log(LogLevel::Info, message);
+            }
+            ViewEvent::Toast { is_error, message } => {
+                let level = if is_error {
+                    LogLevel::Error
+                } else {
+                    LogLevel::Info
+                };
+                self.workspace.show_toast(level, message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn trigger_manual_ai_merge_advice(
+        &mut self,
+        tab_id: Uuid,
+        conflict_id: usize,
+        left: String,
+        base: String,
+        right: String,
+        cx: &mut Context<Self>,
+    ) {
+        let i18n = self.i18n();
+        let ai_cfg = self.workspace.config.ai.clone();
+        if let Err(err) = resolve_credential(&ai_cfg) {
+            self.workspace.show_toast(LogLevel::Warning, err.to_string());
+            return;
+        }
+
+        let base_opt = if base.trim().is_empty() { None } else { Some(base) };
+        let req = MergeAdviceRequest::new(left, base_opt, right, self.workspace.locale());
+        let invocation = ManualInvocation::ui_click("merge.ai_suggest");
+        self.workspace.push_log(
+            LogLevel::Info,
+            format!(
+                "{} (#{conflict_id})...",
+                i18n.pick("正在请求 AI 三路冲突建议", "Requesting manual AI merge advice")
+            ),
+        );
+
+        let bg = cx.background_executor().spawn(async move {
+            let client = AiClient::new(ai_cfg);
+            client.suggest_merge(invocation, &req)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                let i18n = shell.i18n();
+                match outcome {
+                    Ok(advice) => {
+                        if let Some(SessionViewEntity::Merge(mv)) = shell.view_entities.get(&tab_id) {
+                            let merged = advice.merged_code.clone();
+                            mv.update(cx, |v, cx| v.apply_ai_suggestion(conflict_id, merged, cx));
+                        }
+                        shell.workspace.show_toast(
+                            LogLevel::Success,
+                            format!(
+                                "{} (#{conflict_id}): {}",
+                                i18n.pick("AI 已生成合并建议", "AI merge suggestion ready"),
+                                advice.explanation
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        shell.workspace.show_toast(LogLevel::Error, err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn i18n(&self) -> I18n {
@@ -148,19 +450,21 @@ impl LovelyCompareShell {
         match cmd {
             ShellCommand::NewSession(kind) => {
                 self.workspace.open_new_session(kind);
+                self.ensure_view_entity_for_active_tab(window, cx);
                 let title = self.workspace.active_tab().title.clone();
                 self.workspace
                     .push_log(LogLevel::Info, format!("{}: {title}", i18n.t("session.new_session")));
             }
             ShellCommand::OpenProfile { title, profile } => {
                 self.workspace.open_profile(title, profile);
+                self.ensure_view_entity_for_active_tab(window, cx);
             }
             ShellCommand::OpenQuickCompare {
                 left,
                 right,
                 explicit_kind,
             } => match self.workspace.open_quick_compare(&left, &right, explicit_kind) {
-                Ok(_) => {}
+                Ok(_) => self.ensure_view_entity_for_active_tab(window, cx),
                 Err(err) => self.workspace.show_toast(LogLevel::Warning, err),
             },
             ShellCommand::OpenSavedSession(id) => {
@@ -173,6 +477,7 @@ impl LovelyCompareShell {
                 {
                     self.workspace
                         .open_profile(Some(saved.name), saved.profile);
+                    self.ensure_view_entity_for_active_tab(window, cx);
                 }
             }
             ShellCommand::DeleteSavedSession(id) => {
@@ -200,6 +505,7 @@ impl LovelyCompareShell {
                         ..lc_core::SessionProfile::default()
                     };
                     self.workspace.open_profile(None, profile);
+                    self.ensure_view_entity_for_active_tab(window, cx);
                 }
             }
             ShellCommand::SaveActiveSession => match self.workspace.save_active_session() {
@@ -211,16 +517,20 @@ impl LovelyCompareShell {
             },
             ShellCommand::SelectTab(ix) => {
                 self.workspace.select_tab_index(ix);
+                self.ensure_view_entity_for_active_tab(window, cx);
             }
             ShellCommand::CloseTab(id) => {
                 self.workspace.close_tab(id);
+                self.prune_closed_view_entities();
             }
             ShellCommand::CloseActiveTab => {
                 let id = self.workspace.active_tab_id;
                 self.workspace.close_tab(id);
+                self.prune_closed_view_entities();
             }
             ShellCommand::CloseOtherTabs(id) => {
                 self.workspace.close_other_tabs(id);
+                self.prune_closed_view_entities();
             }
             ShellCommand::ReorderTabs { from, to } => {
                 self.workspace.reorder_tabs(from, to);
@@ -234,10 +544,10 @@ impl LovelyCompareShell {
             }
             ShellCommand::ToggleLocale => {
                 let next = self.workspace.locale().toggle();
-                self.apply_locale_change(next);
+                self.apply_locale_change(next, cx);
             }
             ShellCommand::SetLocale(locale) => {
-                self.apply_locale_change(locale);
+                self.apply_locale_change(locale, cx);
             }
             ShellCommand::ToggleLeftDock => {
                 self.workspace.left_dock_open = !self.workspace.left_dock_open;
@@ -258,6 +568,7 @@ impl LovelyCompareShell {
             ShellCommand::ToggleMinimap => {
                 self.workspace.config.show_minimap = !self.workspace.config.show_minimap;
                 let _ = self.workspace.persist_config();
+                self.sync_all_views_runtime(cx);
             }
             ShellCommand::ToggleLineDetailStrip => {
                 self.workspace.config.show_line_detail_strip =
@@ -265,11 +576,13 @@ impl LovelyCompareShell {
                 self.workspace.bottom_dock_open = self.workspace.config.show_line_detail_strip;
                 self.workspace.bottom_dock_tab = BottomDockTab::LineDetail;
                 let _ = self.workspace.persist_config();
+                self.sync_all_views_runtime(cx);
             }
             ShellCommand::ToggleBezierRibbons => {
                 self.workspace.config.show_bezier_ribbons =
                     !self.workspace.config.show_bezier_ribbons;
                 let _ = self.workspace.persist_config();
+                self.sync_all_views_runtime(cx);
             }
             ShellCommand::OpenCommandPalette => {
                 self.settings_dialog.close();
@@ -467,6 +780,7 @@ impl LovelyCompareShell {
         self.workspace.config.theme = theme_id;
         self.colors = apply_theme(theme_id, cx);
         let _ = self.workspace.persist_config();
+        self.sync_all_views_runtime(cx);
         let label = theme_id.display_name(self.workspace.locale());
         self.workspace.push_log(
             LogLevel::Info,
@@ -474,10 +788,11 @@ impl LovelyCompareShell {
         );
     }
 
-    fn apply_locale_change(&mut self, locale: lc_core::Locale) {
+    fn apply_locale_change(&mut self, locale: lc_core::Locale, cx: &mut Context<Self>) {
         self.workspace.config.locale = locale;
         self.workspace.refresh_localized_tab_titles();
         let _ = self.workspace.persist_config();
+        self.sync_all_views_runtime(cx);
         self.workspace.push_log(
             LogLevel::Info,
             format!("{}: {}", self.i18n().t("shell.language"), locale.native_name()),
@@ -554,6 +869,7 @@ impl LovelyCompareShell {
                 self.workspace.format_rules = self.settings_dialog.draft_rules.clone();
                 self.workspace.refresh_localized_tab_titles();
                 self.colors = apply_theme(new_theme, cx);
+                self.sync_all_views_runtime(cx);
                 let i18n = I18n::new(new_locale);
                 match self.workspace.persist_config() {
                     Ok(()) => {
@@ -825,14 +1141,8 @@ impl LovelyCompareShell {
 
         let content: AnyElement = match active_tab {
             LeftDockTab::Sessions => self.render_left_sessions_list(cx).into_any_element(),
-            LeftDockTab::Git => git_dialog::render_left_dock_git_panel(
-                &c,
-                i18n,
-                |cmd, this: &mut Self, window, cx| this.dispatch_command(cmd, window, cx),
-                cx,
-            )
-            .into_any_element(),
-            LeftDockTab::Outline => self.render_left_ast_outline().into_any_element(),
+            LeftDockTab::Git => self.git_panel.clone().into_any_element(),
+            LeftDockTab::Outline => self.render_left_ast_outline(cx).into_any_element(),
         };
 
         v_flex()
@@ -1023,9 +1333,10 @@ impl LovelyCompareShell {
             )
     }
 
-    fn render_left_ast_outline(&self) -> impl IntoElement {
+    fn render_left_ast_outline(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.colors;
         let i18n = self.i18n();
+        let active_uuid = self.workspace.active_tab().uuid;
         let outline = &self.workspace.active_tab().ast_outline;
 
         v_flex().p(px(10.)).gap(px(4.)).children(if outline.is_empty() {
@@ -1064,6 +1375,8 @@ impl LovelyCompareShell {
                         DiffKind::Conflict => c.conflict_border,
                         DiffKind::Unchanged => c.text_muted,
                     };
+                    let jump_left = sym.left_line.or(Some(sym.line));
+                    let jump_right = sym.right_line;
                     h_flex()
                         .id(("ast-sym", ix))
                         .h(px(28.))
@@ -1073,6 +1386,14 @@ impl LovelyCompareShell {
                         .items_center()
                         .justify_between()
                         .hover(|s| s.bg(c.surface_hover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(SessionViewEntity::TextDiff(tv)) =
+                                this.view_entities.get(&active_uuid)
+                            {
+                                tv.update(cx, |v, cx| v.jump_to_line(jump_left, jump_right, cx));
+                            }
+                        }))
                         .child(
                             h_flex()
                                 .gap(px(6.))
@@ -1654,6 +1975,18 @@ impl LovelyCompareShell {
                                 )
                             }),
                     )
+                    .when_some(st.badge.clone(), |el, badge| {
+                        el.child(
+                            div()
+                                .px(px(6.))
+                                .rounded(px(3.))
+                                .bg(c.surface_panel)
+                                .border_1()
+                                .border_color(c.border_default)
+                                .text_color(c.accent)
+                                .child(badge),
+                        )
+                    })
                     .when_some(st.summary_note.clone(), |el, note| {
                         el.child(div().text_color(c.text_secondary).child(note))
                     }),
@@ -1846,16 +2179,10 @@ impl Render for LovelyCompareShell {
                 cx,
             )
             .into_any_element()
+        } else if let Some(view) = self.view_entities.get(&active_tab.uuid) {
+            view.into_any_element()
         } else {
-            render_session_slot(
-                ViewSlotContext {
-                    tab: active_tab,
-                    colors: &c,
-                    i18n,
-                },
-                |cmd, this: &mut Self, window, cx| this.dispatch_command(cmd, window, cx),
-                cx,
-            )
+            div().size_full().bg(c.surface_editor).into_any_element()
         };
 
         let key_ctx = if self.command_palette.is_open {
