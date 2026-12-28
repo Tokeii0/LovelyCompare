@@ -15,9 +15,13 @@ use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use lc_ai::{
+    AiClient, CredentialSource, DiffSummaryRequest, ManualInvocation, RiskSeverity,
+    resolve_credential,
+};
 use lc_core::{DiffKind, ThemeId};
 
 use crate::i18n::I18n;
@@ -28,8 +32,10 @@ use crate::state::{
 use crate::theme::{DiffThemeColors, apply_theme};
 use crate::ui::command_palette::{CommandPaletteState, render_command_palette};
 use crate::ui::home_view::{HomeInputs, render_home_view};
-use crate::ui::settings_dialog::{SettingsAction, SettingsDialogState, render_settings_dialog};
-use crate::ui::views_placeholder::{git_dialog, render_session_slot};
+use crate::ui::settings_dialog::{
+    AiConnectionCheckState, SettingsAction, SettingsDialogState, render_settings_dialog,
+};
+use crate::ui::views_placeholder::{ViewSlotContext, git_dialog, render_session_slot};
 use crate::ui::{brand_mark, hairline_h, hairline_v, icon_14, keycap, status_dot};
 
 actions!(
@@ -293,18 +299,18 @@ impl LovelyCompareShell {
             ShellCommand::TriggerAiSummary => {
                 self.workspace.bottom_dock_open = true;
                 self.workspace.bottom_dock_tab = BottomDockTab::AiAssistant;
-                if self.workspace.config.ai.resolve_api_key().is_none() {
-                    self.workspace
-                        .show_toast(LogLevel::Warning, i18n.t("ai.not_configured"));
-                } else {
-                    self.workspace.show_toast(
-                        LogLevel::Info,
-                        i18n.pick(
-                            "AI 客户端已就绪，请在对比视图中选中差异块触发分析",
-                            "AI client configured; select a diff hunk to request manual analysis",
-                        ),
-                    );
-                }
+                self.trigger_manual_ai_summary(cx);
+            }
+            ShellCommand::PreviewAiPayload => {
+                self.workspace.bottom_dock_open = true;
+                self.workspace.bottom_dock_tab = BottomDockTab::AiAssistant;
+                self.build_local_ai_preview();
+            }
+            ShellCommand::ClearAiPanel => {
+                let ai = &mut self.workspace.active_tab_mut().ai;
+                ai.summary = None;
+                ai.preview = None;
+                ai.error = None;
             }
             ShellCommand::ClearOperationLog => {
                 self.workspace.logs.clear();
@@ -314,6 +320,147 @@ impl LovelyCompareShell {
             }
         }
         cx.notify();
+    }
+
+    fn build_active_ai_request(&self) -> Result<DiffSummaryRequest, String> {
+        let i18n = self.i18n();
+        let tab = self.workspace.active_tab();
+        let snippet = tab.effective_ai_diff_snippet().ok_or_else(|| {
+            i18n.pick(
+                "当前标签页暂无可分析的差异片段，请先打开对比会话或选中差异块",
+                "No diff snippet available in the active tab; open a comparison or select a hunk first",
+            )
+            .to_string()
+        })?;
+
+        let mut req = DiffSummaryRequest::new(snippet, self.workspace.locale());
+        if let Some(left) = &tab.profile.left {
+            req = req.with_file_path(left.display_short());
+        }
+        if let Some(lang) = tab.ai.selected_language.clone().or_else(|| {
+            tab.profile.left.as_ref().and_then(|u| u.extension())
+        }) {
+            req = req.with_language(lang);
+        }
+        Ok(req)
+    }
+
+    /// Build a strictly local-only redacted payload preview (`AiClient::preview_diff_summary`).
+    /// Never opens a network socket.
+    fn build_local_ai_preview(&mut self) {
+        let i18n = self.i18n();
+        let req = match self.build_active_ai_request() {
+            Ok(req) => req,
+            Err(msg) => {
+                self.workspace.active_tab_mut().ai.error = Some(msg.clone());
+                self.workspace.show_toast(LogLevel::Warning, msg);
+                return;
+            }
+        };
+
+        let client = AiClient::new(self.workspace.config.ai.clone());
+        match client.preview_diff_summary(&req) {
+            Ok(preview) => {
+                let redactions = preview.redaction_count;
+                let bytes = preview.payload_bytes;
+                let tab = self.workspace.active_tab_mut();
+                tab.ai.preview = Some(preview);
+                tab.ai.error = None;
+                self.workspace.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "{} ({bytes} B, {redactions} {})",
+                        i18n.pick("已生成本地脱敏预览（未外发网络）", "Built local redacted preview (0 network)"),
+                        i18n.pick("处敏感信息已脱敏", "secrets redacted"),
+                    ),
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.workspace.active_tab_mut().ai.error = Some(msg.clone());
+                self.workspace.show_toast(LogLevel::Warning, msg);
+            }
+        }
+    }
+
+    /// Manually trigger remote AI diff summarization on a background thread.
+    /// Consumes a fresh one-shot `ManualInvocation` proof token per click.
+    fn trigger_manual_ai_summary(&mut self, cx: &mut Context<Self>) {
+        let i18n = self.i18n();
+        let req = match self.build_active_ai_request() {
+            Ok(req) => req,
+            Err(msg) => {
+                self.workspace.active_tab_mut().ai.error = Some(msg.clone());
+                self.workspace.show_toast(LogLevel::Warning, msg);
+                return;
+            }
+        };
+
+        let ai_cfg = self.workspace.config.ai.clone();
+        if let Err(err) = resolve_credential(&ai_cfg) {
+            let msg = err.to_string();
+            self.workspace.active_tab_mut().ai.error = Some(msg.clone());
+            self.workspace.show_toast(LogLevel::Warning, msg);
+            return;
+        }
+
+        let target_tab_id = self.workspace.active_tab_id;
+        {
+            let ai = &mut self.workspace.active_tab_mut().ai;
+            ai.loading = true;
+            ai.error = None;
+        }
+        self.workspace.push_log(
+            LogLevel::Info,
+            i18n.pick(
+                "已手动发起 AI 差异摘要分析...",
+                "Manually started AI diff summary request...",
+            ),
+        );
+
+        let invocation = ManualInvocation::ui_click("ai.summarize_diff");
+        let bg = cx.background_executor().spawn(async move {
+            let client = AiClient::new(ai_cfg);
+            client.summarize_diff(invocation, &req)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                let i18n = shell.i18n();
+                if let Some(tab) = shell
+                    .workspace
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == target_tab_id)
+                {
+                    tab.ai.loading = false;
+                    match outcome {
+                        Ok(summary) => {
+                            let model = summary.model.clone();
+                            let redactions = summary.redaction_count;
+                            tab.ai.summary = Some(summary);
+                            tab.ai.error = None;
+                            shell.workspace.push_log(
+                                LogLevel::Success,
+                                format!(
+                                    "{} ({model}, {redactions} {})",
+                                    i18n.pick("AI 差异摘要已生成", "AI diff summary ready"),
+                                    i18n.pick("处敏感信息已脱敏", "secrets redacted"),
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            tab.ai.error = Some(msg.clone());
+                            shell.workspace.show_toast(LogLevel::Error, msg);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_theme_change(&mut self, theme_id: ThemeId, cx: &mut Context<Self>) {
@@ -350,6 +497,51 @@ impl LovelyCompareShell {
             }
             SettingsAction::ResetDefaults => {
                 self.settings_dialog.reset_defaults(window, cx);
+            }
+            SettingsAction::TestAiConnection => {
+                self.settings_dialog.sync_inputs_to_draft(cx);
+                let ai_cfg = self.settings_dialog.draft_config.ai.clone();
+                self.settings_dialog.ai_test_state = AiConnectionCheckState::Testing;
+                let invocation = ManualInvocation::ui_click("settings.ai.test_connection");
+                let bg = cx.background_executor().spawn(async move {
+                    let client = AiClient::new(ai_cfg);
+                    client.test_connection(invocation)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = bg.await;
+                    let _ = this.update(cx, |shell, cx| {
+                        let i18n = shell.i18n();
+                        match result {
+                            Ok(status) => {
+                                shell.workspace.push_log(
+                                    LogLevel::Success,
+                                    format!(
+                                        "{}: {} ({} ms)",
+                                        i18n.pick("AI 连接测试成功", "AI connection test passed"),
+                                        status.model,
+                                        status.latency_ms
+                                    ),
+                                );
+                                shell.settings_dialog.ai_test_state =
+                                    AiConnectionCheckState::Success(status);
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                shell.workspace.push_log(
+                                    LogLevel::Error,
+                                    format!(
+                                        "{}: {msg}",
+                                        i18n.pick("AI 连接测试失败", "AI connection test failed")
+                                    ),
+                                );
+                                shell.settings_dialog.ai_test_state =
+                                    AiConnectionCheckState::Failed(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             SettingsAction::Mutate(f) => {
                 f(&mut self.settings_dialog, window, cx);
@@ -1011,67 +1203,273 @@ impl LovelyCompareShell {
     fn render_bottom_ai_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.colors;
         let i18n = self.i18n();
-        let has_key = self.workspace.config.ai.resolve_api_key().is_some();
-        let response = self.workspace.active_tab().ai_response.clone();
+        let cred = resolve_credential(&self.workspace.config.ai);
+        let (cred_dot, cred_label) = match cred {
+            Ok((_, CredentialSource::Config)) => (c.success, i18n.pick("设置密钥 · 手动触发", "Settings key · Manual")),
+            Ok((_, CredentialSource::EnvLovelyCompare)) => (c.success, "LOVELYCOMPARE_AI_KEY · Manual"),
+            Ok((_, CredentialSource::EnvOpenAi)) => (c.success, "OPENAI_API_KEY · Manual"),
+            Err(_) => (c.warning, i18n.pick("未配置密钥", "Key not configured")),
+        };
 
-        v_flex()
-            .p(px(12.))
-            .gap(px(10.))
-            .child(
+        let ai_state = &self.workspace.active_tab().ai;
+        let loading = ai_state.loading;
+        let has_output = ai_state.summary.is_some() || ai_state.preview.is_some() || ai_state.error.is_some();
+
+        let mut content = v_flex().p(px(12.)).gap(px(10.)).child(
+            // Header toolbar with manual triggers only
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(status_dot(cred_dot))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_primary)
+                                .child(self.workspace.config.ai.model.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c.text_muted)
+                                .child(cred_label),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .when(has_output, |row| {
+                            row.child(
+                                Button::new("ai-dock-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(i18n.pick("清空", "Clear"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_command(ShellCommand::ClearAiPanel, window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("ai-dock-config")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::KeyRound)
+                                .label(i18n.t("settings.ai"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(ShellCommand::OpenSettings, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("ai-dock-preview")
+                                .secondary()
+                                .xsmall()
+                                .icon(IconName::ShieldCheck)
+                                .label(i18n.pick("预览脱敏请求体", "Preview Redacted Payload"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(
+                                        ShellCommand::PreviewAiPayload,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("ai-dock-trigger")
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::Sparkles)
+                                .disabled(loading)
+                                .label(if loading {
+                                    i18n.t("ai.loading")
+                                } else {
+                                    i18n.pick("生成当前差异摘要", "Summarize Current Diff")
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(
+                                        ShellCommand::TriggerAiSummary,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        );
+
+        // Error banner
+        if let Some(err) = &ai_state.error {
+            content = content.child(
                 h_flex()
-                    .items_center()
-                    .justify_between()
+                    .px(px(10.))
+                    .py(px(8.))
                     .gap(px(8.))
+                    .rounded(px(6.))
+                    .bg(c.del_bg)
+                    .border_1()
+                    .border_color(c.del_gutter)
+                    .items_start()
+                    .child(status_dot(c.danger))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(c.del_fg)
+                            .child(err.clone()),
+                    ),
+            );
+        }
+
+        // Structured DiffSummaryResponse view
+        if let Some(summary) = &ai_state.summary {
+            let mut card = v_flex()
+                .p(px(10.))
+                .gap(px(8.))
+                .rounded(px(6.))
+                .bg(c.surface_editor)
+                .border_1()
+                .border_color(c.border_default)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c.text_primary)
+                        .child(summary.overview.clone()),
+                );
+
+            if !summary.semantic_highlights.is_empty() {
+                card = card.child(
+                    v_flex()
+                        .gap(px(4.))
+                        .children(summary.semantic_highlights.iter().map(|h| {
+                            h_flex()
+                                .gap(px(6.))
+                                .items_start()
+                                .child(div().pt(px(5.)).child(status_dot(c.accent)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(c.text_secondary)
+                                        .child(h.clone()),
+                                )
+                        })),
+                );
+            }
+
+            if !summary.risk_callouts.is_empty() {
+                card = card.child(
+                    v_flex()
+                        .gap(px(4.))
+                        .children(summary.risk_callouts.iter().map(|risk| {
+                            let (sev_color, sev_label) = match risk.severity {
+                                RiskSeverity::High => (c.danger, i18n.pick("高风险", "High")),
+                                RiskSeverity::Medium => (c.warning, i18n.pick("中风险", "Medium")),
+                                RiskSeverity::Low => (c.info, i18n.pick("提示", "Low")),
+                            };
+                            h_flex()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .gap(px(8.))
+                                .rounded(px(4.))
+                                .bg(c.surface_panel)
+                                .border_l_2()
+                                .border_color(sev_color)
+                                .items_start()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(sev_color)
+                                        .flex_shrink_0()
+                                        .child(sev_label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(c.text_primary)
+                                        .child(format!("{}: {}", risk.title, risk.detail)),
+                                )
+                        })),
+                );
+            }
+
+            let usage_str = summary
+                .usage
+                .map(|u| format!(" · {} tok", u.total_tokens))
+                .unwrap_or_default();
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(c.text_muted)
+                    .child(format!(
+                        "{}{} · {} {}",
+                        summary.model,
+                        usage_str,
+                        summary.redaction_count,
+                        i18n.pick("处本地脱敏", "local redactions")
+                    )),
+            );
+
+            content = content.child(card);
+        }
+
+        // Local-only redacted AiPayloadPreview inspection block
+        if let Some(preview) = &ai_state.preview {
+            content = content.child(
+                v_flex()
+                    .p(px(10.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .bg(c.surface_editor)
+                    .border_1()
+                    .border_color(c.border_default)
                     .child(
                         h_flex()
-                            .gap(px(8.))
                             .items_center()
-                            .child(status_dot(if has_key { c.success } else { c.warning }))
+                            .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(c.text_secondary)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_primary)
                                     .child(format!(
-                                        "{} ({})",
-                                        self.workspace.config.ai.model,
-                                        if has_key {
-                                            i18n.pick("手动触发就绪", "Manual-trigger ready")
-                                        } else {
-                                            i18n.pick("未配置密钥", "Key not configured")
-                                        }
+                                        "{} ({} / {} B · {} {})",
+                                        i18n.pick("本地脱敏请求预览（未发送）", "Local Redacted Preview (Not Sent)"),
+                                        preview.payload_bytes,
+                                        preview.max_context_bytes,
+                                        preview.redaction_count,
+                                        i18n.pick("处已脱敏", "redacted")
                                     )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_muted)
+                                    .child(preview.endpoint.clone()),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("ai-dock-config")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::KeyRound)
-                                    .label(i18n.t("settings.ai"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dispatch_command(ShellCommand::OpenSettings, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("ai-dock-trigger")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::Sparkles)
-                                    .label(i18n.t("ai.summarize_diff"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dispatch_command(
-                                            ShellCommand::TriggerAiSummary,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
+                        div()
+                            .p(px(8.))
+                            .rounded(px(4.))
+                            .bg(c.surface_panel)
+                            .text_xs()
+                            .text_color(c.text_secondary)
+                            .child(preview.user_prompt.clone()),
                     ),
-            )
-            .child(
+            );
+        }
+
+        // Default calm privacy notice when idle
+        if !loading && !has_output {
+            content = content.child(
                 div()
                     .p(px(10.))
                     .rounded(px(6.))
@@ -1080,10 +1478,11 @@ impl LovelyCompareShell {
                     .border_color(c.border_default)
                     .text_xs()
                     .text_color(c.text_secondary)
-                    .child(
-                        response.unwrap_or_else(|| i18n.t("ai.manual_only_notice").to_string()),
-                    ),
-            )
+                    .child(i18n.t("ai.manual_only_notice")),
+            );
+        }
+
+        content
     }
 
     /// Scheme B classic feature: stacked character-level line alignment strip.
@@ -1449,9 +1848,11 @@ impl Render for LovelyCompareShell {
             .into_any_element()
         } else {
             render_session_slot(
-                active_tab,
-                &c,
-                i18n,
+                ViewSlotContext {
+                    tab: active_tab,
+                    colors: &c,
+                    i18n,
+                },
                 |cmd, this: &mut Self, window, cx| this.dispatch_command(cmd, window, cx),
                 cx,
             )

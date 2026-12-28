@@ -6,10 +6,13 @@
 
 use chrono::Local;
 use gpui_kit::assets::IconName;
+use lc_ai::{AiPayloadPreview, DiffSummaryResponse};
 use lc_core::{
     AppConfig, ConfigStore, DiffKind, FileFormatRule, Locale, RecentEntry, SavedSession,
     SessionKind, SessionProfile, ThemeId, VfsUri,
 };
+use lc_data::{DataInspectorValues, ImageCompareResult, StructuredDiffResult, TableDiffResult};
+use lc_vfs::{FolderCompareResult, GitRepoSummary, SyncPlan};
 use uuid::Uuid;
 
 /// Stable identifier for an open workspace tab.
@@ -185,6 +188,35 @@ impl Default for SessionStatusInfo {
     }
 }
 
+/// Manual-trigger-only AI panel state scoped to a single session tab.
+#[derive(Debug, Clone, Default)]
+pub struct AiPanelState {
+    /// True while a user-initiated background AI request is in flight.
+    pub loading: bool,
+    /// Active selected diff excerpt supplied by the comparison view (sent only on manual click).
+    pub selected_diff_snippet: Option<String>,
+    /// Optional language hint for the selected diff snippet (e.g. `"rust"`, `"toml"`).
+    pub selected_language: Option<String>,
+    /// Structured summary returned by `lc_ai::AiClient::summarize_diff`.
+    pub summary: Option<DiffSummaryResponse>,
+    /// Local-only redacted payload preview returned by `lc_ai::AiClient::preview_diff_summary`.
+    pub preview: Option<AiPayloadPreview>,
+    /// Last error returned by local preview or remote AI call.
+    pub error: Option<String>,
+}
+
+/// Strongly typed engine payload hooks populated by Wave 3B views without changing shell wiring.
+#[derive(Debug, Clone, Default)]
+pub struct Wave3bViewHooks {
+    pub folder_compare: Option<FolderCompareResult>,
+    pub sync_plan: Option<SyncPlan>,
+    pub git_repo_summary: Option<GitRepoSummary>,
+    pub table_diff: Option<TableDiffResult>,
+    pub structured_diff: Option<StructuredDiffResult>,
+    pub hex_inspector: Option<DataInspectorValues>,
+    pub image_compare: Option<ImageCompareResult>,
+}
+
 /// Open session tab owned by [`WorkspaceState`].
 #[derive(Debug, Clone)]
 pub struct SessionTab {
@@ -196,7 +228,8 @@ pub struct SessionTab {
     pub status: SessionStatusInfo,
     pub ast_outline: Vec<AstOutlineItem>,
     pub focused_line: Option<FocusedLineDetail>,
-    pub ai_response: Option<String>,
+    pub ai: AiPanelState,
+    pub hooks: Wave3bViewHooks,
 }
 
 impl SessionTab {
@@ -210,7 +243,8 @@ impl SessionTab {
             status: SessionStatusInfo::default(),
             ast_outline: Vec::new(),
             focused_line: None,
-            ai_response: None,
+            ai: AiPanelState::default(),
+            hooks: Wave3bViewHooks::default(),
         }
     }
 
@@ -224,8 +258,53 @@ impl SessionTab {
             status: SessionStatusInfo::default(),
             ast_outline: Vec::new(),
             focused_line: None,
-            ai_response: None,
+            ai: AiPanelState::default(),
+            hooks: Wave3bViewHooks::default(),
         }
+    }
+
+    /// Build the best available diff snippet from the active selection or focused line for manual AI inspection.
+    pub fn effective_ai_diff_snippet(&self) -> Option<String> {
+        if let Some(snippet) = self
+            .ai
+            .selected_diff_snippet
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(snippet.to_string());
+        }
+        if let Some(line) = &self.focused_line {
+            let mut out = String::new();
+            if let Some(lno) = line.left_line {
+                out.push_str(&format!("--- L{lno}\n- {}\n", line.left_text));
+            }
+            if let Some(rno) = line.right_line {
+                out.push_str(&format!("+++ R{rno}\n+ {}\n", line.right_text));
+            }
+            if !out.trim().is_empty() {
+                return Some(out);
+            }
+        }
+        if self.profile.left.is_some() || self.profile.right.is_some() {
+            let left = self
+                .profile
+                .left
+                .as_ref()
+                .map(|u| u.display_short())
+                .unwrap_or_else(|| "<none>".into());
+            let right = self
+                .profile
+                .right
+                .as_ref()
+                .map(|u| u.display_short())
+                .unwrap_or_else(|| "<none>".into());
+            return Some(format!(
+                "--- {left}\n+++ {right}\n@@ session: {:?} | +{} -{} ~{} @@",
+                self.kind, self.status.added, self.status.removed, self.status.modified
+            ));
+        }
+        None
     }
 }
 
@@ -271,6 +350,8 @@ pub enum ShellCommand {
     CloseSettings,
     OpenGitQuickCompare,
     TriggerAiSummary,
+    PreviewAiPayload,
+    ClearAiPanel,
     ClearOperationLog,
     DismissToast,
 }
@@ -720,5 +801,21 @@ mod tests {
         assert_eq!(reloaded.recent_history.len(), 1);
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn effective_ai_snippet_integrates_with_lc_ai_local_redaction_preview() {
+        let mut ws = WorkspaceState::in_memory(AppConfig::default());
+        ws.open_new_session(TabKind::TextCompare);
+        ws.active_tab_mut().ai.selected_diff_snippet = Some(
+            "- let api_key = \"sk-proj-secretvalue1234567890\";\n+ let api_key = env!(\"KEY\");"
+                .into(),
+        );
+        let snippet = ws.active_tab().effective_ai_diff_snippet().unwrap();
+        let req = lc_ai::DiffSummaryRequest::new(snippet, Locale::ZhCn).with_language("rust");
+        let client = lc_ai::AiClient::new(ws.config.ai.clone());
+        let preview = client.preview_diff_summary(&req).unwrap();
+        assert!(preview.redaction_count >= 1);
+        assert!(!preview.user_prompt.contains("secretvalue1234567890"));
     }
 }

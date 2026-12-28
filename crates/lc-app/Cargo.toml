@@ -22,5 +22,8 @@ gpui-fast = ["gpui-kit/gpui-fast"]
 [dependencies]
 chrono.workspace = true
 gpui-kit.workspace = true
+lc-ai.workspace = true
 lc-core.workspace = true
+lc-data.workspace = true
+lc-vfs.workspace = true
 uuid.workspace = true

@@ -5,8 +5,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
+use lc_ai::{ConnectionStatus, CredentialSource, resolve_credential};
 use lc_core::{
     AiConfig, AppConfig, ComparisonMode, DiffAlgorithmKind, FileFormatRule, GrammarElementKind,
     GrammarRule, Locale, SftpAuthKind, SftpProfile, ThemeId,
@@ -37,6 +38,16 @@ pub enum SftpAuthChoice {
     Password,
 }
 
+/// Live status of the manual "Test Connection" button in AI BYOK settings.
+#[derive(Debug, Clone, Default)]
+pub enum AiConnectionCheckState {
+    #[default]
+    Idle,
+    Testing,
+    Success(ConnectionStatus),
+    Failed(String),
+}
+
 /// Persistent interactive state for the tabbed Settings modal.
 pub struct SettingsDialogState {
     pub is_open: bool,
@@ -50,6 +61,7 @@ pub struct SettingsDialogState {
     pub ai_model: Entity<InputState>,
     pub ai_api_key: Entity<InputState>,
     pub show_api_key: bool,
+    pub ai_test_state: AiConnectionCheckState,
 
     // Custom Grammar regex inputs
     pub grammar_name: Entity<InputState>,
@@ -95,6 +107,7 @@ impl SettingsDialogState {
             ai_model,
             ai_api_key,
             show_api_key: false,
+            ai_test_state: AiConnectionCheckState::Idle,
             grammar_name,
             grammar_pattern,
             grammar_end_pattern,
@@ -120,6 +133,7 @@ impl SettingsDialogState {
         }
         self.selected_format_ix = self.selected_format_ix.min(self.draft_rules.len().saturating_sub(1));
         self.show_api_key = false;
+        self.ai_test_state = AiConnectionCheckState::Idle;
 
         let base_url = self.draft_config.ai.base_url.clone();
         let model = self.draft_config.ai.model.clone();
@@ -300,6 +314,7 @@ pub enum SettingsAction {
     Close,
     Save,
     ResetDefaults,
+    TestAiConnection,
     Mutate(Box<dyn FnOnce(&mut SettingsDialogState, &mut Window, &mut App)>),
 }
 
@@ -1083,40 +1098,31 @@ fn render_ai_tab<V: 'static>(
         ..state.draft_config.ai.clone()
     };
 
-    let (status_color, status_text) = if !raw_key.trim().is_empty() {
-        (
+    let (status_color, status_text) = match resolve_credential(&probe_cfg) {
+        Ok((_, CredentialSource::Config)) => (
             colors.success,
             i18n.pick("已使用设置中的 API Key", "Active: API Key from Settings"),
-        )
-    } else if std::env::var(AiConfig::ENV_PRIMARY_KEY)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        (
+        ),
+        Ok((_, CredentialSource::EnvLovelyCompare)) => (
             colors.success,
             i18n.pick(
                 "已回退读取环境变量 LOVELYCOMPARE_AI_KEY",
                 "Active: Fallback to LOVELYCOMPARE_AI_KEY",
             ),
-        )
-    } else if std::env::var(AiConfig::ENV_FALLBACK_KEY)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        (
+        ),
+        Ok((_, CredentialSource::EnvOpenAi)) => (
             colors.success,
             i18n.pick(
                 "已回退读取环境变量 OPENAI_API_KEY",
                 "Active: Fallback to OPENAI_API_KEY",
             ),
-        )
-    } else {
-        (
-            colors.warning,
-            i18n.t("ai.not_configured"),
-        )
+        ),
+        Err(_) => (colors.warning, i18n.t("ai.not_configured")),
     };
-    let _ = probe_cfg.resolve_api_key();
+
+    let on_toggle_mask = on_action.clone();
+    let on_test_conn = on_action;
+    let is_testing = matches!(state.ai_test_state, AiConnectionCheckState::Testing);
 
     v_flex()
         .gap(px(16.))
@@ -1205,7 +1211,7 @@ fn render_ai_tab<V: 'static>(
                                     i18n.pick("编辑 / 显示明文", "Edit / Reveal")
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_action(
+                                    on_toggle_mask(
                                         SettingsAction::Mutate(Box::new(|st, _, _| {
                                             st.show_api_key = !st.show_api_key;
                                         })),
@@ -1249,24 +1255,148 @@ fn render_ai_tab<V: 'static>(
                         .child(i18n.t("ai.env_fallback_hint")),
                 ),
         )
-        // Live Key Resolution status
+        // Live Key Resolution + Manual Connection Test
         .child(
-            h_flex()
-                .px(px(10.))
-                .py(px(8.))
+            v_flex()
                 .gap(px(8.))
-                .rounded(px(6.))
-                .bg(colors.surface_editor)
-                .border_1()
-                .border_color(colors.border_default)
-                .items_center()
-                .child(status_dot(status_color))
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.text_secondary)
-                        .child(status_text),
-                ),
+                    h_flex()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .bg(colors.surface_editor)
+                        .border_1()
+                        .border_color(colors.border_default)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(status_dot(status_color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.text_secondary)
+                                        .child(status_text),
+                                ),
+                        )
+                        .child(
+                            Button::new("ai-test-connection")
+                                .secondary()
+                                .xsmall()
+                                .icon(IconName::Zap)
+                                .disabled(is_testing)
+                                .label(if is_testing {
+                                    i18n.pick("测试连接中...", "Testing...")
+                                } else {
+                                    i18n.pick("测试连接", "Test Connection")
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_test_conn(SettingsAction::TestAiConnection, this, window, cx);
+                                })),
+                        ),
+                )
+                .children(match &state.ai_test_state {
+                    AiConnectionCheckState::Idle => Vec::new(),
+                    AiConnectionCheckState::Testing => vec![
+                        h_flex()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .gap(px(8.))
+                            .rounded(px(6.))
+                            .bg(colors.surface_editor)
+                            .border_1()
+                            .border_color(colors.border_default)
+                            .items_center()
+                            .child(status_dot(colors.info))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.text_secondary)
+                                    .child(i18n.pick(
+                                        "正在后台向 OpenAI 兼容接口发起单次手动连通性测试...",
+                                        "Running manual background connection test...",
+                                    )),
+                            )
+                            .into_any_element(),
+                    ],
+                    AiConnectionCheckState::Success(st) => {
+                        let source_label = match st.credential_source {
+                            CredentialSource::Config => i18n.pick("设置密钥", "Config key"),
+                            CredentialSource::EnvLovelyCompare => "LOVELYCOMPARE_AI_KEY",
+                            CredentialSource::EnvOpenAi => "OPENAI_API_KEY",
+                        };
+                        vec![
+                            v_flex()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .gap(px(4.))
+                                .rounded(px(6.))
+                                .bg(colors.add_bg)
+                                .border_1()
+                                .border_color(colors.add_gutter)
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            h_flex()
+                                                .gap(px(6.))
+                                                .items_center()
+                                                .child(status_dot(colors.success))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.add_fg)
+                                                        .child(format!(
+                                                            "{} · {} · {} ms",
+                                                            i18n.pick("连接成功", "Connected"),
+                                                            st.model,
+                                                            st.latency_ms
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors.text_muted)
+                                                .child(source_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.text_secondary)
+                                        .child(format!("{} — {}", st.endpoint, st.message)),
+                                )
+                                .into_any_element(),
+                        ]
+                    }
+                    AiConnectionCheckState::Failed(err) => vec![
+                        h_flex()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .gap(px(8.))
+                            .rounded(px(6.))
+                            .bg(colors.del_bg)
+                            .border_1()
+                            .border_color(colors.del_gutter)
+                            .items_start()
+                            .child(status_dot(colors.danger))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(colors.del_fg)
+                                    .child(err.clone()),
+                            )
+                            .into_any_element(),
+                    ],
+                }),
         )
 }
 

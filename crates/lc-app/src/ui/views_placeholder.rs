@@ -13,32 +13,39 @@ use crate::state::{BottomDockTab, SessionTab, ShellCommand, TabKind};
 use crate::theme::DiffThemeColors;
 use crate::ui::{hairline_h, hairline_v, icon_16, status_dot};
 
+/// Typed context handed to every Wave 3B session view module (`folder_view`, `text_diff_view`,
+/// `merge_view`, `table_view`, `hex_view`, `image_view`, `git_dialog`).
+#[derive(Clone, Copy)]
+pub struct ViewSlotContext<'a> {
+    pub tab: &'a SessionTab,
+    pub colors: &'a DiffThemeColors,
+    pub i18n: I18n,
+}
+
 /// Dispatch the active non-Home session tab to its dedicated view slot.
 pub fn render_session_slot<V: 'static>(
-    tab: &SessionTab,
-    colors: &DiffThemeColors,
-    i18n: I18n,
+    ctx: ViewSlotContext<'_>,
     on_command: impl Fn(ShellCommand, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    match tab.kind {
+    match ctx.tab.kind {
         TabKind::FolderCompare | TabKind::FolderSync => {
-            folder_view::render(tab, colors, i18n, on_command, cx).into_any_element()
+            folder_view::render(ctx.tab, ctx.colors, ctx.i18n, on_command, cx).into_any_element()
         }
         TabKind::TextCompare => {
-            text_diff_view::render(tab, colors, i18n, on_command, cx).into_any_element()
+            text_diff_view::render(ctx.tab, ctx.colors, ctx.i18n, on_command, cx).into_any_element()
         }
         TabKind::TextMerge => {
-            merge_view::render(tab, colors, i18n, on_command, cx).into_any_element()
+            merge_view::render(ctx.tab, ctx.colors, ctx.i18n, on_command, cx).into_any_element()
         }
         TabKind::TableCompare | TabKind::StructuredCompare => {
-            table_view::render(tab, colors, i18n, on_command, cx).into_any_element()
+            table_view::render(ctx.tab, ctx.colors, ctx.i18n, on_command, cx).into_any_element()
         }
         TabKind::HexCompare => {
-            hex_view::render(tab, colors, i18n, on_command, cx).into_any_element()
+            hex_view::render(ctx.tab, ctx.colors, ctx.i18n, on_command, cx).into_any_element()
         }
         TabKind::ImageCompare => {
-            image_view::render(tab, colors, i18n, on_command, cx).into_any_element()
+            image_view::render(ctx.tab, ctx.colors, ctx.i18n, on_command, cx).into_any_element()
         }
         TabKind::Home => div().into_any_element(),
     }

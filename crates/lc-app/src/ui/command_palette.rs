@@ -263,12 +263,21 @@ pub fn build_palette_catalog(locale: Locale) -> Vec<PaletteEntry> {
         // AI
         PaletteEntry {
             id: "ai-summarize-diff",
-            group: g_ai,
+            group: g_ai.clone(),
             title: i18n.t("ai.summarize_diff").into(),
             keywords: "ai summary explain diff openai 差异 摘要".into(),
             shortcut: None,
             icon: IconName::Sparkles,
             command: ShellCommand::TriggerAiSummary,
+        },
+        PaletteEntry {
+            id: "ai-preview-payload",
+            group: g_ai,
+            title: i18n.pick("预览脱敏 AI 请求体", "Preview Redacted AI Payload").into(),
+            keywords: "ai preview redact privacy payload 脱敏 预览".into(),
+            shortcut: None,
+            icon: IconName::ShieldCheck,
+            command: ShellCommand::PreviewAiPayload,
         },
         // Theme & Language
         PaletteEntry {

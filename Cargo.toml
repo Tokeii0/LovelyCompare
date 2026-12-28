@@ -17,8 +17,13 @@ license = "MIT OR Apache-2.0"
 authors = ["LovelyCompare Contributors"]
 
 [workspace.dependencies]
-# Internal workspace crates (Wave 2/3 crates add sibling deps as needed)
+# Internal workspace crates
 lc-core = { path = "crates/lc-core" }
+lc-diff = { path = "crates/lc-diff" }
+lc-vfs = { path = "crates/lc-vfs" }
+lc-data = { path = "crates/lc-data" }
+lc-ai = { path = "crates/lc-ai" }
+lc-cli = { path = "crates/lc-cli" }
 
 # Core serialization, error handling, time, identifiers, paths
 serde = { version = "1", features = ["derive"] }

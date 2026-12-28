@@ -6,6 +6,13 @@ pub mod settings_dialog;
 pub mod shell;
 pub mod views_placeholder;
 
+// Wave 3B drop-in view module hooks:
+// Replace each re-export below with `pub mod <name>;` once its Wave 3B implementation lands.
+pub use views_placeholder::{
+    ViewSlotContext, folder_view, git_dialog, hex_view, image_view, merge_view, table_view,
+    text_diff_view,
+};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::*;
