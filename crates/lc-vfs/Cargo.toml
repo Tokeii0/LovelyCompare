@@ -8,3 +8,44 @@ description = "Virtual filesystem providers (LocalFS, ArchiveFS, SftpFS, GitFS),
 
 [dependencies]
 lc-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+
+# LocalFS Recycle Bin
+trash = "5"
+
+# ArchiveFS (pure-Rust ZIP & TAR/TAR.GZ)
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "time"] }
+tar = "0.4"
+flate2 = "1"
+
+# SftpFS (pure-Rust SSH/SFTP using ring backend; zero OpenSSL/libssh2 dependency)
+russh = { version = "0.67", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+
+# GitFS (pure-Rust Gitoxide)
+gix = { version = "0.91", default-features = false, features = ["revision", "index", "sha1"] }
+
+# Parallel Scanner & Filters
+rayon = "1"
+blake3 = "1"
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -8,3 +8,8 @@ description = "OpenAI-compatible BYOK AI assistant for diff summarization and me
 
 [dependencies]
 lc-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
