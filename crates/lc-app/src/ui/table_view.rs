@@ -33,7 +33,7 @@ use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
 
 const SAMPLE_LEFT_CSV: &str = "\
 SKU,Product,Region,UnitPrice,Stock,Status
-SKU-101,Precision Caliper,US,129.990001,42,Active
+SKU-101,Precision Caliper,US,129.991,42,Active
 SKU-102,Optical Micrometer,EU,284.50,18,Active
 SKU-103,Torque Driver Pro,APAC,89.00,65,Pending
 SKU-104,Laser Level X2,US,199.00,12,Discontinued
@@ -43,7 +43,7 @@ SKU-105,Bench Multimeter,EU,349.95,27,Active
 const SAMPLE_RIGHT_CSV: &str = "\
 SKU,Product,Region,UnitPrice,Stock,Status
 SKU-103,Torque Driver Pro,APAC,92.50,61,Active
-SKU-101,Precision Caliper,US,129.990005,42,Active
+SKU-101,Precision Caliper,US,129.995,42,Active
 SKU-105,Bench Multimeter,EU,349.95,27,Active
 SKU-102,Optical Micrometer,EU,289.00,15,Active
 SKU-106,Thermal Probe S1,APAC,149.00,30,Active
@@ -175,25 +175,32 @@ impl TableView {
             .map(ToString::to_string)
             .unwrap_or_default();
 
+        let i18n = rt.i18n();
+        let left_ph = i18n.pick(
+            "左侧 CSV / XLSX / JSON / YAML / TOML / XML 路径或 URI...",
+            "Left CSV / XLSX / JSON / YAML / TOML / XML path or URI...",
+        );
+        let right_ph = i18n.pick(
+            "右侧 CSV / XLSX / JSON / YAML / TOML / XML 路径或 URI...",
+            "Right CSV / XLSX / JSON / YAML / TOML / XML path or URI...",
+        );
+        let cell_ph = i18n.pick("选中单元格以编辑内容...", "Select a cell to edit value...");
+
         let left_path_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("Left CSV / XLSX / JSON / YAML / TOML / XML path or URI...");
+            let mut s = InputState::new(window, cx).placeholder(left_ph);
             if !left_init.is_empty() {
                 s.set_value(left_init, window, cx);
             }
             s
         });
         let right_path_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("Right CSV / XLSX / JSON / YAML / TOML / XML path or URI...");
+            let mut s = InputState::new(window, cx).placeholder(right_ph);
             if !right_init.is_empty() {
                 s.set_value(right_init, window, cx);
             }
             s
         });
-        let cell_edit_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Select a cell to edit value...")
-        });
+        let cell_edit_input = cx.new(|cx| InputState::new(window, cx).placeholder(cell_ph));
 
         let sub_left = cx.subscribe_in(
             &left_path_input,
@@ -272,14 +279,25 @@ impl TableView {
             view.load_from_inputs(window, cx);
         } else {
             view.recompute_table_diff(cx);
-            view.emit_active_status(cx);
         }
+
+        // Defer initial status & AI context emission until after shell subscribes to `ViewEvent`.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |view, cx| {
+                view.emit_active_status(cx);
+            });
+        })
+        .detach();
 
         view
     }
 
     pub fn sync_runtime(&mut self, rt: ViewRuntimeContext, cx: &mut Context<Self>) {
+        let locale_changed = self.rt.locale != rt.locale;
         self.rt = rt;
+        if locale_changed {
+            self.emit_active_status(cx);
+        }
         cx.notify();
     }
 

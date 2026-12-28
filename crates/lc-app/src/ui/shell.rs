@@ -453,12 +453,11 @@ impl LovelyCompareShell {
                     };
                     if let Some(enc_eol) = encoding_eol {
                         let mut parts = enc_eol.split_whitespace();
-                        if let Some(enc) = parts.next() {
-                            tab.status.encoding = enc.to_string();
-                        }
-                        if let Some(eol) = parts.next() {
-                            tab.status.eol = eol.to_string();
-                        }
+                        tab.status.encoding = parts.next().unwrap_or("").to_string();
+                        tab.status.eol = parts.next().unwrap_or("").to_string();
+                    } else {
+                        tab.status.encoding.clear();
+                        tab.status.eol.clear();
                     }
                 }
             }
@@ -2043,6 +2042,18 @@ impl LovelyCompareShell {
             "GPUI Kit 1.1 · gpui-pre"
         };
         let ai_ready = self.workspace.config.ai.resolve_api_key().is_some();
+        let has_view_status = st.badge.is_some() || st.summary_note.is_some();
+        let show_encoding = active.kind != TabKind::Home
+            && has_view_status
+            && (!st.encoding.is_empty() || !st.eol.is_empty());
+        let encoding_display = match (st.encoding.is_empty(), st.eol.is_empty()) {
+            (false, false) => format!("{}  {}", st.encoding, st.eol),
+            (false, true) => st.encoding.clone(),
+            (true, false) => st.eol.clone(),
+            (true, true) => String::new(),
+        };
+        let show_legacy_counts = !has_view_status
+            && (st.added > 0 || st.removed > 0 || st.modified > 0 || st.moved > 0);
 
         h_flex()
             .h(px(24.))
@@ -2055,7 +2066,7 @@ impl LovelyCompareShell {
             .items_center()
             .justify_between()
             .text_xs()
-            // Left group: active mode + encoding/EOL + diff counts
+            // Left group: active mode + view-supplied encoding/EOL + badge + summary
             .child(
                 h_flex()
                     .gap(px(12.))
@@ -2072,38 +2083,38 @@ impl LovelyCompareShell {
                                     .child(i18n.t(active.kind.label_key())),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_color(c.text_muted)
-                            .child(format!("{}  {}", st.encoding, st.eol)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_color(c.add_fg)
-                                    .child(format!("+{}", st.added)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(c.del_fg)
-                                    .child(format!("-{}", st.removed)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(c.mod_fg)
-                                    .child(format!("~{}", st.modified)),
-                            )
-                            .when(st.moved > 0, |el| {
-                                el.child(
+                    .when(show_encoding, |el| {
+                        el.child(div().text_color(c.text_muted).child(encoding_display))
+                    })
+                    .when(show_legacy_counts, |el| {
+                        el.child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
                                     div()
-                                        .text_color(c.move_fg)
-                                        .child(format!("M{}", st.moved)),
+                                        .text_color(c.add_fg)
+                                        .child(format!("+{}", st.added)),
                                 )
-                            }),
-                    )
+                                .child(
+                                    div()
+                                        .text_color(c.del_fg)
+                                        .child(format!("-{}", st.removed)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(c.mod_fg)
+                                        .child(format!("~{}", st.modified)),
+                                )
+                                .when(st.moved > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(c.move_fg)
+                                            .child(format!("M{}", st.moved)),
+                                    )
+                                }),
+                        )
+                    })
                     .when_some(st.badge.clone(), |el, badge| {
                         el.child(
                             div()
@@ -2407,9 +2418,17 @@ impl Render for LovelyCompareShell {
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            .child(div().flex_1().w_full().overflow_hidden().child(active_canvas))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(active_canvas),
+                            )
                             .when(self.workspace.bottom_dock_open, |col| {
                                 col.child(self.render_bottom_dock(cx))
                             }),

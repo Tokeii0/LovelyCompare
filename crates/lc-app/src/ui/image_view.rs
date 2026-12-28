@@ -80,17 +80,25 @@ impl ImageView {
             .map(ToString::to_string)
             .unwrap_or_default();
 
+        let i18n = rt.i18n();
+        let left_ph = i18n.pick(
+            "左侧图片路径 (PNG / JPEG / WebP / GIF / BMP / TIFF / ICO)...",
+            "Left PNG / JPEG / WebP / GIF / BMP / TIFF / ICO...",
+        );
+        let right_ph = i18n.pick(
+            "右侧图片路径 (PNG / JPEG / WebP / GIF / BMP / TIFF / ICO)...",
+            "Right PNG / JPEG / WebP / GIF / BMP / TIFF / ICO...",
+        );
+
         let left_path_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("Left PNG / JPEG / WebP / GIF / BMP / TIFF / ICO...");
+            let mut s = InputState::new(window, cx).placeholder(left_ph);
             if !left_init.is_empty() {
                 s.set_value(left_init, window, cx);
             }
             s
         });
         let right_path_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("Right PNG / JPEG / WebP / GIF / BMP / TIFF / ICO...");
+            let mut s = InputState::new(window, cx).placeholder(right_ph);
             if !right_init.is_empty() {
                 s.set_value(right_init, window, cx);
             }
@@ -153,14 +161,25 @@ impl ImageView {
             view.load_from_inputs(window, cx);
         } else {
             view.rebuild_all_renders(cx);
-            view.emit_status(cx);
         }
+
+        // Defer initial status & AI context emission until after shell subscribes to `ViewEvent`.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |view, cx| {
+                view.emit_status(cx);
+            });
+        })
+        .detach();
 
         view
     }
 
     pub fn sync_runtime(&mut self, rt: ViewRuntimeContext, cx: &mut Context<Self>) {
+        let locale_changed = self.rt.locale != rt.locale;
         self.rt = rt;
+        if locale_changed {
+            self.emit_status(cx);
+        }
         cx.notify();
     }
 

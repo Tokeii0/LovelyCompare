@@ -73,23 +73,27 @@ impl HexView {
             .map(ToString::to_string)
             .unwrap_or_default();
 
+        let i18n = rt.i18n();
+        let left_ph = i18n.pick("左侧二进制文件路径或 VFS URI...", "Left binary path or VFS URI...");
+        let right_ph = i18n.pick("右侧二进制文件路径或 VFS URI...", "Right binary path or VFS URI...");
+        let search_ph = i18n.pick("7F 45 4C 46 或文本...", "7F 45 4C 46 or text...");
+
         let left_path_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Left binary path or VFS URI...");
+            let mut s = InputState::new(window, cx).placeholder(left_ph);
             if !left_init.is_empty() {
                 s.set_value(left_init, window, cx);
             }
             s
         });
         let right_path_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Right binary path or VFS URI...");
+            let mut s = InputState::new(window, cx).placeholder(right_ph);
             if !right_init.is_empty() {
                 s.set_value(right_init, window, cx);
             }
             s
         });
         let offset_input = cx.new(|cx| InputState::new(window, cx).placeholder("0x0000"));
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("7F 45 4C 46 or text..."));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(search_ph));
         let byte_edit_input = cx.new(|cx| InputState::new(window, cx).placeholder("FF"));
 
         let sub_left = cx.subscribe_in(
@@ -177,14 +181,25 @@ impl HexView {
             view.load_from_inputs(window, cx);
         } else {
             view.refresh_cursor_inspector(window, cx);
-            view.emit_status(cx);
         }
+
+        // Defer initial status & AI context emission until after shell subscribes to `ViewEvent`.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |view, cx| {
+                view.emit_status(cx);
+            });
+        })
+        .detach();
 
         view
     }
 
     pub fn sync_runtime(&mut self, rt: ViewRuntimeContext, cx: &mut Context<Self>) {
+        let locale_changed = self.rt.locale != rt.locale;
         self.rt = rt;
+        if locale_changed {
+            self.emit_status(cx);
+        }
         cx.notify();
     }
 
@@ -890,16 +905,19 @@ impl HexView {
                 };
                 let elem_id = ((row.row_index as usize).wrapping_mul(128)) + col * 2 + side_bit;
 
+                let mid_gap = if col + 1 < bpr && (col == 7 || col == 15 || col == 23) {
+                    px(4.)
+                } else {
+                    px(0.)
+                };
+
                 elems.push(
                     div()
                         .id(("hex-b", elem_id))
-                        .w(px(21.))
+                        .w(px(18.))
                         .h(px(20.))
-                        .mr(if col == 7 || col == 15 || col == 23 {
-                            px(5.)
-                        } else {
-                            px(1.)
-                        })
+                        .mr(mid_gap)
+                        .flex_shrink_0()
                         .rounded(px(2.))
                         .flex()
                         .items_center()
@@ -909,7 +927,7 @@ impl HexView {
                         .when(is_patched && !is_cursor, |d| {
                             d.border_1().border_color(c.accent)
                         })
-                        .text_xs()
+                        .text_size(px(11.))
                         .font_family("Cascadia Code")
                         .text_color(fg)
                         .child(label)
@@ -928,18 +946,19 @@ impl HexView {
             .bg(row_bg)
             .border_b_1()
             .border_color(c.border_subtle)
-            // Offset gutter
+            // Offset gutter (compact 68px for 8 hex digits)
             .child(
                 div()
-                    .w(px(82.))
+                    .w(px(68.))
                     .h_full()
-                    .px(px(8.))
+                    .px(px(6.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .bg(c.surface_gutter)
                     .border_r_1()
                     .border_color(c.border_default)
-                    .text_xs()
+                    .text_size(px(11.))
                     .font_family("Cascadia Code")
                     .text_color(if row.has_diff { c.mod_fg } else { c.text_muted })
                     .child(format!("{base_off:08X}")),
@@ -948,8 +967,9 @@ impl HexView {
             .child(
                 h_flex()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .px(px(6.))
+                    .px(px(4.))
                     .items_center()
                     .overflow_hidden()
                     .children(render_byte_strip(
@@ -961,11 +981,13 @@ impl HexView {
                     ))
                     .child(
                         div()
-                            .ml(px(6.))
-                            .pl(px(6.))
+                            .ml(px(4.))
+                            .pl(px(5.))
+                            .flex_1()
+                            .min_w_0()
                             .border_l_1()
                             .border_color(c.border_subtle)
-                            .text_xs()
+                            .text_size(px(10.5))
                             .font_family("Cascadia Code")
                             .text_color(c.text_secondary)
                             .truncate()
@@ -977,8 +999,9 @@ impl HexView {
             .child(
                 h_flex()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .px(px(6.))
+                    .px(px(4.))
                     .items_center()
                     .overflow_hidden()
                     .children(render_byte_strip(
@@ -990,11 +1013,13 @@ impl HexView {
                     ))
                     .child(
                         div()
-                            .ml(px(6.))
-                            .pl(px(6.))
+                            .ml(px(4.))
+                            .pl(px(5.))
+                            .flex_1()
+                            .min_w_0()
                             .border_l_1()
                             .border_color(c.border_subtle)
-                            .text_xs()
+                            .text_size(px(10.5))
                             .font_family("Cascadia Code")
                             .text_color(c.text_secondary)
                             .truncate()
@@ -1038,7 +1063,7 @@ impl HexView {
         ];
 
         v_flex()
-            .w(px(286.))
+            .w(px(236.))
             .h_full()
             .flex_shrink_0()
             .bg(c.surface_sidebar)
@@ -1046,13 +1071,13 @@ impl HexView {
                 h_flex()
                     .h(px(28.))
                     .w_full()
-                    .px(px(10.))
+                    .px(px(8.))
                     .items_center()
                     .justify_between()
                     .bg(c.surface_panel)
                     .child(
                         h_flex()
-                            .gap(px(6.))
+                            .gap(px(5.))
                             .items_center()
                             .child(icon_14(IconName::Binary, c.accent))
                             .child(
@@ -1060,12 +1085,12 @@ impl HexView {
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c.text_primary)
-                                    .child(i18n.pick("多端序 Data Inspector", "Data Inspector")),
+                                    .child(i18n.pick("多端序解析", "Data Inspector")),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.))
                             .font_family("Cascadia Code")
                             .text_color(c.accent)
                             .child(format!("0x{:08X}", self.cursor_offset)),
@@ -1076,12 +1101,12 @@ impl HexView {
                 h_flex()
                     .h(px(24.))
                     .w_full()
-                    .px(px(8.))
+                    .px(px(6.))
                     .items_center()
                     .bg(c.surface_toolbar)
-                    .child(div().w(px(68.)).text_xs().text_color(c.text_muted).child("Type"))
-                    .child(div().flex_1().text_xs().text_color(c.del_fg).child("Left"))
-                    .child(div().flex_1().text_xs().text_color(c.add_fg).child("Right")),
+                    .child(div().w(px(62.)).text_xs().text_color(c.text_muted).child("Type"))
+                    .child(div().flex_1().min_w_0().text_xs().text_color(c.del_fg).child("Left"))
+                    .child(div().flex_1().min_w_0().text_xs().text_color(c.add_fg).child("Right")),
             )
             .child(hairline_h(&c))
             .child(
@@ -1094,7 +1119,7 @@ impl HexView {
                         h_flex()
                             .min_h(px(24.))
                             .w_full()
-                            .px(px(8.))
+                            .px(px(6.))
                             .py(px(2.))
                             .gap(px(4.))
                             .items_center()
@@ -1103,9 +1128,9 @@ impl HexView {
                             .border_color(c.border_subtle)
                             .child(
                                 div()
-                                    .w(px(68.))
+                                    .w(px(62.))
                                     .flex_shrink_0()
-                                    .text_xs()
+                                    .text_size(px(11.))
                                     .font_family("Cascadia Code")
                                     .text_color(c.text_secondary)
                                     .child(label),
@@ -1113,7 +1138,8 @@ impl HexView {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .min_w_0()
+                                    .text_size(px(11.))
                                     .font_family("Cascadia Code")
                                     .text_color(if differs { c.del_fg } else { c.text_primary })
                                     .truncate()
@@ -1122,7 +1148,8 @@ impl HexView {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .min_w_0()
+                                    .text_size(px(11.))
                                     .font_family("Cascadia Code")
                                     .text_color(if differs { c.add_fg } else { c.text_primary })
                                     .truncate()
@@ -1138,10 +1165,52 @@ impl Render for HexView {
         let c = self.rt.colors;
         let total_rows = self.session.total_rows().min(usize::MAX as u64) as usize;
         let bpr = self.session.bytes_per_row.as_usize();
-        let col_hdr: String = (0..bpr)
-            .map(|i| format!("{i:02X}"))
-            .collect::<Vec<_>>()
-            .join(" ");
+
+        let render_col_header = |side_dot: Hsla, ascii_label: &'static str| {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px(px(4.))
+                .items_center()
+                .overflow_hidden()
+                .children((0..bpr).map(|col| {
+                    let mid_gap = if col + 1 < bpr && (col == 7 || col == 15 || col == 23) {
+                        px(4.)
+                    } else {
+                        px(0.)
+                    };
+                    div()
+                        .w(px(18.))
+                        .mr(mid_gap)
+                        .flex_shrink_0()
+                        .text_center()
+                        .text_size(px(11.))
+                        .font_family("Cascadia Code")
+                        .text_color(c.text_muted)
+                        .child(format!("{col:02X}"))
+                }))
+                .child(
+                    h_flex()
+                        .ml(px(4.))
+                        .pl(px(5.))
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .items_center()
+                        .border_l_1()
+                        .border_color(c.border_subtle)
+                        .child(status_dot(side_dot))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_family("Cascadia Code")
+                                .text_color(c.text_secondary)
+                                .truncate()
+                                .child(ascii_label),
+                        ),
+                )
+        };
 
         v_flex()
             .size_full()
@@ -1175,6 +1244,7 @@ impl Render for HexView {
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .overflow_hidden()
                             .child(
@@ -1185,35 +1255,18 @@ impl Render for HexView {
                                     .items_center()
                                     .child(
                                         div()
-                                            .w(px(82.))
-                                            .px(px(8.))
-                                            .text_xs()
+                                            .w(px(68.))
+                                            .px(px(6.))
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
                                             .font_family("Cascadia Code")
                                             .text_color(c.text_muted)
                                             .child("Offset"),
                                     )
                                     .child(hairline_v(&c))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .px(px(8.))
-                                            .text_xs()
-                                            .font_family("Cascadia Code")
-                                            .text_color(c.text_secondary)
-                                            .truncate()
-                                            .child(format!("Left:  {col_hdr}")),
-                                    )
+                                    .child(render_col_header(c.del_gutter, "ASCII (L)"))
                                     .child(hairline_v(&c))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .px(px(8.))
-                                            .text_xs()
-                                            .font_family("Cascadia Code")
-                                            .text_color(c.text_secondary)
-                                            .truncate()
-                                            .child(format!("Right: {col_hdr}")),
-                                    ),
+                                    .child(render_col_header(c.add_gutter, "ASCII (R)")),
                             )
                             .child(hairline_h(&c))
                             .child(

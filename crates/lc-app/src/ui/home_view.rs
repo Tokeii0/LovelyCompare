@@ -86,15 +86,18 @@ pub fn render_home_view<V: 'static>(
     v_flex()
         .id("home-launcher-scroll")
         .size_full()
+        .min_w_0()
         .overflow_y_scroll()
         .bg(colors.surface_editor)
-        .px(px(28.))
-        .py(px(24.))
-        .gap(px(24.))
+        .px(px(24.))
+        .py(px(20.))
+        .gap(px(20.))
         // Header & Quick Compare bar
         .child(
             v_flex()
-                .gap(px(16.))
+                .w_full()
+                .min_w_0()
+                .gap(px(14.))
                 .child(
                     h_flex()
                         .w_full()
@@ -230,6 +233,8 @@ pub fn render_home_view<V: 'static>(
         // 8 Session-type cards in crisp 4 x 2 rows
         .child(
             v_flex()
+                .w_full()
+                .min_w_0()
                 .gap(px(12.))
                 .child(section_heading(
                     i18n.pick("对比与同步模式", "Compare & Sync Modes"),
@@ -238,12 +243,16 @@ pub fn render_home_view<V: 'static>(
                 ))
                 .child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap(px(12.))
                         .children(TabKind::ALL_SESSION_CARDS.chunks(4).enumerate().map(
                             |(row_ix, row_kinds)| {
                                 h_flex()
                                     .id(("session-card-row", row_ix))
                                     .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .gap(px(12.))
                                     .children(row_kinds.iter().copied().enumerate().map(
                                         |(col_ix, kind)| {
@@ -251,7 +260,10 @@ pub fn render_home_view<V: 'static>(
                                             v_flex()
                                                 .id(("session-card", row_ix * 4 + col_ix))
                                                 .flex_1()
-                                                .p(px(16.))
+                                                .w_0()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .p(px(14.))
                                                 .gap(px(8.))
                                                 .rounded(px(8.))
                                                 .bg(colors.surface_panel)
@@ -272,11 +284,16 @@ pub fn render_home_view<V: 'static>(
                                                 }))
                                                 .child(
                                                     h_flex()
+                                                        .w_full()
+                                                        .min_w_0()
                                                         .gap(px(8.))
                                                         .items_center()
                                                         .child(icon_16(kind.icon(), colors.accent))
                                                         .child(
                                                             div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
                                                                 .text_sm()
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(colors.text_primary)
@@ -285,6 +302,8 @@ pub fn render_home_view<V: 'static>(
                                                 )
                                                 .child(
                                                     div()
+                                                        .w_full()
+                                                        .min_w_0()
                                                         .text_xs()
                                                         .text_color(colors.text_secondary)
                                                         .child(session_card_description(kind, i18n)),
@@ -299,12 +318,15 @@ pub fn render_home_view<V: 'static>(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .gap(px(16.))
                 .items_start()
                 // Saved Sessions column
                 .child(
                     v_flex()
                         .flex_1()
+                        .w_0()
+                        .min_w_0()
                         .rounded(px(8.))
                         .bg(colors.surface_panel)
                         .border_1()
@@ -410,6 +432,8 @@ pub fn render_home_view<V: 'static>(
                 .child(
                     v_flex()
                         .flex_1()
+                        .w_0()
+                        .min_w_0()
                         .rounded(px(8.))
                         .bg(colors.surface_panel)
                         .border_1()

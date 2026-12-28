@@ -228,6 +228,42 @@ pub fn apply_theme(theme_id: ThemeId, cx: &mut App) -> DiffThemeColors {
         theme.colors.secondary_active = colors.surface_active;
         theme.colors.secondary_foreground = colors.text_primary;
 
+        // `gpui-component` 1.1 `Button` reads `button_*` tokens directly (reconciled by `Theme::update`).
+        theme.colors.button = colors.surface_panel;
+        theme.colors.button_hover = colors.surface_hover;
+        theme.colors.button_active = colors.surface_active;
+        theme.colors.button_foreground = colors.text_primary;
+
+        theme.colors.button_primary = colors.accent;
+        theme.colors.button_primary_hover = colors.accent_hover;
+        theme.colors.button_primary_active = colors.accent;
+        theme.colors.button_primary_foreground = colors.accent_fg;
+
+        theme.colors.button_secondary = colors.surface_elevated;
+        theme.colors.button_secondary_hover = colors.surface_hover;
+        theme.colors.button_secondary_active = colors.surface_active;
+        theme.colors.button_secondary_foreground = colors.text_primary;
+
+        theme.colors.button_danger = colors.danger;
+        theme.colors.button_danger_hover = colors.danger;
+        theme.colors.button_danger_active = colors.danger;
+        theme.colors.button_danger_foreground = colors.accent_fg;
+
+        theme.colors.button_warning = colors.warning;
+        theme.colors.button_warning_hover = colors.warning;
+        theme.colors.button_warning_active = colors.warning;
+        theme.colors.button_warning_foreground = colors.text_inverse;
+
+        theme.colors.button_success = colors.success;
+        theme.colors.button_success_hover = colors.success;
+        theme.colors.button_success_active = colors.success;
+        theme.colors.button_success_foreground = colors.accent_fg;
+
+        theme.colors.button_info = colors.info;
+        theme.colors.button_info_hover = colors.info;
+        theme.colors.button_info_active = colors.info;
+        theme.colors.button_info_foreground = colors.accent_fg;
+
         theme.colors.title_bar = colors.surface_titlebar;
         theme.colors.title_bar_border = colors.border_default;
         theme.colors.sidebar = colors.surface_sidebar;

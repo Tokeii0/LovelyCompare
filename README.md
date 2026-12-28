@@ -25,14 +25,15 @@ LovelyCompare 采用 **Precision Graphite Studio（工业精工暗色/亮色）*
 | **AI 辅助（BYOK 隐私优先）** | OpenAI 兼容接口（差异摘要、冲突合并建议）；编译期强制手动触发（`ManualInvocation`）+ 本地密钥脱敏（`redact_secrets`）+ 发送前脱敏预览 | 无内置 AI 能力 |
 | **CLI 与报告导出** | 无头导出自包含 HTML（4 套主题）/ Markdown / JSON / Unified Patch + `git-setup` 一键配置 + Beyond Compare 参数兼容 | 支持脚本模式与报告导出 |
 
-### 实测性能基准
+### 实测性能基准与测试覆盖（Release 验证）
 
-- **10 万行文本 Diff**（100,000 行，200 处分散修改/增删差异块）：
-  - Release 模式：Histogram **70 ms** / Patience **72 ms** / Myers **74 ms**
-  - Debug 模式：Histogram **550 ms** / Patience **614 ms** / Myers **583 ms**
-- **万级文件并行目录对比**（双侧共 20,000 文件 / 10,000 对比对，100 目录，Debug 构建）：
-  - 时间戳 + 大小模式：**65 ms**
-  - 流式 BLAKE3 校验模式：**574 ms**
+- **全工作区测试套件**（`RUSTFLAGS="-D warnings" cargo test --workspace`）：**118 passed, 0 failed, 0 warnings**
+  - `lc-core` 18 / `lc-diff` 27 / `lc-vfs` 13 / `lc-data` 21 / `lc-ai` 18 / `lc-cli` 10 / `lc-app` 11
+- **100,000 行文本 Diff**（`cargo test --release`，200 处分散修改/增删差异块）：
+  - Myers **67.9 ms** / Histogram **70.9 ms** / Patience **74.2 ms**
+- **10,000 组文件并行目录扫描**（`cargo test --release`，磁盘双侧共 20,000 文件）：
+  - 时间戳 + 大小（`TimestampSize`）：**61 ms**
+  - 流式 BLAKE3 校验（`BinaryBlake3`）：**538 ms**
 - **大文件二进制 Hex 对比**：基于 `memmap2` 按需虚拟切片读取，O(1) 内存占用。
 
 ---
@@ -221,6 +222,14 @@ LovelyCompare 将所有配置持久化于系统标准配置目录（Windows 为 
 - `sessions.json`：已保存会话书签
 - `rules.json`：文件格式与词法/注释/正则重要性规则
 - `history.json`：最近打开对比记录
+
+#### 可选启动环境变量覆盖（自动化测试 / 快捷入口）
+
+启动桌面端时可通过环境变量临时覆盖默认首屏标签页、主题与语言（不影响持久化配置文件）：
+
+- `LOVELYCOMPARE_INITIAL_TAB`：`home` / `folder` / `sync` / `text` / `merge` / `table` / `structured` / `hex` / `image`
+- `LOVELYCOMPARE_INITIAL_THEME`：`precision-dark` / `precision-light` / `warm-paper` / `warm-charcoal`
+- `LOVELYCOMPARE_INITIAL_LOCALE`：`zh-cn`（`zh`） / `en-us`（`en`）
 
 ### 6.2 BYOK AI 隐私优先保障（`lc-ai`）
 

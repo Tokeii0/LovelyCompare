@@ -934,11 +934,12 @@ impl FolderView {
             let active = self.compare_mode == mode;
             div()
                 .id(id)
-                .px(px(8.))
+                .px(px(6.))
                 .h(px(24.))
                 .rounded(px(4.))
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .cursor_pointer()
                 .text_xs()
                 .bg(if active { c.accent_subtle } else { c.surface_toolbar })
@@ -966,11 +967,12 @@ impl FolderView {
             let active = self.filter_preset == preset;
             div()
                 .id(id)
-                .px(px(7.))
+                .px(px(6.))
                 .h(px(24.))
                 .rounded(px(4.))
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .cursor_pointer()
                 .text_xs()
                 .bg(if active { c.surface_active } else { c.surface_toolbar })
@@ -998,11 +1000,12 @@ impl FolderView {
             let active = self.status_filter == filter;
             div()
                 .id(id)
-                .px(px(8.))
+                .px(px(6.))
                 .h(px(24.))
                 .rounded(px(4.))
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .cursor_pointer()
                 .text_xs()
                 .bg(if active { c.accent_subtle } else { c.surface_panel })
@@ -1027,16 +1030,17 @@ impl FolderView {
         h_flex()
             .h(px(36.))
             .w_full()
-            .px(px(12.))
-            .gap(px(8.))
+            .px(px(10.))
+            .gap(px(6.))
             .bg(c.surface_toolbar)
             .items_center()
             .overflow_x_hidden()
             // Comparison modes
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .items_center()
+                    .flex_shrink_0()
                     .child(mode_btn(
                         "mode-ts",
                         ComparisonMode::TimestampSize,
@@ -1053,16 +1057,17 @@ impl FolderView {
                         i18n.pick("规则文本", "Rules Text"),
                     )),
             )
-            .child(div().w(px(1.)).h(px(16.)).bg(c.border_default))
+            .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).flex_shrink_0())
             // .gitignore toggle
             .child(
                 div()
                     .id("folder-toggle-gitignore")
-                    .px(px(8.))
+                    .px(px(6.))
                     .h(px(24.))
                     .rounded(px(4.))
                     .flex()
                     .items_center()
+                    .flex_shrink_0()
                     .gap(px(4.))
                     .cursor_pointer()
                     .text_xs()
@@ -1103,8 +1108,9 @@ impl FolderView {
             // Filter presets
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .items_center()
+                    .flex_shrink_0()
                     .child(preset_btn("preset-all", FilterPreset::None, i18n.pick("全部文件", "All Files")))
                     .child(preset_btn("preset-src", FilterPreset::SourceOnly, i18n.pick("仅源码", "Source")))
                     .child(preset_btn(
@@ -1113,18 +1119,20 @@ impl FolderView {
                         i18n.pick("忽略构建产物", "No Build"),
                     )),
             )
-            // Glob filter input
+            // Glob filter input (wide enough for full placeholder without flex collapse)
             .child(
                 div()
-                    .w(px(148.))
+                    .w(px(188.))
+                    .flex_shrink_0()
                     .child(Input::new(&self.glob_input).small().cleanable(true)),
             )
-            .child(div().w(px(1.)).h(px(16.)).bg(c.border_default))
+            .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).flex_shrink_0())
             // Status filter pills
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .items_center()
+                    .flex_shrink_0()
                     .child(filter_pill(
                         "status-all",
                         StatusFilter::All,
@@ -1146,12 +1154,13 @@ impl FolderView {
                         format!("{} ({})", i18n.pick("仅相同", "Same"), counts.same),
                     )),
             )
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             // Tree expand/collapse & Sync drawer toggle
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .items_center()
+                    .flex_shrink_0()
                     .child(
                         Button::new("folder-expand-all")
                             .ghost()
@@ -1602,6 +1611,11 @@ impl FolderView {
                         IconName::File
                     };
 
+                    let show_left_chevron = row.is_dir && row.has_children && left_present;
+                    let show_right_chevron =
+                        row.is_dir && row.has_children && !left_present && right_present;
+                    let rel_for_right_toggle = rel_for_toggle.clone();
+
                     let left_name_cell = h_flex()
                         .flex_1()
                         .h_full()
@@ -1610,14 +1624,15 @@ impl FolderView {
                         .gap(px(5.))
                         .items_center()
                         .overflow_hidden()
-                        .child(if row.is_dir && row.has_children {
+                        .child(if show_left_chevron {
                             div()
-                                .id(("chevron", idx))
+                                .id(("chevron-l", idx))
                                 .w(px(16.))
                                 .h(px(16.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .flex_shrink_0()
                                 .cursor_pointer()
                                 .child(icon_14(
                                     if row.is_collapsed {
@@ -1675,6 +1690,35 @@ impl FolderView {
                         .gap(px(5.))
                         .items_center()
                         .overflow_hidden()
+                        .child(if show_right_chevron {
+                            div()
+                                .id(("chevron-r", idx))
+                                .w(px(16.))
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .child(icon_14(
+                                    if row.is_collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    },
+                                    c.text_muted,
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.toggle_dir_collapse(&rel_for_right_toggle, cx);
+                                    }),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().w(px(16.)).flex_shrink_0().into_any_element()
+                        })
                         .when(right_present, |el| {
                             el.child(icon_14(
                                 entry_icon,
