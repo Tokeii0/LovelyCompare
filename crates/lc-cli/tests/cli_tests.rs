@@ -304,6 +304,9 @@ fn auto_detects_session_kind_for_all_supported_types() {
         ("a.png", "b.png", SessionKind::ImageCompare),
         ("a.bin", "b.bin", SessionKind::HexCompare),
         ("a.zip", "b.zip", SessionKind::FolderCompare),
+        ("v1.apk", "v2.apk", SessionKind::ApkCompare),
+        ("v1.aab", "v2.aab", SessionKind::ApkCompare),
+        ("v1.xapk", "v2.xapk", SessionKind::ApkCompare),
     ];
 
     for (left, right, expected) in cases {

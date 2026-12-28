@@ -6,6 +6,8 @@ members = [
     "crates/lc-vfs",
     "crates/lc-data",
     "crates/lc-ai",
+    "crates/lc-plagiarism",
+    "crates/lc-apk",
     "crates/lc-cli",
     "crates/lc-app",
 ]
@@ -23,6 +25,8 @@ lc-diff = { path = "crates/lc-diff" }
 lc-vfs = { path = "crates/lc-vfs" }
 lc-data = { path = "crates/lc-data" }
 lc-ai = { path = "crates/lc-ai" }
+lc-plagiarism = { path = "crates/lc-plagiarism" }
+lc-apk = { path = "crates/lc-apk" }
 lc-cli = { path = "crates/lc-cli" }
 
 # Core serialization, error handling, time, identifiers, paths

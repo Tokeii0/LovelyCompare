@@ -1,0 +1,12 @@
+[package]
+name = "lc-plagiarism"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Forensic code plagiarism detection, AST/token canonicalization, and batch similarity engine for LovelyCompare."
+
+[dependencies]
+lc-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

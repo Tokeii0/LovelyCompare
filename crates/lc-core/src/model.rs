@@ -22,10 +22,12 @@ pub enum SessionKind {
     StructuredCompare,
     HexCompare,
     ImageCompare,
+    PlagiarismCompare,
+    ApkCompare,
 }
 
 impl SessionKind {
-    pub const ALL_COMPARERS: [Self; 8] = [
+    pub const ALL_COMPARERS: [Self; 10] = [
         Self::FolderCompare,
         Self::FolderSync,
         Self::TextCompare,
@@ -34,7 +36,15 @@ impl SessionKind {
         Self::StructuredCompare,
         Self::HexCompare,
         Self::ImageCompare,
+        Self::PlagiarismCompare,
+        Self::ApkCompare,
     ];
+
+    /// Returns `true` if the extension represents an Android package archive (`.apk`, `.aab`, `.xapk`).
+    pub fn is_apk_extension(ext: &str) -> bool {
+        let lower = ext.trim_start_matches('.').to_ascii_lowercase();
+        matches!(lower.as_str(), "apk" | "aab" | "xapk")
+    }
 
     /// Localization key for this session kind's label.
     pub const fn label_key(self) -> &'static str {
@@ -48,6 +58,8 @@ impl SessionKind {
             Self::StructuredCompare => "session.structured_compare",
             Self::HexCompare => "session.hex_compare",
             Self::ImageCompare => "session.image_compare",
+            Self::PlagiarismCompare => "session.plagiarism_compare",
+            Self::ApkCompare => "session.apk_compare",
         }
     }
 
@@ -62,6 +74,10 @@ impl SessionKind {
         let ext = left
             .extension()
             .or_else(|| right.and_then(|r| r.extension()));
+
+        if ext.as_deref().is_some_and(Self::is_apk_extension) {
+            return Self::ApkCompare;
+        }
 
         match ext.as_deref() {
             Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "ico") => {
@@ -767,6 +783,15 @@ mod tests {
 
         let code = VfsUri::from_local_path("E:/src/main.rs");
         assert_eq!(SessionKind::infer_from_uris(&code, None), SessionKind::TextCompare);
+
+        let apk = VfsUri::from_local_path("E:/builds/app-release.apk");
+        assert_eq!(SessionKind::infer_from_uris(&apk, None), SessionKind::ApkCompare);
+
+        let aab = VfsUri::from_local_path("E:/builds/app-bundle.aab");
+        assert_eq!(SessionKind::infer_from_uris(&aab, None), SessionKind::ApkCompare);
+
+        let xapk = VfsUri::zip("E:/builds/game.xapk", "");
+        assert_eq!(SessionKind::infer_from_uris(&xapk, None), SessionKind::ApkCompare);
     }
 
     #[test]

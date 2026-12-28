@@ -5189,16 +5189,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "lc-apk"
+version = "0.1.0"
+dependencies = [
+ "lc-core",
+ "serde",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "lc-app"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
  "lc-ai",
+ "lc-apk",
  "lc-cli",
  "lc-core",
  "lc-data",
  "lc-diff",
+ "lc-plagiarism",
  "lc-vfs",
  "uuid",
 ]
@@ -5268,6 +5279,15 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "lc-plagiarism"
+version = "0.1.0"
+dependencies = [
+ "lc-core",
+ "serde",
+ "thiserror 2.0.27",
 ]
 
 [[package]]

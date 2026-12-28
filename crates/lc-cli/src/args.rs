@@ -87,6 +87,8 @@ pub enum CompareModeArg {
     Structured,
     Hex,
     Image,
+    Plagiarism,
+    Apk,
 }
 
 impl CompareModeArg {
@@ -102,6 +104,8 @@ impl CompareModeArg {
             Self::Structured => SessionKind::StructuredCompare,
             Self::Hex => SessionKind::HexCompare,
             Self::Image => SessionKind::ImageCompare,
+            Self::Plagiarism => SessionKind::PlagiarismCompare,
+            Self::Apk => SessionKind::ApkCompare,
         }
     }
 }
@@ -726,6 +730,12 @@ pub(crate) fn parse_uri(raw: &str) -> CliResult<VfsUri> {
 /// with `.xlsb` and archive-root `zip://`/`tar://` handling).
 #[must_use]
 pub fn infer_session_kind(left: &VfsUri, right: &VfsUri) -> SessionKind {
+    // Android packages (.apk / .aab / .xapk) always route to APK Compare even if passed via zip://.
+    let ext = left.extension().or_else(|| right.extension());
+    if ext.as_deref().is_some_and(SessionKind::is_apk_extension) {
+        return SessionKind::ApkCompare;
+    }
+
     // Archive root URIs (empty inner path) or local directories always open Folder Compare.
     let is_archive_root = |u: &VfsUri| match u {
         VfsUri::Zip { inner, .. } | VfsUri::Tar { inner, .. } => inner.is_empty(),
@@ -741,7 +751,6 @@ pub fn infer_session_kind(left: &VfsUri, right: &VfsUri) -> SessionKind {
         return SessionKind::FolderCompare;
     }
 
-    let ext = left.extension().or_else(|| right.extension());
     if matches!(ext.as_deref(), Some("xlsb")) {
         return SessionKind::TableCompare;
     }

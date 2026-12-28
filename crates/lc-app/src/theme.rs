@@ -3,12 +3,52 @@
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, px, rgba};
-use lc_core::{RgbaColor, ThemeId, ThemePalette};
+use lc_core::{RgbaColor, SyntaxPalette, ThemeId, ThemePalette};
 
 /// Convert an `lc_core::RgbaColor` into GPUI's `Hsla`.
 #[inline]
 pub fn rgba_to_hsla(color: RgbaColor) -> Hsla {
     rgba(color.to_u32_rgba()).into()
+}
+
+/// GPUI-ready 12-role semantic syntax highlighting colors derived from `lc_core::SyntaxPalette`.
+#[derive(Debug, Clone, Copy)]
+pub struct SyntaxThemeColors {
+    pub keyword: Hsla,
+    pub control_flow: Hsla,
+    pub string: Hsla,
+    pub number: Hsla,
+    pub comment: Hsla,
+    pub function: Hsla,
+    pub type_name: Hsla,
+    pub constant: Hsla,
+    pub operator: Hsla,
+    pub attribute: Hsla,
+    pub variable: Hsla,
+    pub punctuation: Hsla,
+}
+
+impl SyntaxThemeColors {
+    pub fn from_theme_id(theme_id: ThemeId) -> Self {
+        Self::from_palette(SyntaxPalette::for_theme(theme_id))
+    }
+
+    pub fn from_palette(p: SyntaxPalette) -> Self {
+        Self {
+            keyword: rgba_to_hsla(p.keyword),
+            control_flow: rgba_to_hsla(p.control_flow),
+            string: rgba_to_hsla(p.string),
+            number: rgba_to_hsla(p.number),
+            comment: rgba_to_hsla(p.comment),
+            function: rgba_to_hsla(p.function),
+            type_name: rgba_to_hsla(p.type_name),
+            constant: rgba_to_hsla(p.constant),
+            operator: rgba_to_hsla(p.operator),
+            attribute: rgba_to_hsla(p.attribute),
+            variable: rgba_to_hsla(p.variable),
+            punctuation: rgba_to_hsla(p.punctuation),
+        }
+    }
 }
 
 /// Complete GPUI-ready semantic color set derived from `lc_core::ThemePalette`.
@@ -100,6 +140,9 @@ pub struct DiffThemeColors {
     // AST / syntax accents
     pub ast_symbol: Hsla,
     pub ast_comment_muted: Hsla,
+
+    // Universal 12-role syntax highlighting tokens
+    pub syntax: SyntaxThemeColors,
 }
 
 impl DiffThemeColors {
@@ -180,6 +223,8 @@ impl DiffThemeColors {
 
             ast_symbol: rgba_to_hsla(p.ast_symbol),
             ast_comment_muted: rgba_to_hsla(p.ast_comment_muted),
+
+            syntax: SyntaxThemeColors::from_palette(p.syntax),
         }
     }
 
@@ -336,6 +381,8 @@ mod tests {
             assert_ne!(colors.surface_window, colors.text_primary);
             assert_ne!(colors.add_gutter, colors.del_gutter);
             assert_ne!(colors.mod_gutter, colors.move_gutter);
+            assert_ne!(colors.syntax.keyword, colors.syntax.string);
+            assert_ne!(colors.syntax.comment, colors.surface_editor);
         }
     }
 }

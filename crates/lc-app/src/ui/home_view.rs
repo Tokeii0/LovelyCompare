@@ -1,4 +1,4 @@
-//! Home Launcher view: 8 session-type cards, Quick Compare path bar, Saved Sessions, and Recent History.
+//! Home Launcher view: 10 session-type cards, Quick Compare path bar, Saved Sessions, and Recent History.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -62,6 +62,14 @@ fn session_card_description(kind: TabKind, i18n: I18n) -> &'static str {
         TabKind::ImageCompare => i18n.pick(
             "并排、卷帘、透明叠加与差异热力图，实时 SSIM/PSNR 统计",
             "Side-by-side, curtain, overlay and diff heatmap with SSIM and PSNR",
+        ),
+        TabKind::PlagiarismCompare => i18n.pick(
+            "变量归一化、AST 指纹与批量查重矩阵，生成 SHA-256 取证报告",
+            "Canonical rename, AST fingerprinting, batch matrix and SHA-256 reports",
+        ),
+        TabKind::ApkCompare => i18n.pick(
+            "Manifest 权限、DEX 字节码、SO 库 ABI 与签名指纹深度取证对比",
+            "Manifest permissions, DEX classes, SO ABI breakdown and signature diff",
         ),
         TabKind::Home => "",
     }
@@ -230,7 +238,7 @@ pub fn render_home_view<V: 'static>(
                         ),
                 ),
         )
-        // 8 Session-type cards in crisp 4 x 2 rows
+        // 10 Session-type cards in 2 uniform rows of 5 cards
         .child(
             v_flex()
                 .w_full()
@@ -246,7 +254,7 @@ pub fn render_home_view<V: 'static>(
                         .w_full()
                         .min_w_0()
                         .gap(px(12.))
-                        .children(TabKind::ALL_SESSION_CARDS.chunks(4).enumerate().map(
+                        .children(TabKind::ALL_SESSION_CARDS.chunks(5).enumerate().map(
                             |(row_ix, row_kinds)| {
                                 h_flex()
                                     .id(("session-card-row", row_ix))
@@ -259,15 +267,15 @@ pub fn render_home_view<V: 'static>(
                                         |(col_ix, kind)| {
                                             let dispatch = on_command.clone();
                                             v_flex()
-                                                .id(("session-card", row_ix * 4 + col_ix))
+                                                .id(("session-card", row_ix * 5 + col_ix))
                                                 .flex_1()
                                                 .w_0()
                                                 .min_w_0()
-                                                .h(px(100.))
+                                                .h(px(104.))
                                                 .justify_start()
                                                 .overflow_hidden()
-                                                .p(px(14.))
-                                                .gap(px(8.))
+                                                .p(px(12.))
+                                                .gap(px(6.))
                                                 .rounded(px(8.))
                                                 .bg(colors.surface_panel)
                                                 .border_1()

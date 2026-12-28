@@ -34,6 +34,7 @@ use crate::state::{
     WorkspaceState,
 };
 use crate::theme::{DiffThemeColors, apply_theme};
+use crate::ui::apk_view::ApkView;
 use crate::ui::command_palette::{CommandPaletteState, render_command_palette};
 use crate::ui::folder_view::FolderView;
 use crate::ui::git_dialog::GitPanelView;
@@ -41,6 +42,7 @@ use crate::ui::hex_view::HexView;
 use crate::ui::home_view::{HomeInputs, render_home_view};
 use crate::ui::image_view::ImageView;
 use crate::ui::merge_view::MergeView;
+use crate::ui::plagiarism_view::PlagiarismView;
 use crate::ui::settings_dialog::{
     AiConnectionCheckState, SettingsAction, SettingsDialogState, render_settings_dialog,
 };
@@ -101,6 +103,8 @@ pub enum SessionViewEntity {
     Table(Entity<TableView>),
     Hex(Entity<HexView>),
     Image(Entity<ImageView>),
+    Plagiarism(Entity<PlagiarismView>),
+    Apk(Entity<ApkView>),
 }
 
 impl SessionViewEntity {
@@ -112,6 +116,8 @@ impl SessionViewEntity {
             Self::Table(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
             Self::Hex(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
             Self::Image(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Plagiarism(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Apk(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
         }
     }
 
@@ -123,6 +129,8 @@ impl SessionViewEntity {
             Self::Table(e) => e.clone().into_any_element(),
             Self::Hex(e) => e.clone().into_any_element(),
             Self::Image(e) => e.clone().into_any_element(),
+            Self::Plagiarism(e) => e.clone().into_any_element(),
+            Self::Apk(e) => e.clone().into_any_element(),
         }
     }
 }
@@ -384,6 +392,20 @@ impl LovelyCompareShell {
                     this.handle_view_event(ev.clone(), window, cx);
                 });
                 (SessionViewEntity::Image(e), s)
+            }
+            TabKind::PlagiarismCompare => {
+                let e = cx.new(|cx| PlagiarismView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Plagiarism(e), s)
+            }
+            TabKind::ApkCompare => {
+                let e = cx.new(|cx| ApkView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Apk(e), s)
             }
             TabKind::Home => return,
         };
@@ -1399,6 +1421,8 @@ impl LovelyCompareShell {
                             TabKind::StructuredCompare,
                             TabKind::HexCompare,
                             TabKind::ImageCompare,
+                            TabKind::PlagiarismCompare,
+                            TabKind::ApkCompare,
                         ]
                         .into_iter()
                         .enumerate()
@@ -2517,6 +2541,10 @@ pub fn parse_initial_tab(raw: &str) -> Option<TabKind> {
         }
         "hex" | "hex-compare" | "hex_compare" | "binary" => Some(TabKind::HexCompare),
         "image" | "image-compare" | "image_compare" | "picture" => Some(TabKind::ImageCompare),
+        "plagiarism" | "plagiarism-compare" | "plagiarism_compare" => {
+            Some(TabKind::PlagiarismCompare)
+        }
+        "apk" | "apk-compare" | "apk_compare" => Some(TabKind::ApkCompare),
         _ => None,
     }
 }
@@ -2559,6 +2587,8 @@ mod tests {
         assert_eq!(parse_initial_tab("structured"), Some(TabKind::StructuredCompare));
         assert_eq!(parse_initial_tab("hex"), Some(TabKind::HexCompare));
         assert_eq!(parse_initial_tab("image"), Some(TabKind::ImageCompare));
+        assert_eq!(parse_initial_tab("plagiarism"), Some(TabKind::PlagiarismCompare));
+        assert_eq!(parse_initial_tab("apk"), Some(TabKind::ApkCompare));
         assert_eq!(parse_initial_tab("unknown"), None);
 
         assert_eq!(parse_initial_theme("precision-dark"), Some(ThemeId::PrecisionDark));

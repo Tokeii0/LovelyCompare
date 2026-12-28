@@ -1,0 +1,12 @@
+[package]
+name = "lc-apk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Android APK/AAB/XAPK forensic parser, manifest/DEX/native-lib/signature comparison engine for LovelyCompare."
+
+[dependencies]
+lc-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

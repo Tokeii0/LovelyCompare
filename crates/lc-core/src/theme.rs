@@ -173,6 +173,139 @@ impl RgbaColor {
         let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
         (hi + 0.05) / (lo + 0.05)
     }
+
+    /// Alpha-composite `self` over an opaque `background` color (standard sRGB source-over).
+    pub fn blend_over(self, background: Self) -> Self {
+        if self.a == 255 {
+            return self;
+        }
+        let alpha = self.a as f32 / 255.0;
+        let inv = 1.0 - alpha;
+        let r = (self.r as f32 * alpha + background.r as f32 * inv).round() as u8;
+        let g = (self.g as f32 * alpha + background.g as f32 * inv).round() as u8;
+        let b = (self.b as f32 * alpha + background.b as f32 * inv).round() as u8;
+        Self::rgb(r, g, b)
+    }
+}
+
+/// Twelve semantic syntax-highlighting token colors tuned per theme for WCAG AA legibility
+/// over both `editor_bg` and diff row highlight tints (`add`/`del`/`mod`/`move`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntaxPalette {
+    pub keyword: RgbaColor,
+    pub control_flow: RgbaColor,
+    pub string: RgbaColor,
+    pub number: RgbaColor,
+    pub comment: RgbaColor,
+    pub function: RgbaColor,
+    pub type_name: RgbaColor,
+    pub constant: RgbaColor,
+    pub operator: RgbaColor,
+    pub attribute: RgbaColor,
+    pub variable: RgbaColor,
+    pub punctuation: RgbaColor,
+}
+
+impl SyntaxPalette {
+    /// Return all 12 semantic roles paired with their role name (useful for diagnostics and tests).
+    pub const fn all_roles(self) -> [(&'static str, RgbaColor); 12] {
+        [
+            ("keyword", self.keyword),
+            ("control_flow", self.control_flow),
+            ("string", self.string),
+            ("number", self.number),
+            ("comment", self.comment),
+            ("function", self.function),
+            ("type_name", self.type_name),
+            ("constant", self.constant),
+            ("operator", self.operator),
+            ("attribute", self.attribute),
+            ("variable", self.variable),
+            ("punctuation", self.punctuation),
+        ]
+    }
+
+    /// Return the curated [`SyntaxPalette`] matching `id`.
+    pub const fn for_theme(id: ThemeId) -> Self {
+        match id {
+            ThemeId::PrecisionDark => Self::precision_dark(),
+            ThemeId::PrecisionLight => Self::precision_light(),
+            ThemeId::WarmPaper => Self::warm_paper(),
+            ThemeId::WarmCharcoal => Self::warm_charcoal(),
+        }
+    }
+
+    /// Precision Graphite Studio Dark syntax tokens over `#111317`.
+    pub const fn precision_dark() -> Self {
+        Self {
+            keyword: RgbaColor::rgb(0x78, 0xA9, 0xF6),
+            control_flow: RgbaColor::rgb(0xD6, 0x96, 0xB4),
+            string: RgbaColor::rgb(0x7B, 0xC9, 0x9A),
+            number: RgbaColor::rgb(0xE2, 0xAD, 0x6B),
+            comment: RgbaColor::rgb(0x82, 0x8D, 0x9E),
+            function: RgbaColor::rgb(0x6E, 0xC4, 0xE0),
+            type_name: RgbaColor::rgb(0xE5, 0xC5, 0x7A),
+            constant: RgbaColor::rgb(0xDF, 0x99, 0x73),
+            operator: RgbaColor::rgb(0x9E, 0xB0, 0xC7),
+            attribute: RgbaColor::rgb(0x69, 0xC2, 0xB0),
+            variable: RgbaColor::rgb(0xDD, 0xE3, 0xEC),
+            punctuation: RgbaColor::rgb(0x8E, 0x9A, 0xAB),
+        }
+    }
+
+    /// Precision Light drafting syntax tokens over `#FFFFFF`.
+    pub const fn precision_light() -> Self {
+        Self {
+            keyword: RgbaColor::rgb(0x1D, 0x56, 0xB8),
+            control_flow: RgbaColor::rgb(0x9E, 0x2F, 0x66),
+            string: RgbaColor::rgb(0x1B, 0x73, 0x45),
+            number: RgbaColor::rgb(0xA3, 0x57, 0x08),
+            comment: RgbaColor::rgb(0x5E, 0x69, 0x7A),
+            function: RgbaColor::rgb(0x0F, 0x68, 0x87),
+            type_name: RgbaColor::rgb(0x7C, 0x53, 0x08),
+            constant: RgbaColor::rgb(0xA6, 0x42, 0x1C),
+            operator: RgbaColor::rgb(0x47, 0x55, 0x69),
+            attribute: RgbaColor::rgb(0x13, 0x6D, 0x63),
+            variable: RgbaColor::rgb(0x1E, 0x24, 0x30),
+            punctuation: RgbaColor::rgb(0x56, 0x61, 0x73),
+        }
+    }
+
+    /// Warm Paper letterpress syntax tokens over `#FAF7F0`.
+    pub const fn warm_paper() -> Self {
+        Self {
+            keyword: RgbaColor::rgb(0x27, 0x55, 0x80),
+            control_flow: RgbaColor::rgb(0x8C, 0x36, 0x54),
+            string: RgbaColor::rgb(0x2B, 0x68, 0x44),
+            number: RgbaColor::rgb(0x98, 0x57, 0x12),
+            comment: RgbaColor::rgb(0x68, 0x5E, 0x52),
+            function: RgbaColor::rgb(0x23, 0x63, 0x73),
+            type_name: RgbaColor::rgb(0x78, 0x52, 0x14),
+            constant: RgbaColor::rgb(0x9C, 0x41, 0x28),
+            operator: RgbaColor::rgb(0x53, 0x4A, 0x3F),
+            attribute: RgbaColor::rgb(0x2B, 0x66, 0x5A),
+            variable: RgbaColor::rgb(0x2E, 0x28, 0x22),
+            punctuation: RgbaColor::rgb(0x62, 0x58, 0x4D),
+        }
+    }
+
+    /// Warm Charcoal candlelit studio syntax tokens over `#171512`.
+    pub const fn warm_charcoal() -> Self {
+        Self {
+            keyword: RgbaColor::rgb(0x7E, 0xAE, 0xD4),
+            control_flow: RgbaColor::rgb(0xD8, 0x96, 0xA6),
+            string: RgbaColor::rgb(0x8E, 0xC2, 0x8F),
+            number: RgbaColor::rgb(0xE0, 0xAE, 0x6A),
+            comment: RgbaColor::rgb(0x96, 0x8C, 0x7E),
+            function: RgbaColor::rgb(0x78, 0xBA, 0xC4),
+            type_name: RgbaColor::rgb(0xE3, 0xC7, 0x84),
+            constant: RgbaColor::rgb(0xDF, 0x96, 0x6E),
+            operator: RgbaColor::rgb(0xB5, 0xAA, 0x9B),
+            attribute: RgbaColor::rgb(0x7A, 0xB8, 0x9E),
+            variable: RgbaColor::rgb(0xE5, 0xDD, 0xD0),
+            punctuation: RgbaColor::rgb(0x9E, 0x94, 0x86),
+        }
+    }
 }
 
 /// Complete semantic color palette shared between GPUI views and exported HTML reports.
@@ -260,6 +393,9 @@ pub struct ThemePalette {
     // AST & code highlights
     pub ast_symbol: RgbaColor,
     pub ast_comment_muted: RgbaColor,
+
+    // Universal syntax highlighting token palette (12 semantic roles)
+    pub syntax: SyntaxPalette,
 }
 
 impl ThemePalette {
@@ -337,6 +473,8 @@ impl ThemePalette {
 
             ast_symbol: RgbaColor::rgb(0x69, 0xA7, 0xFA),
             ast_comment_muted: RgbaColor::rgb(0x67, 0x72, 0x82),
+
+            syntax: SyntaxPalette::precision_dark(),
         }
     }
 
@@ -414,6 +552,8 @@ impl ThemePalette {
 
             ast_symbol: RgbaColor::rgb(0x1D, 0x4E, 0xD8),
             ast_comment_muted: RgbaColor::rgb(0x6E, 0x79, 0x8A),
+
+            syntax: SyntaxPalette::precision_light(),
         }
     }
 
@@ -491,6 +631,8 @@ impl ThemePalette {
 
             ast_symbol: RgbaColor::rgb(0x2F, 0x6D, 0x80),
             ast_comment_muted: RgbaColor::rgb(0x84, 0x79, 0x6B),
+
+            syntax: SyntaxPalette::warm_paper(),
         }
     }
 
@@ -568,6 +710,8 @@ impl ThemePalette {
 
             ast_symbol: RgbaColor::rgb(0x7E, 0xBC, 0xCF),
             ast_comment_muted: RgbaColor::rgb(0x7A, 0x72, 0x65),
+
+            syntax: SyntaxPalette::warm_charcoal(),
         }
     }
 }
@@ -611,5 +755,40 @@ mod tests {
         assert!(alpha.to_css().starts_with("rgba(59, 130, 246, "));
 
         assert!(RgbaColor::from_hex("#XYZ").is_err());
+    }
+
+    #[test]
+    fn all_four_themes_have_wcag_aa_syntax_palette_contrast() {
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            assert_eq!(p.syntax, SyntaxPalette::for_theme(theme));
+
+            let surfaces = [
+                ("editor_bg", p.editor_bg),
+                ("diff_add_bg", p.diff_add_bg.blend_over(p.editor_bg)),
+                ("diff_del_bg", p.diff_del_bg.blend_over(p.editor_bg)),
+                ("diff_mod_bg", p.diff_mod_bg.blend_over(p.editor_bg)),
+                ("diff_move_bg", p.diff_move_bg.blend_over(p.editor_bg)),
+            ];
+
+            for (role, color) in p.syntax.all_roles() {
+                let on_editor = color.contrast_ratio(p.editor_bg);
+                assert!(
+                    on_editor >= 4.5,
+                    "Theme {:?} syntax.{role} contrast on editor_bg too low: {:.2}",
+                    theme,
+                    on_editor
+                );
+                for (surface_name, bg) in surfaces {
+                    let ratio = color.contrast_ratio(bg);
+                    assert!(
+                        ratio >= 4.2,
+                        "Theme {:?} syntax.{role} contrast on {surface_name} too low: {:.2}",
+                        theme,
+                        ratio
+                    );
+                }
+            }
+        }
     }
 }

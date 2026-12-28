@@ -31,10 +31,12 @@ pub enum TabKind {
     StructuredCompare,
     HexCompare,
     ImageCompare,
+    PlagiarismCompare,
+    ApkCompare,
 }
 
 impl TabKind {
-    pub const ALL_SESSION_CARDS: [Self; 8] = [
+    pub const ALL_SESSION_CARDS: [Self; 10] = [
         Self::FolderCompare,
         Self::FolderSync,
         Self::TextCompare,
@@ -43,6 +45,8 @@ impl TabKind {
         Self::StructuredCompare,
         Self::HexCompare,
         Self::ImageCompare,
+        Self::PlagiarismCompare,
+        Self::ApkCompare,
     ];
 
     pub const fn to_session_kind(self) -> SessionKind {
@@ -56,6 +60,8 @@ impl TabKind {
             Self::StructuredCompare => SessionKind::StructuredCompare,
             Self::HexCompare => SessionKind::HexCompare,
             Self::ImageCompare => SessionKind::ImageCompare,
+            Self::PlagiarismCompare => SessionKind::PlagiarismCompare,
+            Self::ApkCompare => SessionKind::ApkCompare,
         }
     }
 
@@ -70,6 +76,8 @@ impl TabKind {
             SessionKind::StructuredCompare => Self::StructuredCompare,
             SessionKind::HexCompare => Self::HexCompare,
             SessionKind::ImageCompare => Self::ImageCompare,
+            SessionKind::PlagiarismCompare => Self::PlagiarismCompare,
+            SessionKind::ApkCompare => Self::ApkCompare,
         }
     }
 
@@ -89,6 +97,8 @@ impl TabKind {
             Self::StructuredCompare => IconName::Braces,
             Self::HexCompare => IconName::Binary,
             Self::ImageCompare => IconName::Images,
+            Self::PlagiarismCompare => IconName::ScanSearch,
+            Self::ApkCompare => IconName::Smartphone,
         }
     }
 }

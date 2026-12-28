@@ -1,6 +1,7 @@
-//! Shared view-entity bridge (`ViewRuntimeContext` + `ViewEvent`) decoupling all 7 flagship
+//! Shared view-entity bridge (`ViewRuntimeContext` + `ViewEvent`) decoupling all 9 flagship
 //! session views (`TextDiffView`, `MergeView`, `FolderView`, `GitPanelView`, `TableView`,
-//! `HexView`, `ImageView`) from the desktop shell (`LovelyCompareShell`).
+//! `HexView`, `ImageView`, `PlagiarismView`, `ApkView`) from the desktop shell
+//! (`LovelyCompareShell`).
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;

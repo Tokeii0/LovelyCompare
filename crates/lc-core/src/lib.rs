@@ -23,5 +23,5 @@ pub use report::{
     ReportTableRow, ReportTextHunk, export_html_report, export_html_report_with_theme,
     export_json_report, export_markdown_report, export_unified_patch,
 };
-pub use theme::{RgbaColor, ThemeId, ThemePalette};
+pub use theme::{RgbaColor, SyntaxPalette, ThemeId, ThemePalette};
 pub use vfs_uri::{VfsScheme, VfsUri};
