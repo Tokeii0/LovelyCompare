@@ -1,7 +1,93 @@
-//! CLI entry point, git difftool / mergetool compatibility, headless report export, and git-setup.
-//! Skeleton crate ready for Wave 2 implementation.
+//! CLI argument parsing, Beyond Compare / `git difftool` / `git mergetool` compatibility,
+//! headless comparison report export, headless 3-way merge, and `git-setup`.
+//!
+//! `lc-app/src/main.rs` invokes [`run_cli`] before initializing GPUI:
+//! - [`CliOutcome::Exit(code)`] exits immediately with the process exit code (for headless
+//!   `report`, `headless-merge`, `git-setup`, `--help`, `--version`, or CLI errors).
+//! - [`CliOutcome::LaunchGui(request)`] starts the desktop window with the parsed initial session.
 
+pub mod args;
+pub mod error;
+pub mod git_setup;
+pub mod merge_cmd;
+pub mod report_cmd;
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+
+pub use args::{
+    CliCommand, CliInvocation, CliParseResult, CompareModeArg, DiffAlgoArg, GitSetupRequest,
+    HeadlessMergeRequest, LaunchRequest, ReportFormatArg, ReportModeArg, ReportRequest, ThemeArg,
+    infer_session_kind, normalize_legacy_args, parse_cli_args,
+};
+pub use error::{CliError, CliResult, EXIT_DIFFERENCES, EXIT_ERROR, EXIT_OK};
+pub use git_setup::{GitConfigEntry, GitSetupPlan, execute_git_setup};
 pub use lc_core::{ReportDocument, SessionKind, VfsUri};
+pub use merge_cmd::{HeadlessMergeOutput, execute_headless_merge};
+pub use report_cmd::{ReportRunOutput, execute_report, generate_report};
 
-/// Crate version marker for workspace smoke checks.
+/// Crate identifier marker for workspace smoke checks.
 pub const CRATE_NAME: &str = "lc-cli";
+
+/// Top-level dispatch outcome returned by [`run_cli`] and [`run_cli_with_io`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum CliOutcome {
+    /// Headless command, `--help`/`--version`, or error completed with this exit code.
+    Exit(i32),
+    /// Launch the GPUI desktop UI with the resolved [`LaunchRequest`].
+    LaunchGui(LaunchRequest),
+}
+
+/// Parse CLI arguments and execute headless commands using standard stdout/stderr,
+/// or return [`CliOutcome::LaunchGui`] for interactive desktop sessions.
+pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_cli_with_io(args, &mut stdout, &mut stderr)
+}
+
+/// Testable variant of [`run_cli`] accepting arbitrary output streams for stdout and stderr.
+pub fn run_cli_with_io(
+    args: impl IntoIterator<Item = OsString>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliOutcome {
+    let parsed = match parse_cli_args(args) {
+        Ok(CliParseResult::DisplayHelpOrVersion(text)) => {
+            let _ = write!(stdout, "{text}");
+            let _ = stdout.flush();
+            return CliOutcome::Exit(EXIT_OK);
+        }
+        Ok(CliParseResult::Invocation(inv)) => inv,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return CliOutcome::Exit(EXIT_ERROR);
+        }
+    };
+
+    match parsed.command {
+        CliCommand::LaunchGui(req) => CliOutcome::LaunchGui(req),
+        CliCommand::Report(req) => match execute_report(&req, stdout, stderr) {
+            Ok(out) => CliOutcome::Exit(out.exit_code),
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                CliOutcome::Exit(EXIT_ERROR)
+            }
+        },
+        CliCommand::GitSetup(req) => match execute_git_setup(&req, stdout) {
+            Ok((_plan, code)) => CliOutcome::Exit(code),
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                CliOutcome::Exit(EXIT_ERROR)
+            }
+        },
+        CliCommand::HeadlessMerge(req) => match execute_headless_merge(&req, stdout, stderr) {
+            Ok(out) => CliOutcome::Exit(out.exit_code),
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                CliOutcome::Exit(EXIT_ERROR)
+            }
+        },
+    }
+}

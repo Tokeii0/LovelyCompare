@@ -23,6 +23,7 @@ gpui-fast = ["gpui-kit/gpui-fast"]
 chrono.workspace = true
 gpui-kit.workspace = true
 lc-ai.workspace = true
+lc-cli.workspace = true
 lc-core.workspace = true
 lc-data.workspace = true
 lc-diff.workspace = true

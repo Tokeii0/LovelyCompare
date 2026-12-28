@@ -1,13 +1,77 @@
-//! Text Compare View (`TextDiffView`) — Wave 3B owns full interactive implementation
-//! (editable dual panes, Bezier diff ribbons, Global Diff Minimap, AST outline, move detection).
+//! Flagship Text Compare View (`TextDiffView`) built on GPUI Kit 1.1.
+//!
+//! Features:
+//! - Dual VFS path bars (`Local` / `zip://` / `tar://` / `sftp://` / `git://`) with live
+//!   encoding (`UTF-8`, `UTF-8 BOM`, `GBK`, `UTF-16 LE`) & EOL (`LF`, `CRLF`) switching.
+//! - Synchronized virtualized side-by-side panes (`uniform_list`), inline word-level diff
+//!   highlights (`lc_diff::diff_inline_words`), Move Detection highlights, live inline line
+//!   editing via `EditableTextDoc` with full Undo/Redo and Save.
+//! - Central 48px GPUI `canvas` Bezier Diff Ribbons (`PathBuilder::cubic_bezier_to`) including
+//!   crossing move ribbons + one-click `→` / `←` hunk copy buttons.
+//! - Right-edge 14px GPUI `canvas` Global Diff Minimap with live viewport thumb & click-to-jump.
+//! - Tree-sitter AST Semantic Mode synced to Left Dock AST Outline + Scheme B stacked
+//!   character-level Line Detail Alignment Strip (`build_line_detail_strip`).
+//! - Manual Line Alignment anchors, hunk navigation, HTML & Unified Patch report export.
 
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use lc_core::{Locale, SessionProfile};
-use lc_diff::DiffResult;
+use lc_core::{
+    ComparisonRules, DiffAlgorithmKind, DiffKind, FileFormatRule, ReportDocument,
+    ReportSection, ReportSummary, SessionKind, SessionProfile, VfsUri,
+    export_html_report_with_theme, export_unified_patch,
+};
+use lc_diff::{
+    AlignedRow, AstDiffOptions, AstDiffResult, DiffHunk, DiffImportance, DiffOptions, DiffResult,
+    DiffSide, EditableTextDoc, InlineSpan, InlineTag, LineEnding, ManualAlignment,
+    SemanticDeltaKind, SymbolKind, TextEncoding, ast_diff_for_path, build_line_detail_strip,
+    copy_hunk_left_to_right, copy_hunk_right_to_left, delete_hunk, diff_text,
+};
+use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
-use crate::state::TabKind;
-use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext, render_view_stub_frame};
+use crate::state::{AstOutlineItem, FocusedLineDetail};
+use crate::theme::DiffThemeColors;
+use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
+use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+
+const DIFF_ROW_HEIGHT_PX: f32 = 22.0;
+const CENTER_GUTTER_WIDTH_PX: f32 = 48.0;
+const MINIMAP_WIDTH_PX: f32 = 14.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffRowFilter {
+    All,
+    DiffsOnly,
+    EqualOnly,
+}
+
+#[derive(Debug, Clone)]
+struct RibbonSegment {
+    kind: DiffKind,
+    unimportant: bool,
+    left_vis_start: usize,
+    left_vis_end: usize,
+    right_vis_start: usize,
+    right_vis_end: usize,
+    left_empty: bool,
+    right_empty: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MinimapTick {
+    vis_start: usize,
+    vis_end: usize,
+    kind: DiffKind,
+    unimportant: bool,
+}
 
 pub struct TextDiffView {
     pub tab_id: Uuid,
@@ -16,6 +80,40 @@ pub struct TextDiffView {
     pub last_diff: Option<DiffResult>,
     pub focused_left_line: Option<usize>,
     pub focused_right_line: Option<usize>,
+
+    left_doc: EditableTextDoc,
+    right_doc: EditableTextDoc,
+    left_path_input: Entity<InputState>,
+    right_path_input: Entity<InputState>,
+    inline_edit_input: Entity<InputState>,
+
+    editing_target: Option<(DiffSide, usize)>,
+    last_edit_side: DiffSide,
+
+    diff_filter: DiffRowFilter,
+    algorithm: DiffAlgorithmKind,
+    ast_semantic_mode: bool,
+    ignore_whitespace: bool,
+    ignore_comments: bool,
+
+    manual_align_mode: bool,
+    manual_alignment: ManualAlignment,
+    pending_left_anchor: Option<usize>,
+
+    visible_row_indices: Vec<usize>,
+    row_to_visible: Vec<Option<usize>>,
+    hunk_first_visible: Vec<Option<usize>>,
+    selected_row: Option<usize>,
+    current_hunk_idx: Option<usize>,
+    last_ast: Option<AstDiffResult>,
+    ast_noise_hidden: usize,
+
+    list_scroll: UniformListScrollHandle,
+    minimap_bounds: Rc<Cell<Bounds<Pixels>>>,
+    is_sample: bool,
+    sample_filename: String,
+
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ViewEvent> for TextDiffView {}
@@ -25,24 +123,159 @@ impl TextDiffView {
         tab_id: Uuid,
         profile: SessionProfile,
         rt: ViewRuntimeContext,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
-        Self {
+        let initial_left_path = profile
+            .left
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let initial_right_path = profile
+            .right
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+
+        let left_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("file:///E:/left.rs  |  git://...  |  zip://...")
+                .default_value(initial_left_path)
+        });
+        let right_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("file:///E:/right.rs  |  git://...  |  zip://...")
+                .default_value(initial_right_path)
+        });
+        let inline_edit_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Edit selected line content and press Enter...")
+        });
+
+        let sub_left = cx.subscribe_in(
+            &left_path_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.load_from_inputs(window, cx);
+                }
+            },
+        );
+        let sub_right = cx.subscribe_in(
+            &right_path_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.load_from_inputs(window, cx);
+                }
+            },
+        );
+        let sub_edit = cx.subscribe_in(
+            &inline_edit_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.apply_inline_edit(window, cx);
+                }
+            },
+        );
+
+        let algorithm = profile.rules.algorithm;
+        let ast_semantic_mode = profile.rules.use_ast_semantics;
+        let ignore_whitespace = profile.rules.ignore_whitespace;
+        let ignore_comments = profile.rules.ignore_comments;
+
+        let (left_doc, right_doc, is_sample, load_error) =
+            if profile.left.is_some() || profile.right.is_some() {
+                let (l_doc, r_doc, err) = Self::read_profile_docs(&profile);
+                (l_doc, r_doc, false, err)
+            } else {
+                (
+                    EditableTextDoc::from_text(SAMPLE_AUTH_LEFT),
+                    EditableTextDoc::from_text(SAMPLE_AUTH_RIGHT),
+                    true,
+                    None,
+                )
+            };
+
+        let mut view = Self {
             tab_id,
             profile,
             rt,
             last_diff: None,
             focused_left_line: None,
             focused_right_line: None,
+            left_doc,
+            right_doc,
+            left_path_input,
+            right_path_input,
+            inline_edit_input,
+            editing_target: None,
+            last_edit_side: DiffSide::Right,
+            diff_filter: DiffRowFilter::All,
+            algorithm,
+            ast_semantic_mode,
+            ignore_whitespace,
+            ignore_comments,
+            manual_align_mode: false,
+            manual_alignment: ManualAlignment::new(),
+            pending_left_anchor: None,
+            visible_row_indices: Vec::new(),
+            row_to_visible: Vec::new(),
+            hunk_first_visible: Vec::new(),
+            selected_row: None,
+            current_hunk_idx: None,
+            last_ast: None,
+            ast_noise_hidden: 0,
+            list_scroll: UniformListScrollHandle::new(),
+            minimap_bounds: Rc::new(Cell::new(Bounds::default())),
+            is_sample,
+            sample_filename: "auth_engine.rs".into(),
+            _subscriptions: vec![sub_left, sub_right, sub_edit],
+        };
+
+        view.recompute_diff_internal();
+        if let Some(first_hunk) = view.last_diff.as_ref().and_then(|d| d.hunks.first()) {
+            view.selected_row = Some(first_hunk.row_range.start);
+            view.current_hunk_idx = Some(0);
+        } else if !view.visible_row_indices.is_empty() {
+            view.selected_row = Some(view.visible_row_indices[0]);
         }
+
+        // Emit initial outline, line detail, AI snippet, and status once the shell finishes subscribing.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.emit_shell_sync(cx);
+                if let Some(err) = load_error {
+                    cx.emit(ViewEvent::Toast {
+                        is_error: true,
+                        message: err,
+                    });
+                }
+            });
+        })
+        .detach();
+
+        view
     }
 
     pub fn sync_runtime(&mut self, rt: ViewRuntimeContext, cx: &mut Context<Self>) {
+        let rules_changed = self.rt.rules.algorithm != rt.rules.algorithm
+            || self.rt.rules.ignore_whitespace != rt.rules.ignore_whitespace
+            || self.rt.rules.ignore_comments != rt.rules.ignore_comments
+            || self.rt.rules.use_ast_semantics != rt.rules.use_ast_semantics;
         self.rt = rt;
-        cx.notify();
+        if rules_changed {
+            self.algorithm = self.rt.rules.algorithm;
+            self.ignore_whitespace = self.rt.rules.ignore_whitespace;
+            self.ignore_comments = self.rt.rules.ignore_comments;
+            self.ast_semantic_mode = self.rt.rules.use_ast_semantics;
+            self.recompute_and_emit(cx);
+        } else {
+            cx.notify();
+        }
     }
 
+    /// Jump viewport and selection to a 1-based line number (called by Left Dock AST Outline click).
     pub fn jump_to_line(
         &mut self,
         left_line: Option<usize>,
@@ -51,37 +284,2523 @@ impl TextDiffView {
     ) {
         self.focused_left_line = left_line;
         self.focused_right_line = right_line;
+
+        let target_l = left_line.map(|n| n.saturating_sub(1));
+        let target_r = right_line.map(|n| n.saturating_sub(1));
+
+        let found_row = self.last_diff.as_ref().and_then(|diff| {
+            diff.rows
+                .iter()
+                .position(|row| {
+                    (target_l.is_some() && row.left_line == target_l)
+                        || (target_r.is_some() && row.right_line == target_r)
+                })
+                .or_else(|| {
+                    diff.rows.iter().position(|row| {
+                        target_l.is_some_and(|tl| row.left_line.is_some_and(|l| l >= tl))
+                            || target_r.is_some_and(|tr| row.right_line.is_some_and(|r| r >= tr))
+                    })
+                })
+        });
+
+        if let Some(row_ix) = found_row {
+            self.selected_row = Some(row_ix);
+            if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+                self.list_scroll.scroll_to_item(vis_ix, ScrollStrategy::Center);
+            } else {
+                // Row was hidden by filter — switch back to All and scroll cleanly.
+                self.diff_filter = DiffRowFilter::All;
+                self.rebuild_visible_indices();
+                if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+                    self.list_scroll.scroll_to_item(vis_ix, ScrollStrategy::Center);
+                }
+            }
+            self.emit_selected_line_detail(cx);
+        }
+
         cx.notify();
     }
 
-    pub fn apply_ai_merge_suggestion(&mut self, _code: String, _cx: &mut Context<Self>) {}
+    /// Apply an AI-suggested replacement snippet to the currently selected hunk on the right side.
+    pub fn apply_ai_merge_suggestion(&mut self, code: String, cx: &mut Context<Self>) {
+        let Some(hunk) = self.selected_or_first_hunk() else {
+            return;
+        };
+        let new_lines: Vec<String> = code.lines().map(ToString::to_string).collect();
+        if let Ok(()) = self.right_doc.replace_range(hunk.right_range.clone(), new_lines) {
+            self.last_edit_side = DiffSide::Right;
+            self.recompute_and_emit(cx);
+            cx.emit(ViewEvent::Toast {
+                is_error: false,
+                message: self
+                    .rt
+                    .i18n()
+                    .pick("已将 AI 建议应用到右侧当前差异块", "Applied AI suggestion to right hunk")
+                    .into(),
+            });
+        }
+    }
+
+    fn read_profile_docs(
+        profile: &SessionProfile,
+    ) -> (EditableTextDoc, EditableTextDoc, Option<String>) {
+        let router = VfsRouter::new();
+        let mut errors = Vec::new();
+
+        let left_doc = match &profile.left {
+            Some(uri) => match router.read_bytes(uri) {
+                Ok(bytes) => EditableTextDoc::from_bytes(&bytes, None),
+                Err(err) => {
+                    errors.push(format!("Left: {err}"));
+                    EditableTextDoc::from_text("")
+                }
+            },
+            None => EditableTextDoc::from_text(""),
+        };
+
+        let right_doc = match &profile.right {
+            Some(uri) => match router.read_bytes(uri) {
+                Ok(bytes) => EditableTextDoc::from_bytes(&bytes, None),
+                Err(err) => {
+                    errors.push(format!("Right: {err}"));
+                    EditableTextDoc::from_text("")
+                }
+            },
+            None => EditableTextDoc::from_text(""),
+        };
+
+        let err_msg = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join(" | "))
+        };
+        (left_doc, right_doc, err_msg)
+    }
+
+    fn effective_filename(&self) -> String {
+        if self.is_sample {
+            return self.sample_filename.clone();
+        }
+        self.profile
+            .left
+            .as_ref()
+            .and_then(VfsUri::file_name)
+            .or_else(|| self.profile.right.as_ref().and_then(VfsUri::file_name))
+            .unwrap_or_else(|| "untitled.txt".into())
+    }
+
+    fn active_rules(&self) -> ComparisonRules {
+        let mut rules = self.rt.rules.clone();
+        rules.algorithm = self.algorithm;
+        rules.ignore_whitespace = self.ignore_whitespace;
+        rules.ignore_comments = self.ignore_comments;
+        rules.use_ast_semantics = self.ast_semantic_mode;
+        rules.detect_moves = true;
+        rules
+    }
+
+    fn active_grammar_rules(&self) -> Vec<lc_core::GrammarRule> {
+        let fname = self.effective_filename();
+        let ext = fname.rsplit('.').next().unwrap_or("");
+        let builtin = FileFormatRule::builtin_defaults();
+        FileFormatRule::find_for_extension(&builtin, ext)
+            .map(|r| r.grammars.clone())
+            .unwrap_or_default()
+    }
+
+    fn recompute_diff_internal(&mut self) {
+        let left_text = self.left_doc.to_text();
+        let right_text = self.right_doc.to_text();
+
+        let opts = DiffOptions {
+            rules: self.active_rules(),
+            grammar_rules: self.active_grammar_rules(),
+            manual_alignment: self.manual_alignment.clone(),
+            compute_inline: true,
+            ..DiffOptions::default()
+        };
+
+        let mut diff = match diff_text(&left_text, &right_text, &opts) {
+            Ok(d) => d,
+            Err(_) => {
+                // If an edit invalidated an anchor index, clear anchors and diff cleanly.
+                self.manual_alignment.clear();
+                let fallback = DiffOptions {
+                    manual_alignment: ManualAlignment::new(),
+                    ..opts
+                };
+                diff_text(&left_text, &right_text, &fallback).unwrap_or_else(|_| {
+                    lc_diff::diff_text_default(&left_text, &right_text)
+                })
+            }
+        };
+
+        let filename = self.effective_filename();
+        let ast_result = ast_diff_for_path(&left_text, &right_text, &filename).ok();
+        let mut noise_hidden = 0usize;
+
+        if self.ast_semantic_mode {
+            if let Some(ref ast) = ast_result {
+                let ast_opts = AstDiffOptions::default();
+                let before_unimp = diff.stats.unimportant_lines;
+                diff = ast.apply_to_text_diff(&diff, &ast_opts);
+                noise_hidden = diff
+                    .stats
+                    .unimportant_lines
+                    .saturating_sub(before_unimp)
+                    .max(ast.stats.noise_count());
+            }
+        }
+
+        self.last_ast = ast_result;
+        self.ast_noise_hidden = noise_hidden;
+        self.last_diff = Some(diff);
+        self.rebuild_visible_indices();
+
+        if let Some(sel) = self.selected_row {
+            let total = self.last_diff.as_ref().map_or(0, |d| d.rows.len());
+            if sel >= total {
+                self.selected_row = total.checked_sub(1);
+            }
+        }
+    }
+
+    fn rebuild_visible_indices(&mut self) {
+        self.visible_row_indices.clear();
+        self.row_to_visible.clear();
+        self.hunk_first_visible.clear();
+
+        let Some(diff) = &self.last_diff else {
+            return;
+        };
+        self.row_to_visible.resize(diff.rows.len(), None);
+
+        for (row_ix, row) in diff.rows.iter().enumerate() {
+            let include = match self.diff_filter {
+                DiffRowFilter::All => true,
+                DiffRowFilter::DiffsOnly => {
+                    if self.ast_semantic_mode {
+                        row.kind != DiffKind::Unchanged
+                            && row.importance == DiffImportance::Important
+                    } else {
+                        row.kind != DiffKind::Unchanged
+                    }
+                }
+                DiffRowFilter::EqualOnly => {
+                    row.kind == DiffKind::Unchanged
+                        || (self.ast_semantic_mode && row.importance == DiffImportance::Unimportant)
+                }
+            };
+
+            if include {
+                let vis_ix = self.visible_row_indices.len();
+                self.visible_row_indices.push(row_ix);
+                self.row_to_visible[row_ix] = Some(vis_ix);
+            }
+        }
+
+        self.hunk_first_visible.reserve(diff.hunks.len());
+        for hunk in &diff.hunks {
+            let first = hunk
+                .row_range
+                .clone()
+                .find_map(|r_ix| self.row_to_visible.get(r_ix).copied().flatten());
+            self.hunk_first_visible.push(first);
+        }
+    }
+
+    fn recompute_and_emit(&mut self, cx: &mut Context<Self>) {
+        self.recompute_diff_internal();
+        self.emit_shell_sync(cx);
+        cx.notify();
+    }
+
+    fn emit_shell_sync(&self, cx: &mut Context<Self>) {
+        self.emit_status(cx);
+        self.emit_ast_outline(cx);
+        self.emit_selected_line_detail(cx);
+        self.emit_ai_context(cx);
+    }
+
+    fn emit_status(&self, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let (summary, badge) = if let Some(diff) = &self.last_diff {
+            let s = &diff.stats;
+            let text = format!(
+                "{:?}  +{}  -{}  ~{}  {} {}",
+                diff.algorithm,
+                s.added_lines,
+                s.removed_lines,
+                s.modified_lines,
+                if s.moved_blocks > 0 {
+                    format!("⇄{}", s.moved_blocks)
+                } else {
+                    String::new()
+                },
+                if self.ast_semantic_mode && self.ast_noise_hidden > 0 {
+                    format!(
+                        "({} {})",
+                        i18n.pick("AST降噪", "AST muted"),
+                        self.ast_noise_hidden
+                    )
+                } else {
+                    String::new()
+                }
+            )
+            .trim()
+            .to_string();
+            let badge = if diff.is_identical() {
+                Some(i18n.pick("完全相同", "Identical").into())
+            } else {
+                Some(format!("{} {}", s.hunk_count, i18n.pick("处差异", "hunks")))
+            };
+            (text, badge)
+        } else {
+            (String::new(), None)
+        };
+
+        let enc_eol = format!(
+            "{} {}",
+            self.left_doc.encoding().name().replace(' ', "-"),
+            self.left_doc.line_ending().label()
+        );
+        cx.emit(ViewEvent::UpdateStatus {
+            tab_id: self.tab_id,
+            badge,
+            summary,
+            encoding_eol: Some(enc_eol),
+            dirty: self.left_doc.is_dirty() || self.right_doc.is_dirty(),
+        });
+    }
+
+    fn emit_ast_outline(&self, cx: &mut Context<Self>) {
+        let items: Vec<AstOutlineItem> = if let Some(ref ast) = self.last_ast {
+            let opts = if self.ast_semantic_mode {
+                AstDiffOptions::default()
+            } else {
+                AstDiffOptions {
+                    hide_formatting_only: false,
+                    hide_comment_only: false,
+                    hide_unchanged: false,
+                }
+            };
+            ast.visible_deltas(&opts)
+                .into_iter()
+                .map(|flat| {
+                    let left_1 = flat.left_lines.as_ref().map(|r| r.start + 1);
+                    let right_1 = flat.right_lines.as_ref().map(|r| r.start + 1);
+                    let display_line = right_1.or(left_1).unwrap_or(1);
+                    let indent = "  ".repeat(flat.depth);
+                    AstOutlineItem {
+                        name: format!("{indent}{}", flat.name),
+                        kind_label: symbol_kind_short(flat.kind).into(),
+                        line: display_line,
+                        left_line: left_1,
+                        right_line: right_1,
+                        diff_kind: semantic_to_diff_kind(flat.delta),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        cx.emit(ViewEvent::UpdateAstOutline {
+            tab_id: self.tab_id,
+            items,
+        });
+    }
+
+    fn emit_selected_line_detail(&self, cx: &mut Context<Self>) {
+        let Some(diff) = &self.last_diff else {
+            cx.emit(ViewEvent::UpdateLineDetail(None));
+            return;
+        };
+        let row = self
+            .selected_row
+            .and_then(|ix| diff.rows.get(ix))
+            .or_else(|| diff.rows.iter().find(|r| r.kind != DiffKind::Unchanged))
+            .or_else(|| diff.rows.first());
+
+        let Some(row) = row else {
+            cx.emit(ViewEvent::UpdateLineDetail(None));
+            return;
+        };
+
+        let l_txt = row.left_text.as_deref().unwrap_or("");
+        let r_txt = row.right_text.as_deref().unwrap_or("");
+        let strip = build_line_detail_strip(l_txt, r_txt);
+        let left_spans = strip
+            .left_spans
+            .iter()
+            .filter(|s| s.tag == InlineTag::Delete)
+            .map(|s| (s.byte_range.start, s.byte_range.end))
+            .collect();
+        let right_spans = strip
+            .right_spans
+            .iter()
+            .filter(|s| s.tag == InlineTag::Insert)
+            .map(|s| (s.byte_range.start, s.byte_range.end))
+            .collect();
+
+        cx.emit(ViewEvent::UpdateLineDetail(Some(FocusedLineDetail {
+            left_line: row.left_line.map(|n| n + 1),
+            right_line: row.right_line.map(|n| n + 1),
+            left_text: l_txt.to_string(),
+            right_text: r_txt.to_string(),
+            left_spans,
+            right_spans,
+        })));
+    }
+
+    fn emit_ai_context(&self, cx: &mut Context<Self>) {
+        let Some(diff) = &self.last_diff else {
+            return;
+        };
+        let label = self.effective_filename();
+        let mut doc = ReportDocument::new(
+            format!("Diff {label}"),
+            SessionKind::TextCompare,
+            &label,
+            &label,
+        );
+        doc.sections.push(ReportSection::TextDiff {
+            left_path: label.clone(),
+            right_path: label.clone(),
+            hunks: diff.to_report_hunks(2),
+        });
+        let patch = export_unified_patch(&doc);
+        let diff_text = if patch.trim().is_empty() {
+            format!("Files ({label}) are identical.")
+        } else {
+            patch
+        };
+        cx.emit(ViewEvent::UpdateAiContext { label, diff_text });
+    }
+
+    fn load_from_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let left_raw = self.left_path_input.read(cx).value().trim().to_string();
+        let right_raw = self.right_path_input.read(cx).value().trim().to_string();
+
+        if left_raw.is_empty() && right_raw.is_empty() {
+            self.left_doc = EditableTextDoc::from_text(SAMPLE_AUTH_LEFT);
+            self.right_doc = EditableTextDoc::from_text(SAMPLE_AUTH_RIGHT);
+            self.is_sample = true;
+            self.editing_target = None;
+            self.manual_alignment.clear();
+            self.recompute_and_emit(cx);
+            cx.emit(ViewEvent::Toast {
+                is_error: false,
+                message: i18n
+                    .pick("已加载内置 auth_engine.rs 演示样例", "Loaded built-in auth_engine.rs sample")
+                    .into(),
+            });
+            return;
+        }
+
+        let left_uri = if left_raw.is_empty() {
+            None
+        } else {
+            match VfsUri::parse(&left_raw) {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    cx.emit(ViewEvent::Toast {
+                        is_error: true,
+                        message: format!("Left URI error: {err}"),
+                    });
+                    return;
+                }
+            }
+        };
+        let right_uri = if right_raw.is_empty() {
+            None
+        } else {
+            match VfsUri::parse(&right_raw) {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    cx.emit(ViewEvent::Toast {
+                        is_error: true,
+                        message: format!("Right URI error: {err}"),
+                    });
+                    return;
+                }
+            }
+        };
+
+        self.profile.left = left_uri;
+        self.profile.right = right_uri;
+        let (l_doc, r_doc, err) = Self::read_profile_docs(&self.profile);
+        self.left_doc = l_doc;
+        self.right_doc = r_doc;
+        self.is_sample = false;
+        self.editing_target = None;
+        self.manual_alignment.clear();
+        self.selected_row = None;
+        self.current_hunk_idx = None;
+        self.recompute_and_emit(cx);
+
+        if let Some(first_hunk) = self.last_diff.as_ref().and_then(|d| d.hunks.first()) {
+            let r = first_hunk.row_range.start;
+            self.selected_row = Some(r);
+            self.current_hunk_idx = Some(0);
+            if let Some(vis) = self.row_to_visible.get(r).copied().flatten() {
+                self.list_scroll.scroll_to_item(vis, ScrollStrategy::Center);
+            }
+            self.emit_selected_line_detail(cx);
+        }
+
+        let _ = window;
+        if let Some(err_msg) = err {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: err_msg,
+            });
+        } else {
+            let msg = format!(
+                "{}: {}",
+                i18n.pick("已加载文本对比", "Loaded text comparison"),
+                self.effective_filename()
+            );
+            cx.emit(ViewEvent::LogOperation(msg.clone()));
+            cx.emit(ViewEvent::Toast {
+                is_error: false,
+                message: msg,
+            });
+        }
+    }
+
+    fn swap_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        std::mem::swap(&mut self.left_doc, &mut self.right_doc);
+        std::mem::swap(&mut self.profile.left, &mut self.profile.right);
+        let l_val = self.left_path_input.read(cx).value();
+        let r_val = self.right_path_input.read(cx).value();
+        self.left_path_input
+            .update(cx, |s, cx| s.set_value(r_val, window, cx));
+        self.right_path_input
+            .update(cx, |s, cx| s.set_value(l_val, window, cx));
+        self.manual_alignment.clear();
+        self.editing_target = None;
+        self.recompute_and_emit(cx);
+    }
+
+    fn cycle_encoding(&mut self, side: DiffSide, cx: &mut Context<Self>) {
+        let doc = match side {
+            DiffSide::Left => &mut self.left_doc,
+            DiffSide::Right => &mut self.right_doc,
+        };
+        let next = match doc.encoding() {
+            TextEncoding::Utf8 => TextEncoding::Utf8Bom,
+            TextEncoding::Utf8Bom => TextEncoding::Gbk,
+            TextEncoding::Gbk => TextEncoding::Utf16Le,
+            TextEncoding::Utf16Le => TextEncoding::Utf16Be,
+            TextEncoding::Utf16Be => TextEncoding::ShiftJis,
+            TextEncoding::ShiftJis => TextEncoding::Gb18030,
+            TextEncoding::Gb18030 => TextEncoding::Utf8,
+        };
+        doc.set_encoding(next);
+        self.emit_status(cx);
+        cx.notify();
+    }
+
+    fn cycle_eol(&mut self, side: DiffSide, cx: &mut Context<Self>) {
+        let doc = match side {
+            DiffSide::Left => &mut self.left_doc,
+            DiffSide::Right => &mut self.right_doc,
+        };
+        let next = match doc.line_ending() {
+            LineEnding::Lf | LineEnding::Mixed => LineEnding::Crlf,
+            LineEnding::Crlf => LineEnding::Cr,
+            LineEnding::Cr => LineEnding::Lf,
+        };
+        doc.set_line_ending(next);
+        self.recompute_and_emit(cx);
+    }
+
+    fn copy_hunk(&mut self, hunk_id: usize, left_to_right: bool, cx: &mut Context<Self>) {
+        let Some(hunk) = self
+            .last_diff
+            .as_ref()
+            .and_then(|d| d.hunks.get(hunk_id))
+            .cloned()
+        else {
+            return;
+        };
+        let res = if left_to_right {
+            self.last_edit_side = DiffSide::Right;
+            copy_hunk_left_to_right(&self.left_doc, &mut self.right_doc, &hunk)
+        } else {
+            self.last_edit_side = DiffSide::Left;
+            copy_hunk_right_to_left(&mut self.left_doc, &self.right_doc, &hunk)
+        };
+
+        match res {
+            Ok(()) => {
+                self.editing_target = None;
+                self.recompute_and_emit(cx);
+                let msg = if left_to_right {
+                    self.rt
+                        .i18n()
+                        .pick("已复制差异块到右侧", "Copied hunk Left → Right")
+                } else {
+                    self.rt
+                        .i18n()
+                        .pick("已复制差异块到左侧", "Copied hunk Right → Left")
+                };
+                cx.emit(ViewEvent::LogOperation(format!("{msg} (#{hunk_id})")));
+            }
+            Err(err) => {
+                cx.emit(ViewEvent::Toast {
+                    is_error: true,
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    fn delete_selected_hunk(&mut self, side: DiffSide, cx: &mut Context<Self>) {
+        let Some(hunk) = self.selected_or_first_hunk() else {
+            return;
+        };
+        let res = match side {
+            DiffSide::Left => {
+                self.last_edit_side = DiffSide::Left;
+                delete_hunk(&mut self.left_doc, DiffSide::Left, &hunk)
+            }
+            DiffSide::Right => {
+                self.last_edit_side = DiffSide::Right;
+                delete_hunk(&mut self.right_doc, DiffSide::Right, &hunk)
+            }
+        };
+        if let Err(err) = res {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: err.to_string(),
+            });
+        } else {
+            self.editing_target = None;
+            self.recompute_and_emit(cx);
+        }
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        let changed = match self.last_edit_side {
+            DiffSide::Right => self.right_doc.undo() || self.left_doc.undo(),
+            DiffSide::Left => self.left_doc.undo() || self.right_doc.undo(),
+        };
+        if changed {
+            self.editing_target = None;
+            self.recompute_and_emit(cx);
+        }
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        let changed = match self.last_edit_side {
+            DiffSide::Right => self.right_doc.redo() || self.left_doc.redo(),
+            DiffSide::Left => self.left_doc.redo() || self.right_doc.redo(),
+        };
+        if changed {
+            self.editing_target = None;
+            self.recompute_and_emit(cx);
+        }
+    }
+
+    fn save_dirty_docs(&mut self, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let router = VfsRouter::new();
+        let mut saved_any = false;
+        let mut errors = Vec::new();
+
+        let left_input_uri = {
+            let raw = self.left_path_input.read(cx).value().trim().to_string();
+            if raw.is_empty() {
+                None
+            } else {
+                VfsUri::parse(&raw).ok()
+            }
+        };
+        let right_input_uri = {
+            let raw = self.right_path_input.read(cx).value().trim().to_string();
+            if raw.is_empty() {
+                None
+            } else {
+                VfsUri::parse(&raw).ok()
+            }
+        };
+
+        let left_target = self.profile.left.clone().or(left_input_uri);
+        let right_target = self.profile.right.clone().or(right_input_uri);
+
+        for (side, uri_opt, doc) in [
+            (DiffSide::Left, left_target, &mut self.left_doc),
+            (DiffSide::Right, right_target, &mut self.right_doc),
+        ] {
+            if !doc.is_dirty() {
+                continue;
+            }
+            let Some(uri) = uri_opt else {
+                let side_label = match side {
+                    DiffSide::Left => i18n.pick("左侧", "Left"),
+                    DiffSide::Right => i18n.pick("右侧", "Right"),
+                };
+                errors.push(format!(
+                    "{side_label}: {}",
+                    i18n.pick("请先在路径栏填写目标保存路径", "Enter a target file path before saving")
+                ));
+                continue;
+            };
+            match doc.to_bytes().and_then(|bytes| {
+                router
+                    .write_bytes(&uri, &bytes)
+                    .map_err(|e| lc_diff::DiffError::Io(std::io::Error::other(e.to_string())))
+            }) {
+                Ok(()) => {
+                    doc.mark_saved();
+                    match side {
+                        DiffSide::Left => self.profile.left = Some(uri.clone()),
+                        DiffSide::Right => self.profile.right = Some(uri.clone()),
+                    }
+                    saved_any = true;
+                    cx.emit(ViewEvent::LogOperation(format!(
+                        "{}: {}",
+                        i18n.pick("已保存文件", "Saved file"),
+                        uri.display_short()
+                    )));
+                }
+                Err(err) => errors.push(format!("{}: {err}", uri.display_short())),
+            }
+        }
+
+        self.emit_status(cx);
+        cx.notify();
+
+        if !errors.is_empty() {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: errors.join(" | "),
+            });
+        } else if saved_any {
+            cx.emit(ViewEvent::Toast {
+                is_error: false,
+                message: i18n.pick("文件保存成功", "Saved changes successfully").into(),
+            });
+        } else {
+            cx.emit(ViewEvent::Toast {
+                is_error: false,
+                message: i18n.pick("当前没有未保存的更改", "No unsaved modifications").into(),
+            });
+        }
+    }
+
+    fn export_report(&self, as_html: bool, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let Some(diff) = &self.last_diff else {
+            return;
+        };
+
+        let left_label = self
+            .profile
+            .left
+            .as_ref()
+            .map(VfsUri::display_short)
+            .unwrap_or_else(|| format!("{} (Left)", self.effective_filename()));
+        let right_label = self
+            .profile
+            .right
+            .as_ref()
+            .map(VfsUri::display_short)
+            .unwrap_or_else(|| format!("{} (Right)", self.effective_filename()));
+
+        let mut doc = ReportDocument::new(
+            format!("LovelyCompare — {}", self.effective_filename()),
+            SessionKind::TextCompare,
+            left_label.clone(),
+            right_label.clone(),
+        );
+        doc.summary = ReportSummary {
+            total_items: diff.stats.total_rows,
+            equal: diff.stats.equal_lines,
+            added: diff.stats.added_lines,
+            removed: diff.stats.removed_lines,
+            modified: diff.stats.modified_lines,
+            moved: diff.stats.moved_lines,
+            conflicts: 0,
+        };
+        doc.sections.push(ReportSection::TextDiff {
+            left_path: left_label,
+            right_path: right_label,
+            hunks: diff.to_report_hunks(3),
+        });
+
+        let (ext, content) = if as_html {
+            (
+                "html",
+                export_html_report_with_theme(&doc, self.rt.theme_id.palette()),
+            )
+        } else {
+            ("patch", export_unified_patch(&doc))
+        };
+
+        let out_path = std::env::temp_dir().join(format!(
+            "lovelycompare_{}_{}.{ext}",
+            self.effective_filename().replace('.', "_"),
+            chrono::Local::now().format("%H%M%S")
+        ));
+
+        match std::fs::write(&out_path, content) {
+            Ok(()) => {
+                let msg = format!(
+                    "{}: {}",
+                    i18n.pick("已导出报告", "Exported report"),
+                    out_path.display()
+                );
+                cx.emit(ViewEvent::LogOperation(msg.clone()));
+                cx.emit(ViewEvent::Toast {
+                    is_error: false,
+                    message: msg,
+                });
+            }
+            Err(err) => {
+                cx.emit(ViewEvent::Toast {
+                    is_error: true,
+                    message: format!("Export failed: {err}"),
+                });
+            }
+        }
+    }
+
+    fn jump_hunk(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(diff) = &self.last_diff else {
+            return;
+        };
+        if diff.hunks.is_empty() {
+            return;
+        }
+        let anchor_row = self.selected_row.unwrap_or(0);
+        let important_only = self.ast_semantic_mode;
+        let next_hunk = if forward {
+            diff.next_hunk(anchor_row, important_only)
+                .or_else(|| {
+                    diff.hunks
+                        .iter()
+                        .find(|h| !important_only || h.importance == DiffImportance::Important)
+                })
+                .or_else(|| diff.hunks.first())
+        } else {
+            diff.prev_hunk(anchor_row, important_only)
+                .or_else(|| {
+                    diff.hunks
+                        .iter()
+                        .rev()
+                        .find(|h| !important_only || h.importance == DiffImportance::Important)
+                })
+                .or_else(|| diff.hunks.last())
+        };
+
+        if let Some(hunk) = next_hunk {
+            let hunk_id = hunk.id;
+            let row_ix = hunk.row_range.start;
+            self.current_hunk_idx = Some(hunk_id);
+            self.selected_row = Some(row_ix);
+            if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+                self.list_scroll.scroll_to_item(vis_ix, ScrollStrategy::Center);
+            }
+            self.emit_selected_line_detail(cx);
+            cx.notify();
+        }
+    }
+
+    fn selected_or_first_hunk(&self) -> Option<DiffHunk> {
+        let diff = self.last_diff.as_ref()?;
+        if let Some(row_ix) = self.selected_row {
+            if let Some(hid) = diff.rows.get(row_ix).and_then(|r| r.hunk_id) {
+                return diff.hunks.get(hid).cloned();
+            }
+        }
+        self.current_hunk_idx
+            .and_then(|id| diff.hunks.get(id).cloned())
+            .or_else(|| diff.hunks.first().cloned())
+    }
+
+    fn start_inline_edit(&mut self, side: DiffSide, line_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let content = match side {
+            DiffSide::Left => self.left_doc.line(line_idx),
+            DiffSide::Right => self.right_doc.line(line_idx),
+        };
+        let Some(text) = content else {
+            return;
+        };
+        let owned = text.to_string();
+        self.editing_target = Some((side, line_idx));
+        self.inline_edit_input
+            .update(cx, |s, cx| s.set_value(owned, window, cx));
+        cx.notify();
+    }
+
+    fn apply_inline_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((side, line_idx)) = self.editing_target.take() else {
+            return;
+        };
+        let new_val = self.inline_edit_input.read(cx).value().to_string();
+        let res = match side {
+            DiffSide::Left => {
+                self.last_edit_side = DiffSide::Left;
+                self.left_doc.replace_line(line_idx, new_val)
+            }
+            DiffSide::Right => {
+                self.last_edit_side = DiffSide::Right;
+                self.right_doc.replace_line(line_idx, new_val)
+            }
+        };
+        if let Err(err) = res {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: err.to_string(),
+            });
+        } else {
+            self.recompute_and_emit(cx);
+        }
+    }
+
+    fn handle_row_click(
+        &mut self,
+        row_ix: usize,
+        clicked_side: DiffSide,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_row = Some(row_ix);
+        if let Some(row) = self.last_diff.as_ref().and_then(|d| d.rows.get(row_ix)) {
+            self.current_hunk_idx = row.hunk_id;
+            self.focused_left_line = row.left_line.map(|n| n + 1);
+            self.focused_right_line = row.right_line.map(|n| n + 1);
+
+            if self.manual_align_mode {
+                match clicked_side {
+                    DiffSide::Left => {
+                        if let Some(l) = row.left_line {
+                            self.pending_left_anchor = Some(l);
+                        }
+                    }
+                    DiffSide::Right => {
+                        if let (Some(l), Some(r)) = (self.pending_left_anchor, row.right_line) {
+                            match self.manual_alignment.add_anchor(l, r) {
+                                Ok(()) => {
+                                    self.pending_left_anchor = None;
+                                    self.recompute_and_emit(cx);
+                                    cx.emit(ViewEvent::Toast {
+                                        is_error: false,
+                                        message: format!(
+                                            "{} L{} ↔ R{}",
+                                            self.rt.i18n().pick("已对齐行", "Aligned lines"),
+                                            l + 1,
+                                            r + 1
+                                        ),
+                                    });
+                                    return;
+                                }
+                                Err(err) => {
+                                    cx.emit(ViewEvent::Toast {
+                                        is_error: true,
+                                        message: err.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.emit_selected_line_detail(cx);
+        cx.notify();
+    }
+
+    fn collect_ribbon_segments(&self) -> Vec<RibbonSegment> {
+        let Some(diff) = &self.last_diff else {
+            return Vec::new();
+        };
+        let mut segs = Vec::with_capacity(diff.hunks.len() + diff.moves.len());
+
+        for hunk in &diff.hunks {
+            // Moved hunks are rendered by the true cross-gutter move ribbons below.
+            if hunk.kind == DiffKind::Moved && hunk.move_id.is_some() {
+                continue;
+            }
+            let Some((vis_start, vis_end)) = self.visible_span_for_rows(hunk.row_range.clone())
+            else {
+                continue;
+            };
+            segs.push(RibbonSegment {
+                kind: hunk.kind,
+                unimportant: hunk.importance == DiffImportance::Unimportant,
+                left_vis_start: vis_start,
+                left_vis_end: vis_end,
+                right_vis_start: vis_start,
+                right_vis_end: vis_end,
+                left_empty: hunk.left_range.is_empty(),
+                right_empty: hunk.right_range.is_empty(),
+            });
+        }
+
+        // True cross-pane Bezier move ribbons linking source_range (Left) to dest_range (Right).
+        for mv in &diff.moves {
+            let left_span = self.visible_span_for_side_lines(DiffSide::Left, mv.source_range.clone());
+            let right_span =
+                self.visible_span_for_side_lines(DiffSide::Right, mv.dest_range.clone());
+            if let (Some((ls, le)), Some((rs, re))) = (left_span, right_span) {
+                segs.push(RibbonSegment {
+                    kind: DiffKind::Moved,
+                    unimportant: false,
+                    left_vis_start: ls,
+                    left_vis_end: le,
+                    right_vis_start: rs,
+                    right_vis_end: re,
+                    left_empty: false,
+                    right_empty: false,
+                });
+            }
+        }
+
+        segs
+    }
+
+    fn collect_minimap_ticks(&self) -> Vec<MinimapTick> {
+        let Some(diff) = &self.last_diff else {
+            return Vec::new();
+        };
+        diff.hunks
+            .iter()
+            .filter_map(|h| {
+                let (vs, ve) = self.visible_span_for_rows(h.row_range.clone())?;
+                Some(MinimapTick {
+                    vis_start: vs,
+                    vis_end: ve,
+                    kind: h.kind,
+                    unimportant: h.importance == DiffImportance::Unimportant,
+                })
+            })
+            .collect()
+    }
+
+    fn visible_span_for_rows(&self, row_range: Range<usize>) -> Option<(usize, usize)> {
+        let mut first: Option<usize> = None;
+        let mut last: usize = 0;
+        for r_ix in row_range {
+            if let Some(vis) = self.row_to_visible.get(r_ix).copied().flatten() {
+                first.get_or_insert(vis);
+                last = vis + 1;
+            }
+        }
+        first.map(|s| (s, last))
+    }
+
+    fn visible_span_for_side_lines(
+        &self,
+        side: DiffSide,
+        line_range: Range<usize>,
+    ) -> Option<(usize, usize)> {
+        let diff = self.last_diff.as_ref()?;
+        let mut first: Option<usize> = None;
+        let mut last: usize = 0;
+        for (row_ix, row) in diff.rows.iter().enumerate() {
+            let matched = match side {
+                DiffSide::Left => row.left_line.is_some_and(|l| line_range.contains(&l)),
+                DiffSide::Right => row.right_line.is_some_and(|r| line_range.contains(&r)),
+            };
+            if matched {
+                if let Some(vis) = self.row_to_visible.get(row_ix).copied().flatten() {
+                    first.get_or_insert(vis);
+                    last = vis + 1;
+                }
+            }
+        }
+        first.map(|s| (s, last))
+    }
+
+    // =========================================================================
+    // Rendering
+    // =========================================================================
+
+    fn render_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let left_dirty = self.left_doc.is_dirty();
+        let right_dirty = self.right_doc.is_dirty();
+        let left_enc = self.left_doc.encoding().name();
+        let left_eol = self.left_doc.line_ending().label();
+        let right_enc = self.right_doc.encoding().name();
+        let right_eol = self.right_doc.line_ending().label();
+
+        h_flex()
+            .h(px(36.))
+            .w_full()
+            .px(px(8.))
+            .gap(px(6.))
+            .items_center()
+            .bg(c.surface_panel)
+            // Left path + dirty marker + encoding/EOL
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .items_center()
+                    .child(status_dot(if left_dirty { c.warning } else { c.del_gutter }))
+                    .when(left_dirty, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c.warning)
+                                .child("*"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.left_path_input).xsmall().cleanable(true)),
+                    )
+                    .child(
+                        Button::new("td-left-enc")
+                            .ghost()
+                            .xsmall()
+                            .label(format!("{left_enc}"))
+                            .tooltip(i18n.pick("切换左侧文件编码", "Cycle left file encoding"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_encoding(DiffSide::Left, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("td-left-eol")
+                            .ghost()
+                            .xsmall()
+                            .label(left_eol)
+                            .tooltip(i18n.pick("切换左侧换行符", "Cycle left line ending"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_eol(DiffSide::Left, cx);
+                            })),
+                    ),
+            )
+            // Swap sides
+            .child(
+                Button::new("td-swap")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ArrowLeftRight)
+                    .tooltip(i18n.t("toolbar.swap_sides"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.swap_sides(window, cx);
+                    })),
+            )
+            // Right path + dirty marker + encoding/EOL
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .items_center()
+                    .child(status_dot(if right_dirty { c.warning } else { c.add_gutter }))
+                    .when(right_dirty, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c.warning)
+                                .child("*"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.right_path_input).xsmall().cleanable(true)),
+                    )
+                    .child(
+                        Button::new("td-right-enc")
+                            .ghost()
+                            .xsmall()
+                            .label(format!("{right_enc}"))
+                            .tooltip(i18n.pick("切换右侧文件编码", "Cycle right file encoding"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_encoding(DiffSide::Right, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("td-right-eol")
+                            .ghost()
+                            .xsmall()
+                            .label(right_eol)
+                            .tooltip(i18n.pick("切换右侧换行符", "Cycle right line ending"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_eol(DiffSide::Right, cx);
+                            })),
+                    ),
+            )
+            // Load / Reload button
+            .child(
+                Button::new("td-load")
+                    .secondary()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .label(i18n.pick("加载", "Load"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.load_from_inputs(window, cx);
+                    })),
+            )
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let hunk_total = self.last_diff.as_ref().map_or(0, |d| d.hunks.len());
+        let hunk_cur = self.current_hunk_idx.map(|i| i + 1).unwrap_or(0);
+        let can_undo = self.left_doc.can_undo() || self.right_doc.can_undo();
+        let can_redo = self.left_doc.can_redo() || self.right_doc.can_redo();
+        let any_dirty = self.left_doc.is_dirty() || self.right_doc.is_dirty();
+
+        let algo_label = match self.algorithm {
+            DiffAlgorithmKind::Histogram => "Histogram",
+            DiffAlgorithmKind::Patience => "Patience",
+            DiffAlgorithmKind::Myers => "Myers",
+        };
+
+        h_flex()
+            .h(px(36.))
+            .w_full()
+            .px(px(8.))
+            .gap(px(4.))
+            .items_center()
+            .justify_between()
+            .bg(c.surface_toolbar)
+            .overflow_hidden()
+            // Left controls: filter + algorithm + AST + rules
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .items_center()
+                    // Filter pills
+                    .child(self.filter_pill(
+                        "td-flt-all",
+                        i18n.pick("全部", "All"),
+                        DiffRowFilter::All,
+                        cx,
+                    ))
+                    .child(self.filter_pill(
+                        "td-flt-diff",
+                        i18n.pick("差异", "Diffs"),
+                        DiffRowFilter::DiffsOnly,
+                        cx,
+                    ))
+                    .child(self.filter_pill(
+                        "td-flt-eq",
+                        i18n.pick("相同", "Equal"),
+                        DiffRowFilter::EqualOnly,
+                        cx,
+                    ))
+                    .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
+                    // Algorithm switcher
+                    .child(
+                        Button::new("td-algo")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::SlidersHorizontal)
+                            .label(algo_label)
+                            .tooltip(i18n.pick(
+                                "切换 Diff 算法 (Histogram / Patience / Myers)",
+                                "Switch Diff Algorithm (Histogram / Patience / Myers)",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.algorithm = match this.algorithm {
+                                    DiffAlgorithmKind::Histogram => DiffAlgorithmKind::Patience,
+                                    DiffAlgorithmKind::Patience => DiffAlgorithmKind::Myers,
+                                    DiffAlgorithmKind::Myers => DiffAlgorithmKind::Histogram,
+                                };
+                                this.recompute_and_emit(cx);
+                            })),
+                    )
+                    // AST Semantic Mode toggle
+                    .child(
+                        Button::new("td-ast-mode")
+                            .map(|b| {
+                                if self.ast_semantic_mode {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .xsmall()
+                            .icon(IconName::Braces)
+                            .label(if self.ast_semantic_mode && self.ast_noise_hidden > 0 {
+                                format!("AST ({})", self.ast_noise_hidden)
+                            } else {
+                                "AST".to_string()
+                            })
+                            .tooltip(i18n.pick(
+                                "开启 Tree-sitter AST 语义模式，自动降噪格式化与纯注释变更",
+                                "Toggle Tree-sitter AST Semantic Mode to suppress formatting/comment noise",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ast_semantic_mode = !this.ast_semantic_mode;
+                                this.recompute_and_emit(cx);
+                            })),
+                    )
+                    // Ignore whitespace
+                    .child(
+                        Button::new("td-ign-ws")
+                            .map(|b| if self.ignore_whitespace { b.secondary() } else { b.ghost() })
+                            .xsmall()
+                            .label(i18n.pick("空白", "WS"))
+                            .tooltip(i18n.pick("忽略空白字符差异", "Ignore whitespace differences"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ignore_whitespace = !this.ignore_whitespace;
+                                this.recompute_and_emit(cx);
+                            })),
+                    )
+                    // Ignore comments
+                    .child(
+                        Button::new("td-ign-cmt")
+                            .map(|b| if self.ignore_comments { b.secondary() } else { b.ghost() })
+                            .xsmall()
+                            .label(i18n.pick("注释", "Cmt"))
+                            .tooltip(i18n.pick("忽略注释差异", "Ignore comment differences"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ignore_comments = !this.ignore_comments;
+                                this.recompute_and_emit(cx);
+                            })),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
+                    // Manual Line Alignment toggle
+                    .child(
+                        Button::new("td-manual-align")
+                            .map(|b| {
+                                if self.manual_align_mode || !self.manual_alignment.is_empty() {
+                                    b.secondary()
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .xsmall()
+                            .icon(IconName::Anchor)
+                            .label(if self.manual_alignment.is_empty() {
+                                i18n.pick("对齐", "Align").to_string()
+                            } else {
+                                format!(
+                                    "{} ({})",
+                                    i18n.pick("对齐", "Align"),
+                                    self.manual_alignment.anchors.len()
+                                )
+                            })
+                            .tooltip(i18n.pick(
+                                "手动指定左右行对齐锚点并分段重算 Diff",
+                                "Manually anchor left & right lines and re-diff segments",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.manual_align_mode = !this.manual_align_mode;
+                                this.pending_left_anchor = None;
+                                cx.notify();
+                            })),
+                    )
+                    .when(!self.manual_alignment.is_empty(), |el| {
+                        el.child(
+                            Button::new("td-clear-align")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip(i18n.pick("清除手动对齐锚点", "Clear alignment anchors"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.manual_alignment.clear();
+                                    this.pending_left_anchor = None;
+                                    this.recompute_and_emit(cx);
+                                })),
+                        )
+                    }),
+            )
+            // Right controls: hunk nav + inline edit + undo/redo + export + save
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .items_center()
+                    .child(
+                        Button::new("td-prev-hunk")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronUp)
+                            .tooltip(i18n.pick("上一处差异 (Alt+↑)", "Previous Diff (Alt+Up)"))
+                            .disabled(hunk_total == 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.jump_hunk(false, cx))),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .text_xs()
+                            .text_color(c.text_secondary)
+                            .child(format!("{hunk_cur}/{hunk_total}")),
+                    )
+                    .child(
+                        Button::new("td-next-hunk")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronDown)
+                            .tooltip(i18n.pick("下一处差异 (Alt+↓)", "Next Diff (Alt+Down)"))
+                            .disabled(hunk_total == 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.jump_hunk(true, cx))),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
+                    .child(
+                        Button::new("td-edit-line")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Pencil)
+                            .tooltip(i18n.pick("编辑当前选中行", "Edit focused line"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(row) = this
+                                    .selected_row
+                                    .and_then(|ix| this.last_diff.as_ref()?.rows.get(ix))
+                                {
+                                    if let Some(r) = row.right_line {
+                                        this.start_inline_edit(DiffSide::Right, r, window, cx);
+                                    } else if let Some(l) = row.left_line {
+                                        this.start_inline_edit(DiffSide::Left, l, window, cx);
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("td-undo")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Undo2)
+                            .tooltip(i18n.pick("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"))
+                            .disabled(!can_undo)
+                            .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                    )
+                    .child(
+                        Button::new("td-redo")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Redo2)
+                            .tooltip(i18n.pick("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"))
+                            .disabled(!can_redo)
+                            .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
+                    .child(
+                        Button::new("td-export-html")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FileDown)
+                            .label("HTML")
+                            .tooltip(i18n.pick("导出 HTML 对比报告", "Export HTML Report"))
+                            .on_click(cx.listener(|this, _, _, cx| this.export_report(true, cx))),
+                    )
+                    .child(
+                        Button::new("td-export-patch")
+                            .ghost()
+                            .xsmall()
+                            .label("Patch")
+                            .tooltip(i18n.pick("导出 Unified Patch 补丁", "Export Unified Patch"))
+                            .on_click(cx.listener(|this, _, _, cx| this.export_report(false, cx))),
+                    )
+                    .child(
+                        Button::new("td-save")
+                            .map(|b| if any_dirty { b.primary() } else { b.secondary() })
+                            .xsmall()
+                            .icon(IconName::Save)
+                            .label(i18n.pick("保存", "Save"))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_dirty_docs(cx))),
+                    ),
+            )
+    }
+
+    fn filter_pill(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        target: DiffRowFilter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.diff_filter == target;
+        Button::new(id)
+            .map(|b| if active { b.secondary() } else { b.ghost() })
+            .xsmall()
+            .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.diff_filter = target;
+                this.rebuild_visible_indices();
+                cx.notify();
+            }))
+    }
+
+    fn render_manual_align_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let hint = match self.pending_left_anchor {
+            None => i18n
+                .pick(
+                    "手动对齐模式：先点击左侧目标行，再点击右侧目标行建立对齐锚点",
+                    "Manual Alignment: click a Left line first, then click a Right line to anchor",
+                )
+                .to_string(),
+            Some(l) => format!(
+                "{} L{} → {}",
+                i18n.pick("已选左侧行", "Selected Left"),
+                l + 1,
+                i18n.pick("请点击右侧对应行完成对齐", "now click a Right line to anchor")
+            ),
+        };
+
+        h_flex()
+            .h(px(28.))
+            .w_full()
+            .px(px(12.))
+            .gap(px(8.))
+            .items_center()
+            .justify_between()
+            .bg(c.accent_subtle)
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(icon_14(IconName::Anchor, c.accent))
+                    .child(div().text_xs().text_color(c.text_primary).child(hint)),
+            )
+            .child(
+                Button::new("td-exit-align")
+                    .ghost()
+                    .xsmall()
+                    .label(i18n.pick("退出对齐模式", "Done"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.manual_align_mode = false;
+                        this.pending_left_anchor = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_inline_edit_bar(
+        &self,
+        side: DiffSide,
+        line_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let side_badge = match side {
+            DiffSide::Left => format!("{} L{}", i18n.pick("编辑左侧", "Edit Left"), line_idx + 1),
+            DiffSide::Right => format!("{} R{}", i18n.pick("编辑右侧", "Edit Right"), line_idx + 1),
+        };
+
+        h_flex()
+            .h(px(36.))
+            .w_full()
+            .px(px(10.))
+            .gap(px(8.))
+            .items_center()
+            .bg(c.surface_elevated)
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(if side == DiffSide::Left {
+                        c.del_bg
+                    } else {
+                        c.add_bg
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.text_primary)
+                    .child(side_badge),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.inline_edit_input).xsmall()),
+            )
+            .child(
+                Button::new("td-edit-apply")
+                    .primary()
+                    .xsmall()
+                    .icon(IconName::Check)
+                    .label(i18n.pick("应用", "Apply"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_inline_edit(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("td-edit-del-hunk")
+                    .ghost()
+                    .xsmall()
+                    .label(i18n.pick("删除此差异块", "Delete Hunk"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.delete_selected_hunk(side, cx);
+                    })),
+            )
+            .child(
+                Button::new("td-edit-cancel")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::X)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.editing_target = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_column_headers(&self) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let left_name = if self.is_sample {
+            format!("{} ({})", self.sample_filename, i18n.pick("原版样例", "Left Sample"))
+        } else {
+            self.profile
+                .left
+                .as_ref()
+                .map(VfsUri::display_short)
+                .unwrap_or_else(|| i18n.pick("左侧文档", "Left Document").into())
+        };
+        let right_name = if self.is_sample {
+            format!("{} ({})", self.sample_filename, i18n.pick("新版样例", "Right Sample"))
+        } else {
+            self.profile
+                .right
+                .as_ref()
+                .map(VfsUri::display_short)
+                .unwrap_or_else(|| i18n.pick("右侧文档", "Right Document").into())
+        };
+        let left_lines = self.left_doc.line_count();
+        let right_lines = self.right_doc.line_count();
+
+        h_flex()
+            .h(px(24.))
+            .w_full()
+            .bg(c.surface_panel)
+            .items_center()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(10.))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_secondary)
+                            .truncate()
+                            .child(left_name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(format!("{left_lines} L")),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(CENTER_GUTTER_WIDTH_PX))
+                    .flex_shrink_0()
+                    .h_full()
+                    .border_x_1()
+                    .border_color(c.border_default)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(c.text_muted)
+                    .child("⇄"),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(10.))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_secondary)
+                            .truncate()
+                            .child(right_name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(format!("{right_lines} L")),
+                    ),
+            )
+            .when(self.rt.show_minimap, |el| {
+                el.child(div().w(px(MINIMAP_WIDTH_PX + 1.0)).flex_shrink_0())
+            })
+    }
+
+    fn render_bezier_ribbon_layer(&self) -> impl IntoElement {
+        let c = self.rt.colors;
+        let show_ribbons = self.rt.show_bezier_ribbons;
+        let segments = if show_ribbons {
+            self.collect_ribbon_segments()
+        } else {
+            Vec::new()
+        };
+        let scroll_handle = self.list_scroll.clone();
+
+        h_flex()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .child(div().flex_1().h_full())
+            .child(
+                div()
+                    .w(px(CENTER_GUTTER_WIDTH_PX))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(c.surface_gutter)
+                    .border_x_1()
+                    .border_color(c.border_default)
+                    .child(
+                        canvas(
+                            |bounds, _, _| bounds,
+                            move |bounds, _, window, _| {
+                                if segments.is_empty() {
+                                    return;
+                                }
+                                let scroll_y =
+                                    (-f32::from(scroll_handle.0.borrow().base_handle.offset().y))
+                                        .max(0.0);
+                                let vp_h = f32::from(bounds.size.height);
+                                let x0 = bounds.left();
+                                let x1 = bounds.right();
+                                let mid_x = (x0 + x1) * 0.5;
+                                let top = bounds.top();
+
+                                for seg in &segments {
+                                    let mut ly0 =
+                                        seg.left_vis_start as f32 * DIFF_ROW_HEIGHT_PX - scroll_y;
+                                    let mut ly1 =
+                                        seg.left_vis_end as f32 * DIFF_ROW_HEIGHT_PX - scroll_y;
+                                    let mut ry0 =
+                                        seg.right_vis_start as f32 * DIFF_ROW_HEIGHT_PX - scroll_y;
+                                    let mut ry1 =
+                                        seg.right_vis_end as f32 * DIFF_ROW_HEIGHT_PX - scroll_y;
+
+                                    if seg.left_empty {
+                                        let mid = (ly0 + ly1) * 0.5;
+                                        ly0 = mid - 1.5;
+                                        ly1 = mid + 1.5;
+                                    }
+                                    if seg.right_empty {
+                                        let mid = (ry0 + ry1) * 0.5;
+                                        ry0 = mid - 1.5;
+                                        ry1 = mid + 1.5;
+                                    }
+
+                                    // Viewport cull for 100k-line performance.
+                                    if (ly1 < -24.0 && ry1 < -24.0)
+                                        || (ly0 > vp_h + 24.0 && ry0 > vp_h + 24.0)
+                                    {
+                                        continue;
+                                    }
+
+                                    let mut fill_color = match seg.kind {
+                                        DiffKind::Added => c.ribbon_add,
+                                        DiffKind::Removed => c.ribbon_del,
+                                        DiffKind::Modified => c.ribbon_mod,
+                                        DiffKind::Moved => c.ribbon_move,
+                                        DiffKind::Conflict => c.ribbon_conflict,
+                                        DiffKind::Unchanged => continue,
+                                    };
+                                    if seg.unimportant {
+                                        fill_color = fill_color.opacity(0.35);
+                                    }
+
+                                    let p0 = point(x0, top + px(ly0));
+                                    let p1 = point(x1, top + px(ry0));
+                                    let p2 = point(x1, top + px(ry1));
+                                    let p3 = point(x0, top + px(ly1));
+
+                                    let mut path = PathBuilder::fill();
+                                    path.move_to(p0);
+                                    path.cubic_bezier_to(p1, point(mid_x, p0.y), point(mid_x, p1.y));
+                                    path.line_to(p2);
+                                    path.cubic_bezier_to(p3, point(mid_x, p2.y), point(mid_x, p3.y));
+                                    path.close();
+
+                                    if let Ok(built) = path.build() {
+                                        window.paint_path(built, fill_color);
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(div().flex_1().h_full())
+    }
+
+    fn render_visible_row(&self, vis_ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let c = self.rt.colors;
+        let Some(&row_ix) = self.visible_row_indices.get(vis_ix) else {
+            return div().h(px(DIFF_ROW_HEIGHT_PX)).into_any_element();
+        };
+        let Some(diff) = &self.last_diff else {
+            return div().h(px(DIFF_ROW_HEIGHT_PX)).into_any_element();
+        };
+        let Some(row) = diff.rows.get(row_ix) else {
+            return div().h(px(DIFF_ROW_HEIGHT_PX)).into_any_element();
+        };
+
+        let is_selected = self.selected_row == Some(row_ix);
+        let is_unimportant = row.importance == DiffImportance::Unimportant;
+        let show_ln = self.rt.show_line_numbers;
+
+        let (left_bg, left_gutter) =
+            side_row_colors(row, DiffSide::Left, is_unimportant, is_selected, &c);
+        let (right_bg, right_gutter) =
+            side_row_colors(row, DiffSide::Right, is_unimportant, is_selected, &c);
+
+        // Determine if this row is the first visible row of a hunk to show `→` / `←` copy buttons.
+        let hunk_action_id = row.hunk_id.filter(|&hid| {
+            self.hunk_first_visible
+                .get(hid)
+                .copied()
+                .flatten()
+                == Some(vis_ix)
+        });
+
+        let left_anchored = row.left_line.is_some_and(|l| {
+            self.pending_left_anchor == Some(l)
+                || self.manual_alignment.anchors.iter().any(|&(al, _)| al == l)
+        });
+        let right_anchored = row.right_line.is_some_and(|r| {
+            self.manual_alignment.anchors.iter().any(|&(_, ar)| ar == r)
+        });
+
+        let left_line_opt = row.left_line;
+        let right_line_opt = row.right_line;
+
+        h_flex()
+            .id(("diff-row", vis_ix))
+            .h(px(DIFF_ROW_HEIGHT_PX))
+            .w_full()
+            .items_center()
+            // LEFT PANE CELL
+            .child(
+                h_flex()
+                    .id(("diff-left-cell", vis_ix))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(left_bg)
+                    .items_center()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.handle_row_click(row_ix, DiffSide::Left, cx);
+                            if ev.click_count >= 2 {
+                                if let Some(l) = left_line_opt {
+                                    this.start_inline_edit(DiffSide::Left, l, window, cx);
+                                }
+                            }
+                        }),
+                    )
+                    // 3px semantic gutter strip
+                    .child(div().w(px(3.)).h_full().bg(left_gutter).flex_shrink_0())
+                    // Line number gutter
+                    .when(show_ln, |el| {
+                        el.child(
+                            div()
+                                .w(px(44.))
+                                .h_full()
+                                .px(px(6.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .bg(if left_anchored {
+                                    c.accent_subtle
+                                } else {
+                                    c.surface_gutter
+                                })
+                                .border_r_1()
+                                .border_color(c.border_subtle)
+                                .text_xs()
+                                .text_color(if left_anchored { c.accent } else { c.text_muted })
+                                .child(
+                                    row.left_line
+                                        .map(|n| (n + 1).to_string())
+                                        .unwrap_or_default(),
+                                ),
+                        )
+                    })
+                    // Code content with inline diff spans
+                    .child(render_code_cell(row, DiffSide::Left, is_unimportant, &c)),
+            )
+            // CENTRAL 48px TRANSPARENT GUTTER (ribbons paint underneath; copy arrows sit on top)
+            .child(
+                h_flex()
+                    .w(px(CENTER_GUTTER_WIDTH_PX))
+                    .h_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .when_some(hunk_action_id, |el, hid| {
+                        el.child(
+                            div()
+                                .id(("hunk-l2r", hid))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded(px(3.))
+                                .bg(c.surface_elevated)
+                                .border_1()
+                                .border_color(c.border_strong)
+                                .hover(|s| s.bg(c.accent).border_color(c.accent))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_hunk(hid, true, cx);
+                                    }),
+                                )
+                                .child(icon_14(IconName::ArrowRight, c.text_primary)),
+                        )
+                        .child(
+                            div()
+                                .id(("hunk-r2l", hid))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded(px(3.))
+                                .bg(c.surface_elevated)
+                                .border_1()
+                                .border_color(c.border_strong)
+                                .hover(|s| s.bg(c.accent).border_color(c.accent))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_hunk(hid, false, cx);
+                                    }),
+                                )
+                                .child(icon_14(IconName::ArrowLeft, c.text_primary)),
+                        )
+                    }),
+            )
+            // RIGHT PANE CELL
+            .child(
+                h_flex()
+                    .id(("diff-right-cell", vis_ix))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(right_bg)
+                    .items_center()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.handle_row_click(row_ix, DiffSide::Right, cx);
+                            if ev.click_count >= 2 {
+                                if let Some(r) = right_line_opt {
+                                    this.start_inline_edit(DiffSide::Right, r, window, cx);
+                                }
+                            }
+                        }),
+                    )
+                    .child(div().w(px(3.)).h_full().bg(right_gutter).flex_shrink_0())
+                    .when(show_ln, |el| {
+                        el.child(
+                            div()
+                                .w(px(44.))
+                                .h_full()
+                                .px(px(6.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .bg(if right_anchored {
+                                    c.accent_subtle
+                                } else {
+                                    c.surface_gutter
+                                })
+                                .border_r_1()
+                                .border_color(c.border_subtle)
+                                .text_xs()
+                                .text_color(if right_anchored { c.accent } else { c.text_muted })
+                                .child(
+                                    row.right_line
+                                        .map(|n| (n + 1).to_string())
+                                        .unwrap_or_default(),
+                                ),
+                        )
+                    })
+                    .child(render_code_cell(row, DiffSide::Right, is_unimportant, &c)),
+            )
+            .into_any_element()
+    }
+
+    fn render_minimap(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.rt.colors;
+        let ticks = self.collect_minimap_ticks();
+        let total_vis = self.visible_row_indices.len().max(1);
+        let scroll_handle = self.list_scroll.clone();
+        let bounds_cell = self.minimap_bounds.clone();
+        let click_bounds_cell = self.minimap_bounds.clone();
+
+        div()
+            .id("global-diff-minimap")
+            .w(px(MINIMAP_WIDTH_PX))
+            .h_full()
+            .flex_shrink_0()
+            .bg(c.minimap_bg)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    let b = click_bounds_cell.get();
+                    let h = f32::from(b.size.height);
+                    if h > 1.0 && !this.visible_row_indices.is_empty() {
+                        let rel = ((f32::from(ev.position.y) - f32::from(b.top())) / h)
+                            .clamp(0.0, 1.0);
+                        let target_vis =
+                            ((rel * this.visible_row_indices.len() as f32) as usize)
+                                .min(this.visible_row_indices.len() - 1);
+                        this.list_scroll
+                            .scroll_to_item(target_vis, ScrollStrategy::Center);
+                        if let Some(&row_ix) = this.visible_row_indices.get(target_vis) {
+                            this.selected_row = Some(row_ix);
+                            this.emit_selected_line_detail(cx);
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                        bounds
+                    },
+                    move |bounds, _, window, _| {
+                        let h = f32::from(bounds.size.height);
+                        let w = bounds.size.width;
+                        let total_f = total_vis as f32;
+
+                        // Paint every diff hunk / move block proportionally.
+                        for tick in &ticks {
+                            let y0 = (tick.vis_start as f32 / total_f) * h;
+                            let y1 = ((tick.vis_end as f32 / total_f) * h).max(y0 + 2.0);
+                            let mut color = match tick.kind {
+                                DiffKind::Added => c.add_gutter,
+                                DiffKind::Removed => c.del_gutter,
+                                DiffKind::Modified => c.mod_gutter,
+                                DiffKind::Moved => c.move_gutter,
+                                DiffKind::Conflict => c.conflict_border,
+                                DiffKind::Unchanged => continue,
+                            };
+                            if tick.unimportant {
+                                color = color.opacity(0.4);
+                            }
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.left() + px(1.), bounds.top() + px(y0)),
+                                    size(w - px(2.), px((y1 - y0).min(h - y0).max(2.0))),
+                                ),
+                                color,
+                            ));
+                        }
+
+                        // Paint live viewport thumb.
+                        let scroll_y =
+                            (-f32::from(scroll_handle.0.borrow().base_handle.offset().y)).max(0.0);
+                        let content_h = (total_f * DIFF_ROW_HEIGHT_PX).max(h);
+                        let thumb_y = (scroll_y / content_h) * h;
+                        let thumb_h = ((h / content_h) * h).clamp(14.0, h);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.left(), bounds.top() + px(thumb_y.min(h - thumb_h))),
+                                size(w, px(thumb_h)),
+                            ),
+                            c.minimap_viewport,
+                        ));
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    /// Scheme B stacked character-level Line Detail Alignment Strip anchored at the bottom of the view.
+    fn render_line_detail_strip(&self) -> impl IntoElement {
+        let c = self.rt.colors;
+        let i18n = self.rt.i18n();
+        let row = self
+            .last_diff
+            .as_ref()
+            .and_then(|d| {
+                self.selected_row
+                    .and_then(|ix| d.rows.get(ix))
+                    .or_else(|| d.rows.iter().find(|r| r.kind != DiffKind::Unchanged))
+                    .or_else(|| d.rows.first())
+            });
+
+        let (left_ln, right_ln, left_txt, right_txt) = match row {
+            Some(r) => (
+                r.left_line.map(|n| format!("L{}", n + 1)).unwrap_or_else(|| "-".into()),
+                r.right_line.map(|n| format!("R{}", n + 1)).unwrap_or_else(|| "-".into()),
+                r.left_text.as_deref().unwrap_or(""),
+                r.right_text.as_deref().unwrap_or(""),
+            ),
+            None => ("-".into(), "-".into(), "", ""),
+        };
+
+        let strip = build_line_detail_strip(left_txt, right_txt);
+        let sim_pct = (strip.similarity * 100.0).round() as u32;
+
+        v_flex()
+            .w_full()
+            .bg(c.surface_panel)
+            .px(px(10.))
+            .py(px(6.))
+            .gap(px(4.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_secondary)
+                            .child(i18n.pick(
+                                "当前行字符级上下叠放放大镜",
+                                "Line Detail Character Alignment Strip",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(format!(
+                                "{left_ln} ↔ {right_ln}  ·  {} {sim_pct}%",
+                                i18n.pick("相似度", "Similarity")
+                            )),
+                    ),
+            )
+            // Top row: Left characters highlighted by character diff
+            .child(render_strip_line(
+                &left_ln,
+                &strip.left_spans,
+                c.del_bg,
+                c.del_gutter,
+                c.del_word,
+                &c,
+            ))
+            // Bottom row: Right characters highlighted by character diff
+            .child(render_strip_line(
+                &right_ln,
+                &strip.right_spans,
+                c.add_bg,
+                c.add_gutter,
+                c.add_word,
+                &c,
+            ))
+    }
 }
 
 impl Render for TextDiffView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let i18n = self.rt.i18n();
-        let caps = if i18n.locale() == Locale::ZhCn {
-            [
-                "双栏实时编辑、Undo/Redo、贝塞尔连接带与全局差异缩略图",
-                "Myers / Patience / Histogram + 行内词/字符高亮与块移动检测",
-                "Tree-sitter AST 语义大纲与底部当前行字符放大镜联动",
-            ]
-        } else {
-            [
-                "Editable side-by-side panes, Bezier ribbons and Global Diff Minimap",
-                "Myers / Patience / Histogram with inline diff and move detection",
-                "Tree-sitter AST semantic outline synced with Line Detail Strip",
-            ]
-        };
-        render_view_stub_frame(
-            TabKind::TextCompare,
-            &self.profile,
-            &self.rt,
-            i18n.pick(
-                "文本对比视图实体已就绪（接入 lc-diff 引擎）",
-                "Text Compare view entity ready (binds lc-diff engine)",
-            ),
-            caps,
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.rt.colors;
+        let visible_len = self.visible_row_indices.len();
+
+        v_flex()
+            .size_full()
+            .bg(c.surface_editor)
+            .overflow_hidden()
+            // 1. Twin VFS Path Bar
+            .child(self.render_path_bar(cx))
+            .child(hairline_h(&c))
+            // 2. Precision 36px Action Toolbar
+            .child(self.render_toolbar(cx))
+            .child(hairline_h(&c))
+            // 3. Optional Manual Alignment Guidance Banner
+            .when(self.manual_align_mode, |el| {
+                el.child(self.render_manual_align_banner(cx))
+                    .child(hairline_h(&c))
+            })
+            // 4. Optional Live Inline Line Editor Bar
+            .when_some(self.editing_target, |el, (side, line_idx)| {
+                el.child(self.render_inline_edit_bar(side, line_idx, cx))
+                    .child(hairline_h(&c))
+            })
+            // 5. Column Header Strip
+            .child(self.render_column_headers())
+            .child(hairline_h(&c))
+            // 6. Main Diff Canvas: Bezier Ribbon Layer + Synchronized uniform_list + Global Minimap
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.render_bezier_ribbon_layer())
+                            .child(
+                                uniform_list(
+                                    "text-diff-uniform-list",
+                                    visible_len,
+                                    cx.processor(
+                                        |this, range: Range<usize>, _window, cx| {
+                                            range
+                                                .map(|vis_ix| this.render_visible_row(vis_ix, cx))
+                                                .collect::<Vec<_>>()
+                                        },
+                                    ),
+                                )
+                                .track_scroll(&self.list_scroll)
+                                .size_full(),
+                            ),
+                    )
+                    .when(self.rt.show_minimap, |el| {
+                        el.child(hairline_v(&c)).child(self.render_minimap(cx))
+                    }),
+            )
+            // 7. Scheme B Stacked Character-Level Line Detail Alignment Strip
+            .when(self.rt.show_line_detail_strip, |el| {
+                el.child(hairline_h(&c))
+                    .child(self.render_line_detail_strip())
+            })
+    }
+}
+
+fn side_row_colors(
+    row: &AlignedRow,
+    side: DiffSide,
+    unimportant: bool,
+    selected: bool,
+    c: &DiffThemeColors,
+) -> (Hsla, Hsla) {
+    let has_line = match side {
+        DiffSide::Left => row.left_line.is_some(),
+        DiffSide::Right => row.right_line.is_some(),
+    };
+    if !has_line {
+        let bg = if selected { c.selection_bg } else { c.empty_hatch };
+        return (bg, Hsla::transparent_black());
+    }
+
+    let (mut bg, mut gutter) = match row.kind {
+        DiffKind::Unchanged => (c.surface_editor, Hsla::transparent_black()),
+        DiffKind::Removed => (c.del_bg, c.del_gutter),
+        DiffKind::Added => (c.add_bg, c.add_gutter),
+        DiffKind::Modified => match side {
+            DiffSide::Left => (c.del_bg, c.mod_gutter),
+            DiffSide::Right => (c.add_bg, c.mod_gutter),
+        },
+        DiffKind::Moved => (c.move_bg, c.move_gutter),
+        DiffKind::Conflict => (c.conflict_bg, c.conflict_border),
+    };
+
+    if unimportant && row.kind != DiffKind::Unchanged {
+        bg = bg.opacity(0.35);
+        gutter = gutter.opacity(0.45);
+    }
+    if selected {
+        bg = bg.blend(c.selection_bg.opacity(0.55));
+    }
+    (bg, gutter)
+}
+
+fn render_code_cell(
+    row: &AlignedRow,
+    side: DiffSide,
+    unimportant: bool,
+    c: &DiffThemeColors,
+) -> impl IntoElement {
+    let text_color = if unimportant && row.kind != DiffKind::Unchanged {
+        c.ast_comment_muted
+    } else {
+        c.text_primary
+    };
+
+    let inline_spans = row.inline.as_ref().map(|inl| match side {
+        DiffSide::Left => (&inl.left_spans, c.del_word),
+        DiffSide::Right => (&inl.right_spans, c.add_word),
+    });
+
+    if let Some((spans, word_bg)) = inline_spans {
+        return h_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px(px(8.))
+            .items_center()
+            .overflow_hidden()
+            .font_family("Cascadia Code")
+            .text_xs()
+            .text_color(text_color)
+            .children(spans.iter().map(|span| {
+                let highlight = matches!(span.tag, InlineTag::Delete | InlineTag::Insert);
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .when(highlight, |el| {
+                        el.bg(if unimportant {
+                            word_bg.opacity(0.35)
+                        } else {
+                            word_bg
+                        })
+                        .rounded(px(2.))
+                    })
+                    .child(span.text.clone())
+            }))
+            .into_any_element();
+    }
+
+    let plain = match side {
+        DiffSide::Left => row.left_text.clone().unwrap_or_default(),
+        DiffSide::Right => row.right_text.clone().unwrap_or_default(),
+    };
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font_family("Cascadia Code")
+        .text_xs()
+        .text_color(text_color)
+        .child(plain)
+        .into_any_element()
+}
+
+fn render_strip_line(
+    line_label: &str,
+    spans: &[InlineSpan],
+    row_bg: Hsla,
+    gutter_color: Hsla,
+    highlight_bg: Hsla,
+    c: &DiffThemeColors,
+) -> impl IntoElement {
+    h_flex()
+        .h(px(24.))
+        .w_full()
+        .px(px(8.))
+        .gap(px(8.))
+        .items_center()
+        .rounded(px(4.))
+        .bg(row_bg)
+        .border_l_2()
+        .border_color(gutter_color)
+        .overflow_hidden()
+        .child(
+            div()
+                .w(px(40.))
+                .flex_shrink_0()
+                .text_right()
+                .text_xs()
+                .text_color(c.text_muted)
+                .child(line_label.to_string()),
         )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .overflow_hidden()
+                .font_family("Cascadia Code")
+                .text_xs()
+                .text_color(c.text_primary)
+                .children(spans.iter().map(|span| {
+                    let is_diff = span.tag != InlineTag::Equal;
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .when(is_diff, |el| el.bg(highlight_bg).rounded(px(2.)))
+                        .child(span.text.clone())
+                })),
+        )
+}
+
+fn symbol_kind_short(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::Function => "fn",
+        SymbolKind::Method => "method",
+        SymbolKind::Struct => "struct",
+        SymbolKind::Enum => "enum",
+        SymbolKind::Trait => "trait",
+        SymbolKind::Impl => "impl",
+        SymbolKind::Class => "class",
+        SymbolKind::Interface => "iface",
+        SymbolKind::TypeAlias => "type",
+        SymbolKind::Const => "const",
+        SymbolKind::Module => "mod",
+        SymbolKind::Import => "use",
+        SymbolKind::Comment => "//",
+        SymbolKind::JsonKey => "key",
+        SymbolKind::Macro => "macro",
+        SymbolKind::Other => "sym",
+    }
+}
+
+fn semantic_to_diff_kind(delta: SemanticDeltaKind) -> DiffKind {
+    match delta {
+        SemanticDeltaKind::Unchanged
+        | SemanticDeltaKind::FormattingOnly
+        | SemanticDeltaKind::CommentOnly => DiffKind::Unchanged,
+        SemanticDeltaKind::Added => DiffKind::Added,
+        SemanticDeltaKind::Removed => DiffKind::Removed,
+        SemanticDeltaKind::Modified => DiffKind::Modified,
+        SemanticDeltaKind::Moved => DiffKind::Moved,
+    }
+}
+
+const SAMPLE_AUTH_LEFT: &str = r#"use std::time::{Duration, SystemTime};
+
+/// Token validation configuration for API gateway sessions.
+pub struct AuthConfig {
+    pub issuer: String,
+    pub leeway_secs: u64,
+    pub max_ttl_secs: u64,
+}
+
+pub fn verify_hmac_signature(secret: &[u8], payload: &[u8], expected: &[u8]) -> bool {
+    let mut acc: u8 = 0;
+    for (idx, (&b, &e)) in payload.iter().zip(expected.iter()).enumerate() {
+        let mask = secret[idx % secret.len().max(1)];
+        acc |= (b ^ mask) ^ e;
+    }
+    acc == 0 && !expected.is_empty()
+}
+
+impl AuthConfig {
+    pub fn validate_expiry(&self, issued_at: u64, now: u64) -> bool {
+        // Legacy window check before sliding refresh support.
+        now <= issued_at.saturating_add(self.max_ttl_secs)
+    }
+
+    pub fn format_header(&self, token: &str) -> String {
+        format!("Bearer {}:{}", self.issuer, token)
+    }
+
+    pub fn is_trusted_issuer(&self, candidate: &str) -> bool {
+        // Verify issuer matches configured authority.
+        self.issuer.eq_ignore_ascii_case(candidate)
+    }
+}
+
+pub fn deprecated_cookie_hash(raw: &str) -> u64 {
+    raw.bytes().fold(0u64, |acc, b| acc.wrapping_mul(31) ^ b as u64)
+}
+"#;
+
+const SAMPLE_AUTH_RIGHT: &str = r#"use std::time::{Duration, SystemTime};
+
+/// Token validation configuration for API gateway sessions (v2 strict).
+pub struct AuthConfig {
+    pub issuer: String,
+    pub leeway_secs: u64,
+    pub max_ttl_secs: u64,
+    pub require_jti: bool,
+}
+
+impl AuthConfig {
+    pub fn validate_expiry(&self, issued_at: u64, now: u64) -> bool {
+        let deadline = issued_at
+            .saturating_add(self.max_ttl_secs)
+            .saturating_add(self.leeway_secs);
+        now >= issued_at && now <= deadline
+    }
+
+    pub fn format_header(&self, token: &str) -> String {
+        format!(
+            "Bearer {}:{}",
+            self.issuer,
+            token
+        )
+    }
+
+    pub fn is_trusted_issuer(&self, candidate: &str) -> bool {
+        // Updated comment only: case-insensitive authority verification.
+        self.issuer.eq_ignore_ascii_case(candidate)
+    }
+}
+
+pub fn verify_hmac_signature(secret: &[u8], payload: &[u8], expected: &[u8]) -> bool {
+    let mut acc: u8 = 0;
+    for (idx, (&b, &e)) in payload.iter().zip(expected.iter()).enumerate() {
+        let mask = secret[idx % secret.len().max(1)];
+        acc |= (b ^ mask) ^ e;
+    }
+    acc == 0 && !expected.is_empty()
+}
+
+pub fn rotate_signing_key(current: &[u8], salt: &[u8]) -> Vec<u8> {
+    current
+        .iter()
+        .zip(salt.iter().cycle())
+        .map(|(&a, &b)| a.wrapping_add(b))
+        .collect()
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use lc_diff::{AstDiffOptions, SemanticDeltaKind, ast_diff_for_path};
+
+    use super::{SAMPLE_AUTH_LEFT, SAMPLE_AUTH_RIGHT};
+
+    #[test]
+    fn sample_auth_engine_exercises_moves_and_ast_semantic_deltas() {
+        let diff = lc_diff::diff_text_default(SAMPLE_AUTH_LEFT, SAMPLE_AUTH_RIGHT);
+        assert!(
+            !diff.moves.is_empty(),
+            "built-in sample should trigger block move detection for verify_hmac_signature"
+        );
+        assert!(diff.hunks.len() >= 3);
+
+        let ast = ast_diff_for_path(SAMPLE_AUTH_LEFT, SAMPLE_AUTH_RIGHT, "auth_engine.rs")
+            .expect("sample rust AST parses cleanly");
+        assert_eq!(ast.left_parse_errors, 0);
+        assert_eq!(ast.right_parse_errors, 0);
+
+        let all = ast.visible_deltas(&AstDiffOptions {
+            hide_formatting_only: false,
+            hide_comment_only: false,
+            hide_unchanged: false,
+        });
+        assert!(all.iter().any(|i| i.name == "validate_expiry" && i.delta == SemanticDeltaKind::Modified));
+        assert!(all.iter().any(|i| i.name == "format_header" && i.delta == SemanticDeltaKind::FormattingOnly));
+        assert!(all.iter().any(|i| i.name == "is_trusted_issuer" && i.delta == SemanticDeltaKind::CommentOnly));
+        assert!(all.iter().any(|i| i.name == "verify_hmac_signature" && i.delta == SemanticDeltaKind::Moved));
+        assert!(all.iter().any(|i| i.name == "rotate_signing_key" && i.delta == SemanticDeltaKind::Added));
+        assert!(all.iter().any(|i| i.name == "deprecated_cookie_hash" && i.delta == SemanticDeltaKind::Removed));
     }
 }

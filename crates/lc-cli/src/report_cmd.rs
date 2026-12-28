@@ -1,0 +1,535 @@
+//! Headless comparison report generator supporting Text, Folder, Table, and Structured diffs
+//! exported as HTML, Markdown, JSON, or Unified Patch.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use lc_core::{
+    ComparisonMode, DiffAlgorithmKind, DiffKind, ItemStatus, ReportDiffLine, ReportDocument,
+    ReportSection, ReportSummary, ReportTextHunk, SessionKind, VfsUri,
+    export_html_report_with_theme, export_json_report, export_markdown_report,
+    export_unified_patch,
+};
+use lc_data::{
+    CellDiffStatus, StructuredDiffOptions, TableCompareOptions, TableWorkbook,
+    compare_structured_files, compare_tables,
+};
+use lc_diff::{DiffOptions, decode_bytes, diff_text};
+use lc_vfs::{ScanOptions, VfsProvider, VfsRouter, compare_folders_with_router};
+
+use crate::args::{ReportFormatArg, ReportModeArg, ReportRequest, infer_session_kind, parse_uri};
+use crate::error::{CliError, CliResult, EXIT_DIFFERENCES, EXIT_OK};
+
+/// Output of running a headless report comparison.
+#[derive(Debug, Clone)]
+pub struct ReportRunOutput {
+    pub document: ReportDocument,
+    pub rendered: String,
+    pub has_differences: bool,
+    pub exit_code: i32,
+}
+
+/// Execute a headless `report` request, writing the rendered report to `--output` or `stdout`.
+pub fn execute_report(
+    req: &ReportRequest,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliResult<ReportRunOutput> {
+    let run = generate_report(req)?;
+
+    if let Some(ref output_path) = req.output {
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| CliError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::write(output_path, run.rendered.as_bytes()).map_err(|source| CliError::Io {
+            path: output_path.clone(),
+            source,
+        })?;
+        let status = if run.has_differences {
+            "differences found"
+        } else {
+            "identical"
+        };
+        let _ = writeln!(
+            stderr,
+            "Wrote {:?} report to {} ({status}).",
+            req.format,
+            output_path.display()
+        );
+    } else {
+        stdout
+            .write_all(run.rendered.as_bytes())
+            .map_err(CliError::OutputIo)?;
+        stdout.flush().map_err(CliError::OutputIo)?;
+    }
+
+    Ok(run)
+}
+
+/// Perform the underlying comparison and render the formatted report without side effects.
+pub fn generate_report(req: &ReportRequest) -> CliResult<ReportRunOutput> {
+    let left_uri = parse_uri(&req.left)?;
+    let right_uri = parse_uri(&req.right)?;
+
+    let effective_mode = resolve_report_mode(req.mode, req.format, &left_uri, &right_uri);
+
+    let (document, has_differences) = match effective_mode {
+        ResolvedReportMode::Text => build_text_report(
+            &left_uri,
+            &right_uri,
+            req.algo,
+            req.context_lines,
+            req.title.as_deref(),
+        )?,
+        ResolvedReportMode::Folder => build_folder_report(
+            &left_uri,
+            &right_uri,
+            req.format == ReportFormatArg::Patch,
+            req.algo,
+            req.context_lines,
+            req.title.as_deref(),
+        )?,
+        ResolvedReportMode::Table => build_table_report(
+            &left_uri,
+            &right_uri,
+            &req.key_columns,
+            req.title.as_deref(),
+        )?,
+        ResolvedReportMode::Structured => {
+            build_structured_report(&left_uri, &right_uri, req.title.as_deref())?
+        }
+    };
+
+    let rendered = match req.format {
+        ReportFormatArg::Html => export_html_report_with_theme(&document, req.theme.palette()),
+        ReportFormatArg::Md => export_markdown_report(&document),
+        ReportFormatArg::Json => export_json_report(&document)?,
+        ReportFormatArg::Patch => export_unified_patch(&document),
+    };
+
+    let exit_code = if has_differences {
+        EXIT_DIFFERENCES
+    } else {
+        EXIT_OK
+    };
+
+    Ok(ReportRunOutput {
+        document,
+        rendered,
+        has_differences,
+        exit_code,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedReportMode {
+    Text,
+    Folder,
+    Table,
+    Structured,
+}
+
+fn resolve_report_mode(
+    requested: ReportModeArg,
+    format: ReportFormatArg,
+    left: &VfsUri,
+    right: &VfsUri,
+) -> ResolvedReportMode {
+    match requested {
+        ReportModeArg::Text => ResolvedReportMode::Text,
+        ReportModeArg::Folder => ResolvedReportMode::Folder,
+        ReportModeArg::Table => ResolvedReportMode::Table,
+        ReportModeArg::Structured => ResolvedReportMode::Structured,
+        ReportModeArg::Auto => {
+            let inferred = infer_session_kind(left, right);
+            if matches!(inferred, SessionKind::FolderCompare | SessionKind::FolderSync) {
+                return ResolvedReportMode::Folder;
+            }
+            // Unified patch format emits TextDiff hunks; default file-to-file patches to Text mode.
+            if format == ReportFormatArg::Patch {
+                return ResolvedReportMode::Text;
+            }
+            match inferred {
+                SessionKind::TableCompare => ResolvedReportMode::Table,
+                SessionKind::StructuredCompare => ResolvedReportMode::Structured,
+                _ => ResolvedReportMode::Text,
+            }
+        }
+    }
+}
+
+fn build_text_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    algo: DiffAlgorithmKind,
+    context_lines: usize,
+    custom_title: Option<&str>,
+) -> CliResult<(ReportDocument, bool)> {
+    let router = VfsRouter::new();
+    let left_bytes = router.read_bytes(left_uri)?;
+    let right_bytes = router.read_bytes(right_uri)?;
+
+    let left_decoded = decode_bytes(&left_bytes, None);
+    let right_decoded = decode_bytes(&right_bytes, None);
+
+    let options = DiffOptions::default().with_algorithm(algo);
+    let diff = diff_text(&left_decoded.text, &right_decoded.text, &options)?;
+    let has_differences = !diff.is_identical();
+
+    let left_label = display_label(left_uri);
+    let right_label = display_label(right_uri);
+    let title = custom_title
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Text Comparison: {} vs {}", left_uri.display_short(), right_uri.display_short()));
+
+    let mut doc = ReportDocument::new(title, SessionKind::TextCompare, &left_label, &right_label);
+    doc.summary = ReportSummary {
+        total_items: diff.stats.total_rows,
+        equal: diff.stats.equal_lines,
+        added: diff.stats.added_lines,
+        removed: diff.stats.removed_lines,
+        modified: diff.stats.modified_lines,
+        moved: diff.stats.moved_lines,
+        conflicts: 0,
+    };
+
+    let hunks = diff.to_report_hunks(context_lines);
+    doc.sections.push(ReportSection::TextDiff {
+        left_path: patch_display_path(left_uri),
+        right_path: patch_display_path(right_uri),
+        hunks,
+    });
+
+    Ok((doc, has_differences))
+}
+
+fn build_folder_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    include_text_patches: bool,
+    algo: DiffAlgorithmKind,
+    context_lines: usize,
+    custom_title: Option<&str>,
+) -> CliResult<(ReportDocument, bool)> {
+    let left_root = upgrade_archive_uri(left_uri);
+    let right_root = upgrade_archive_uri(right_uri);
+
+    let router = VfsRouter::new();
+    // Validate both roots exist before scanning so missing directories fail cleanly with exit 2.
+    let _ = router.stat(&left_root)?;
+    let _ = router.stat(&right_root)?;
+
+    let options = ScanOptions::default().with_mode(ComparisonMode::BinaryBlake3);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let folder_res =
+        compare_folders_with_router(&left_root, &right_root, &router, &options, |_| {}, &cancel)?;
+
+    let has_differences = folder_res.counts.total_differences() > 0;
+
+    let left_label = display_label(&left_root);
+    let right_label = display_label(&right_root);
+    let title = custom_title.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "Folder Comparison: {} vs {}",
+            left_root.display_short(),
+            right_root.display_short()
+        )
+    });
+
+    let mut doc = ReportDocument::new(title, SessionKind::FolderCompare, &left_label, &right_label);
+    doc.summary = ReportSummary {
+        total_items: folder_res.counts.total_files,
+        equal: folder_res.counts.same,
+        added: folder_res.counts.right_only,
+        removed: folder_res.counts.left_only,
+        modified: folder_res.counts.different
+            + folder_res.counts.left_newer
+            + folder_res.counts.right_newer,
+        moved: 0,
+        conflicts: folder_res.counts.errors,
+    };
+    doc.sections.push(ReportSection::FolderEntries {
+        entries: folder_res.to_report_entries(),
+    });
+
+    if include_text_patches {
+        let diff_opts = DiffOptions::default().with_algorithm(algo);
+        for row in &folder_res.rows {
+            if row.is_dir || !row.status.is_difference() {
+                continue;
+            }
+            match row.status {
+                ItemStatus::Different
+                | ItemStatus::BinaryDifferent
+                | ItemStatus::LeftNewer
+                | ItemStatus::RightNewer => {
+                    if let (Some(l_uri), Some(r_uri)) = (&row.left_uri, &row.right_uri)
+                        && let (Ok(lb), Ok(rb)) = (router.read_bytes(l_uri), router.read_bytes(r_uri))
+                        && looks_like_text(&lb)
+                        && looks_like_text(&rb)
+                    {
+                        let ld = decode_bytes(&lb, None);
+                        let rd = decode_bytes(&rb, None);
+                        if let Ok(d) = diff_text(&ld.text, &rd.text, &diff_opts) {
+                            let hunks = d.to_report_hunks(context_lines);
+                            if !hunks.is_empty() {
+                                doc.sections.push(ReportSection::TextDiff {
+                                    left_path: row.relative_path.clone(),
+                                    right_path: row.relative_path.clone(),
+                                    hunks,
+                                });
+                            }
+                        }
+                    }
+                }
+                ItemStatus::LeftOnly => {
+                    if let Some(l_uri) = &row.left_uri
+                        && let Ok(lb) = router.read_bytes(l_uri)
+                        && looks_like_text(&lb)
+                    {
+                        let ld = decode_bytes(&lb, None);
+                        let hunk = single_side_hunk(&ld.text, DiffKind::Removed);
+                        if !hunk.lines.is_empty() {
+                            doc.sections.push(ReportSection::TextDiff {
+                                left_path: row.relative_path.clone(),
+                                right_path: row.relative_path.clone(),
+                                hunks: vec![hunk],
+                            });
+                        }
+                    }
+                }
+                ItemStatus::RightOnly => {
+                    if let Some(r_uri) = &row.right_uri
+                        && let Ok(rb) = router.read_bytes(r_uri)
+                        && looks_like_text(&rb)
+                    {
+                        let rd = decode_bytes(&rb, None);
+                        let hunk = single_side_hunk(&rd.text, DiffKind::Added);
+                        if !hunk.lines.is_empty() {
+                            doc.sections.push(ReportSection::TextDiff {
+                                left_path: row.relative_path.clone(),
+                                right_path: row.relative_path.clone(),
+                                hunks: vec![hunk],
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok((doc, has_differences))
+}
+
+fn build_table_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    key_columns: &[String],
+    custom_title: Option<&str>,
+) -> CliResult<(ReportDocument, bool)> {
+    let left_path = require_local_path(left_uri, "table report")?;
+    let right_path = require_local_path(right_uri, "table report")?;
+
+    let left_wb = TableWorkbook::from_file(left_path)?;
+    let right_wb = TableWorkbook::from_file(right_path)?;
+
+    let left_label = display_label(left_uri);
+    let right_label = display_label(right_uri);
+    let title = custom_title.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "Table Comparison: {} vs {}",
+            left_uri.display_short(),
+            right_uri.display_short()
+        )
+    });
+
+    let mut doc = ReportDocument::new(title, SessionKind::TableCompare, &left_label, &right_label);
+    let mut summary = ReportSummary::default();
+    let mut has_differences = false;
+
+    let sheet_count = left_wb.sheets.len().max(right_wb.sheets.len());
+    let empty_sheet = lc_data::TableSheet::new("(empty)", Vec::new(), Vec::new());
+
+    for idx in 0..sheet_count {
+        let l_sheet = left_wb.sheets.get(idx).unwrap_or(&empty_sheet);
+        let r_sheet = right_wb.sheets.get(idx).unwrap_or(&empty_sheet);
+
+        let mut opts = TableCompareOptions::default();
+        for key_spec in key_columns {
+            if let Some(col_idx) = l_sheet
+                .find_column_by_name(key_spec)
+                .or_else(|| r_sheet.find_column_by_name(key_spec))
+                .or_else(|| key_spec.trim().parse::<usize>().ok())
+                && !opts.key_columns.contains(&col_idx)
+            {
+                opts.key_columns.push(col_idx);
+            }
+        }
+
+        let diff = compare_tables(l_sheet, r_sheet, &opts);
+        let sheet_name = if !l_sheet.name.is_empty() && l_sheet.name != "(empty)" {
+            l_sheet.name.clone()
+        } else {
+            r_sheet.name.clone()
+        };
+
+        summary.total_items += diff.stats.total_rows;
+        summary.equal += diff.stats.equal_rows;
+        summary.added += diff.stats.right_only_rows;
+        summary.removed += diff.stats.left_only_rows;
+        summary.modified += diff.stats.changed_rows;
+
+        if diff.stats.changed_rows > 0
+            || diff.stats.left_only_rows > 0
+            || diff.stats.right_only_rows > 0
+            || diff.header_diffs.iter().any(|h| *h != CellDiffStatus::Equal)
+        {
+            has_differences = true;
+        }
+
+        doc.sections.push(diff.to_report_section(Some(sheet_name)));
+    }
+
+    doc.summary = summary;
+    Ok((doc, has_differences))
+}
+
+fn build_structured_report(
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    custom_title: Option<&str>,
+) -> CliResult<(ReportDocument, bool)> {
+    let left_path = require_local_path(left_uri, "structured report")?;
+    let right_path = require_local_path(right_uri, "structured report")?;
+
+    let diff = compare_structured_files(left_path, right_path, &StructuredDiffOptions::default())?;
+    let has_differences = diff.stats.added_nodes > 0
+        || diff.stats.removed_nodes > 0
+        || diff.stats.modified_nodes > 0
+        || diff.stats.type_changed_nodes > 0;
+
+    let left_label = display_label(left_uri);
+    let right_label = display_label(right_uri);
+    let title = custom_title.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "Structured Comparison: {} vs {}",
+            left_uri.display_short(),
+            right_uri.display_short()
+        )
+    });
+
+    let mut doc = ReportDocument::new(
+        title,
+        SessionKind::StructuredCompare,
+        &left_label,
+        &right_label,
+    );
+    doc.summary = ReportSummary {
+        total_items: diff.stats.total_nodes,
+        equal: diff.stats.equal_nodes,
+        added: diff.stats.added_nodes,
+        removed: diff.stats.removed_nodes,
+        modified: diff.stats.modified_nodes + diff.stats.type_changed_nodes,
+        moved: 0,
+        conflicts: 0,
+    };
+    doc.sections
+        .push(diff.to_report_section(format!("Structured Diff ({:?})", diff.format)));
+
+    Ok((doc, has_differences))
+}
+
+fn upgrade_archive_uri(uri: &VfsUri) -> VfsUri {
+    let Some(local) = uri.local_path() else {
+        return uri.clone();
+    };
+    if local.is_dir() {
+        return uri.clone();
+    }
+    match uri.extension().as_deref() {
+        Some("zip") => VfsUri::zip(local, ""),
+        Some("tar" | "gz" | "tgz") => VfsUri::tar(local, ""),
+        _ => uri.clone(),
+    }
+}
+
+fn require_local_path<'a>(uri: &'a VfsUri, context: &str) -> CliResult<&'a Path> {
+    uri.local_path().ok_or_else(|| {
+        CliError::Usage(format!(
+            "{context} currently requires local filesystem paths, got '{uri}'"
+        ))
+    })
+}
+
+fn display_label(uri: &VfsUri) -> String {
+    match uri.local_path() {
+        Some(p) => p.display().to_string(),
+        None => uri.to_string(),
+    }
+}
+
+fn patch_display_path(uri: &VfsUri) -> String {
+    match uri {
+        VfsUri::Zip { inner, .. } | VfsUri::Tar { inner, .. } if !inner.is_empty() => {
+            inner.trim_start_matches('/').to_string()
+        }
+        VfsUri::Git { path, .. } if !path.is_empty() => path.trim_start_matches('/').to_string(),
+        _ => uri
+            .file_name()
+            .unwrap_or_else(|| uri.display_short().replace('\\', "/")),
+    }
+}
+
+fn looks_like_text(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(8192);
+    !bytes[..sample_len].contains(&0)
+}
+
+fn single_side_hunk(text: &str, kind: DiffKind) -> ReportTextHunk {
+    let lines: Vec<ReportDiffLine> = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| match kind {
+            DiffKind::Removed => ReportDiffLine {
+                kind,
+                old_line: Some(i + 1),
+                new_line: None,
+                content: line.to_string(),
+            },
+            _ => ReportDiffLine {
+                kind,
+                old_line: None,
+                new_line: Some(i + 1),
+                content: line.to_string(),
+            },
+        })
+        .collect();
+    let count = lines.len();
+    match kind {
+        DiffKind::Removed => ReportTextHunk {
+            old_start: usize::from(count > 0),
+            old_count: count,
+            new_start: 0,
+            new_count: 0,
+            context_header: None,
+            lines,
+        },
+        _ => ReportTextHunk {
+            old_start: 0,
+            old_count: 0,
+            new_start: usize::from(count > 0),
+            new_count: count,
+            context_header: None,
+            lines,
+        },
+    }
+}

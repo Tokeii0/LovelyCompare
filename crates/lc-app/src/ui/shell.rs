@@ -24,7 +24,8 @@ use lc_ai::{
     AiClient, CredentialSource, DiffSummaryRequest, ManualInvocation, MergeAdviceRequest,
     RiskSeverity, resolve_credential,
 };
-use lc_core::{DiffKind, SessionProfile, ThemeId};
+use lc_cli::LaunchRequest;
+use lc_core::{DiffKind, Locale, SessionKind, SessionProfile, ThemeId, VfsUri};
 use uuid::Uuid;
 
 use crate::i18n::I18n;
@@ -142,7 +143,32 @@ pub struct LovelyCompareShell {
 
 impl LovelyCompareShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let workspace = WorkspaceState::load_default();
+        Self::new_with_launch(LaunchRequest::Home, window, cx)
+    }
+
+    /// Initialize the desktop shell from a CLI [`LaunchRequest`] and optional startup env overrides
+    /// (`LOVELYCOMPARE_INITIAL_TAB`, `LOVELYCOMPARE_INITIAL_THEME`, `LOVELYCOMPARE_INITIAL_LOCALE`).
+    pub fn new_with_launch(
+        launch: LaunchRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut workspace = WorkspaceState::load_default();
+
+        // Apply optional startup env overrides before instantiating view entities so all views
+        // immediately inherit the requested theme and locale on frame 1.
+        if let Ok(raw_theme) = std::env::var("LOVELYCOMPARE_INITIAL_THEME") {
+            if let Some(theme_id) = parse_initial_theme(&raw_theme) {
+                workspace.config.theme = theme_id;
+            }
+        }
+        if let Ok(raw_locale) = std::env::var("LOVELYCOMPARE_INITIAL_LOCALE") {
+            if let Some(locale) = parse_initial_locale(&raw_locale) {
+                workspace.config.locale = locale;
+                workspace.refresh_localized_tab_titles();
+            }
+        }
+
         let colors = apply_theme(workspace.theme(), cx);
         let focus_handle = cx.focus_handle();
         let home_inputs = HomeInputs::new(window, cx);
@@ -180,7 +206,7 @@ impl LovelyCompareShell {
 
         focus_handle.focus(window, cx);
 
-        Self {
+        let mut shell = Self {
             workspace,
             colors,
             focus_handle,
@@ -191,6 +217,109 @@ impl LovelyCompareShell {
             view_entities: HashMap::new(),
             view_subscriptions: HashMap::new(),
             _subscriptions: vec![palette_sub, git_sub],
+        };
+
+        shell.apply_launch_request(launch, window, cx);
+        shell
+    }
+
+    fn apply_launch_request(
+        &mut self,
+        launch: LaunchRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match launch {
+            LaunchRequest::Home => {
+                if let Ok(raw_tab) = std::env::var("LOVELYCOMPARE_INITIAL_TAB") {
+                    if let Some(kind) = parse_initial_tab(&raw_tab) {
+                        if kind != TabKind::Home {
+                            self.workspace.open_new_session(kind);
+                            self.ensure_view_entity_for_active_tab(window, cx);
+                        }
+                    }
+                }
+            }
+            LaunchRequest::Compare {
+                kind,
+                left,
+                right,
+                left_title,
+                right_title,
+                ..
+            } => {
+                let title = match (left_title, right_title) {
+                    (Some(l), Some(r)) => Some(format!("{l} <-> {r}")),
+                    (Some(l), None) => Some(l),
+                    (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                };
+                let profile = SessionProfile {
+                    kind,
+                    left: Some(left),
+                    right: Some(right),
+                    rules: self.workspace.config.default_rules.clone(),
+                    sync: self.workspace.config.default_sync.clone(),
+                    ..SessionProfile::default()
+                };
+                self.workspace.open_profile(title, profile);
+                self.ensure_view_entity_for_active_tab(window, cx);
+            }
+            LaunchRequest::Merge {
+                left,
+                right,
+                base,
+                output,
+                output_title,
+                left_title,
+                right_title,
+                ..
+            } => {
+                let title = output_title.or_else(|| match (left_title, right_title) {
+                    (Some(l), Some(r)) => Some(format!("{l} <-> {r}")),
+                    (Some(l), None) => Some(l),
+                    (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                });
+                let profile = SessionProfile {
+                    kind: SessionKind::TextMerge,
+                    left: Some(left),
+                    right: Some(right),
+                    base,
+                    output,
+                    rules: self.workspace.config.default_rules.clone(),
+                    sync: self.workspace.config.default_sync.clone(),
+                    ..SessionProfile::default()
+                };
+                self.workspace.open_profile(title, profile);
+                self.ensure_view_entity_for_active_tab(window, cx);
+            }
+            LaunchRequest::GitCompare {
+                repo,
+                left_ref,
+                right_ref,
+                path_filter,
+            } => {
+                let inner = path_filter.as_deref().unwrap_or("");
+                let left = VfsUri::git(&repo, &left_ref, inner);
+                let right = VfsUri::git(&repo, &right_ref, inner);
+                let kind = if inner.is_empty() {
+                    SessionKind::FolderCompare
+                } else {
+                    SessionKind::infer_from_uris(&left, Some(&right))
+                };
+                let title = Some(format!("Git: {left_ref} <-> {right_ref}"));
+                let profile = SessionProfile {
+                    kind,
+                    left: Some(left),
+                    right: Some(right),
+                    rules: self.workspace.config.default_rules.clone(),
+                    sync: self.workspace.config.default_sync.clone(),
+                    ..SessionProfile::default()
+                };
+                self.workspace.open_profile(title, profile);
+                self.ensure_view_entity_for_active_tab(window, cx);
+            }
         }
     }
 
@@ -2315,5 +2444,77 @@ impl Render for LovelyCompareShell {
                     cx,
                 ))
             })
+    }
+}
+
+/// Parse `LOVELYCOMPARE_INITIAL_TAB` into a [`TabKind`].
+pub fn parse_initial_tab(raw: &str) -> Option<TabKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "home" => Some(TabKind::Home),
+        "folder" | "folder-compare" | "folder_compare" => Some(TabKind::FolderCompare),
+        "sync" | "folder-sync" | "folder_sync" => Some(TabKind::FolderSync),
+        "text" | "text-compare" | "text_compare" => Some(TabKind::TextCompare),
+        "merge" | "text-merge" | "text_merge" => Some(TabKind::TextMerge),
+        "table" | "table-compare" | "table_compare" => Some(TabKind::TableCompare),
+        "structured" | "structured-compare" | "structured_compare" => {
+            Some(TabKind::StructuredCompare)
+        }
+        "hex" | "hex-compare" | "hex_compare" | "binary" => Some(TabKind::HexCompare),
+        "image" | "image-compare" | "image_compare" | "picture" => Some(TabKind::ImageCompare),
+        _ => None,
+    }
+}
+
+/// Parse `LOVELYCOMPARE_INITIAL_THEME` into a [`ThemeId`].
+pub fn parse_initial_theme(raw: &str) -> Option<ThemeId> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "precision-dark" | "precision_dark" | "dark" => Some(ThemeId::PrecisionDark),
+        "precision-light" | "precision_light" | "light" => Some(ThemeId::PrecisionLight),
+        "warm-paper" | "warm_paper" | "paper" => Some(ThemeId::WarmPaper),
+        "warm-charcoal" | "warm_charcoal" | "charcoal" => Some(ThemeId::WarmCharcoal),
+        _ => None,
+    }
+}
+
+/// Parse `LOVELYCOMPARE_INITIAL_LOCALE` into a [`Locale`].
+pub fn parse_initial_locale(raw: &str) -> Option<Locale> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh_cn" | "cn" => Some(Locale::ZhCn),
+        "en" | "en-us" | "en_us" => Some(Locale::EnUs),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lc_core::{Locale, ThemeId};
+
+    use super::{parse_initial_locale, parse_initial_tab, parse_initial_theme};
+    use crate::state::TabKind;
+
+    #[test]
+    fn startup_env_parsers_cover_all_tabs_themes_and_locales() {
+        assert_eq!(parse_initial_tab("home"), Some(TabKind::Home));
+        assert_eq!(parse_initial_tab("text"), Some(TabKind::TextCompare));
+        assert_eq!(parse_initial_tab("merge"), Some(TabKind::TextMerge));
+        assert_eq!(parse_initial_tab("folder"), Some(TabKind::FolderCompare));
+        assert_eq!(parse_initial_tab("sync"), Some(TabKind::FolderSync));
+        assert_eq!(parse_initial_tab("table"), Some(TabKind::TableCompare));
+        assert_eq!(parse_initial_tab("structured"), Some(TabKind::StructuredCompare));
+        assert_eq!(parse_initial_tab("hex"), Some(TabKind::HexCompare));
+        assert_eq!(parse_initial_tab("image"), Some(TabKind::ImageCompare));
+        assert_eq!(parse_initial_tab("unknown"), None);
+
+        assert_eq!(parse_initial_theme("precision-dark"), Some(ThemeId::PrecisionDark));
+        assert_eq!(parse_initial_theme("precision-light"), Some(ThemeId::PrecisionLight));
+        assert_eq!(parse_initial_theme("warm-paper"), Some(ThemeId::WarmPaper));
+        assert_eq!(parse_initial_theme("warm-charcoal"), Some(ThemeId::WarmCharcoal));
+        assert_eq!(parse_initial_theme("neon"), None);
+
+        assert_eq!(parse_initial_locale("zh"), Some(Locale::ZhCn));
+        assert_eq!(parse_initial_locale("en"), Some(Locale::EnUs));
+        assert_eq!(parse_initial_locale("zh-CN"), Some(Locale::ZhCn));
+        assert_eq!(parse_initial_locale("en-US"), Some(Locale::EnUs));
+        assert_eq!(parse_initial_locale("fr"), None);
     }
 }

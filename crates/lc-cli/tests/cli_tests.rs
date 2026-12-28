@@ -1,0 +1,749 @@
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lc_cli::{
+    CliOutcome, EXIT_DIFFERENCES, EXIT_ERROR, EXIT_OK, LaunchRequest, ReportDocument, SessionKind,
+    VfsUri, run_cli_with_io,
+};
+use lc_core::ThemeId;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lovelycompare-cli-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        self.path.join(rel)
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&p, content).expect("write fixture file");
+        p
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn invoke(args: &[&str]) -> (CliOutcome, String, String) {
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let outcome = run_cli_with_io(os_args, &mut stdout, &mut stderr);
+    (
+        outcome,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+#[test]
+fn parses_home_help_version_and_usage_errors() {
+    let (outcome, _, stderr) = invoke(&["lovelycompare"]);
+    assert_eq!(outcome, CliOutcome::LaunchGui(LaunchRequest::Home));
+    assert!(stderr.is_empty());
+
+    let (help_out, stdout, _) = invoke(&["lovelycompare", "--help"]);
+    assert_eq!(help_out, CliOutcome::Exit(EXIT_OK));
+    assert!(stdout.contains("lovelycompare"));
+    assert!(stdout.contains("report"));
+    assert!(stdout.contains("git-setup"));
+    assert!(stdout.contains("headless-merge"));
+
+    let (ver_out, ver_stdout, _) = invoke(&["lovelycompare", "--version"]);
+    assert_eq!(ver_out, CliOutcome::Exit(EXIT_OK));
+    assert!(ver_stdout.contains("lovelycompare"));
+
+    // Single positional path fails with exit code 2
+    let (single_out, _, single_err) = invoke(&["lovelycompare", "only_one.rs"]);
+    assert_eq!(single_out, CliOutcome::Exit(EXIT_ERROR));
+    assert!(single_err.contains("expected two paths"));
+
+    // Unknown flag fails with exit code 2
+    let (bad_out, _, bad_err) = invoke(&["lovelycompare", "--not-a-real-flag"]);
+    assert_eq!(bad_out, CliOutcome::Exit(EXIT_ERROR));
+    assert!(!bad_err.is_empty());
+}
+
+#[test]
+fn parses_compare_positional_mode_overrides_and_beyond_compare_flags() {
+    // Beyond Compare single-dash & slash compatibility flags + POSIX paths untouched
+    let (outcome, _, _) = invoke(&[
+        "lovelycompare",
+        "-solo",
+        "-title1",
+        "Left Label",
+        "/title2=Right Label",
+        "-ro",
+        "/tmp/left.rs",
+        "/tmp/right.rs",
+    ]);
+    assert_eq!(
+        outcome,
+        CliOutcome::LaunchGui(LaunchRequest::Compare {
+            kind: SessionKind::TextCompare,
+            left: VfsUri::from_local_path("/tmp/left.rs"),
+            right: VfsUri::from_local_path("/tmp/right.rs"),
+            left_title: Some("Left Label".into()),
+            right_title: Some("Right Label".into()),
+            left_readonly: true,
+            right_readonly: true,
+        })
+    );
+
+    // Per-side read-only flags & explicit mode override
+    let (outcome2, _, _) = invoke(&[
+        "lovelycompare",
+        "--mode",
+        "hex",
+        "-lro",
+        "a.txt",
+        "b.txt",
+    ]);
+    assert_eq!(
+        outcome2,
+        CliOutcome::LaunchGui(LaunchRequest::Compare {
+            kind: SessionKind::HexCompare,
+            left: VfsUri::from_local_path("a.txt"),
+            right: VfsUri::from_local_path("b.txt"),
+            left_title: None,
+            right_title: None,
+            left_readonly: true,
+            right_readonly: false,
+        })
+    );
+
+    // Sync mode override
+    let (sync_out, _, _) = invoke(&["lovelycompare", "--mode", "sync", "dir_a", "dir_b"]);
+    assert!(matches!(
+        sync_out,
+        CliOutcome::LaunchGui(LaunchRequest::Compare {
+            kind: SessionKind::FolderSync,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn parses_all_merge_and_git_mergetool_argument_shapes() {
+    // 1. Subcommand positional 4 args (git mergetool default)
+    let (m1, _, _) = invoke(&[
+        "lovelycompare",
+        "merge",
+        "local.rs",
+        "remote.rs",
+        "base.rs",
+        "merged.rs",
+    ]);
+    assert_eq!(
+        m1,
+        CliOutcome::LaunchGui(LaunchRequest::Merge {
+            left: VfsUri::from_local_path("local.rs"),
+            right: VfsUri::from_local_path("remote.rs"),
+            base: Some(VfsUri::from_local_path("base.rs")),
+            output: Some(VfsUri::from_local_path("merged.rs")),
+            left_title: None,
+            right_title: None,
+            base_title: None,
+            output_title: None,
+            readonly: false,
+        })
+    );
+
+    // 2. Subcommand named -l/-r/-b/-o + titles
+    let (m2, _, _) = invoke(&[
+        "lovelycompare",
+        "merge",
+        "-l",
+        "ours.rs",
+        "-r",
+        "theirs.rs",
+        "-b",
+        "anc.rs",
+        "-o",
+        "out.rs",
+        "-title1",
+        "Ours",
+        "-title2",
+        "Theirs",
+        "-title3",
+        "Base",
+        "-title4",
+        "Merged",
+        "-ro",
+    ]);
+    assert_eq!(
+        m2,
+        CliOutcome::LaunchGui(LaunchRequest::Merge {
+            left: VfsUri::from_local_path("ours.rs"),
+            right: VfsUri::from_local_path("theirs.rs"),
+            base: Some(VfsUri::from_local_path("anc.rs")),
+            output: Some(VfsUri::from_local_path("out.rs")),
+            left_title: Some("Ours".into()),
+            right_title: Some("Theirs".into()),
+            base_title: Some("Base".into()),
+            output_title: Some("Merged".into()),
+            readonly: true,
+        })
+    );
+
+    // 3. Top-level --merge flag with -l/-r/-b/-o
+    let (m3, _, _) = invoke(&[
+        "lovelycompare",
+        "--merge",
+        "-l",
+        "l.txt",
+        "-r",
+        "r.txt",
+        "-b",
+        "b.txt",
+        "-o",
+        "o.txt",
+    ]);
+    assert!(matches!(
+        m3,
+        CliOutcome::LaunchGui(LaunchRequest::Merge {
+            base: Some(_),
+            output: Some(_),
+            ..
+        })
+    ));
+
+    // 4. Positional 3 args + Beyond Compare -mergeoutput=
+    let (m4, _, _) = invoke(&[
+        "lovelycompare",
+        "l.txt",
+        "r.txt",
+        "b.txt",
+        "-mergeoutput=out.txt",
+    ]);
+    assert_eq!(
+        m4,
+        CliOutcome::LaunchGui(LaunchRequest::Merge {
+            left: VfsUri::from_local_path("l.txt"),
+            right: VfsUri::from_local_path("r.txt"),
+            base: Some(VfsUri::from_local_path("b.txt")),
+            output: Some(VfsUri::from_local_path("out.txt")),
+            left_title: None,
+            right_title: None,
+            base_title: None,
+            output_title: None,
+            readonly: false,
+        })
+    );
+
+    // 5. Positional 4 args directly
+    let (m5, _, _) = invoke(&["lovelycompare", "l.txt", "r.txt", "b.txt", "out.txt"]);
+    assert_eq!(m5, m4);
+
+    // 6. git-diff subcommand
+    let (gd, _, _) = invoke(&[
+        "lovelycompare",
+        "git-diff",
+        "E:/Repo",
+        "HEAD~1",
+        "WORKTREE",
+        "--path",
+        "src/lib.rs",
+    ]);
+    assert_eq!(
+        gd,
+        CliOutcome::LaunchGui(LaunchRequest::GitCompare {
+            repo: PathBuf::from("E:/Repo"),
+            left_ref: "HEAD~1".into(),
+            right_ref: "WORKTREE".into(),
+            path_filter: Some("src/lib.rs".into()),
+        })
+    );
+}
+
+#[test]
+fn auto_detects_session_kind_for_all_supported_types() {
+    let dir = TempDirGuard::new("autodetect");
+    let d1 = dir.join("folder_left");
+    let d2 = dir.join("folder_right");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+
+    let d1s = d1.to_string_lossy().into_owned();
+    let d2s = d2.to_string_lossy().into_owned();
+
+    let cases: Vec<(&str, &str, SessionKind)> = vec![
+        (&d1s, &d2s, SessionKind::FolderCompare),
+        ("a.rs", "b.rs", SessionKind::TextCompare),
+        ("a.csv", "b.csv", SessionKind::TableCompare),
+        ("a.xlsx", "b.xlsx", SessionKind::TableCompare),
+        ("a.xlsb", "b.xlsb", SessionKind::TableCompare),
+        ("a.json", "b.json", SessionKind::StructuredCompare),
+        ("a.yaml", "b.yaml", SessionKind::StructuredCompare),
+        ("a.toml", "b.toml", SessionKind::StructuredCompare),
+        ("a.xml", "b.xml", SessionKind::StructuredCompare),
+        ("a.png", "b.png", SessionKind::ImageCompare),
+        ("a.bin", "b.bin", SessionKind::HexCompare),
+        ("a.zip", "b.zip", SessionKind::FolderCompare),
+    ];
+
+    for (left, right, expected) in cases {
+        let (out, _, err) = invoke(&["lovelycompare", left, right]);
+        assert!(err.is_empty(), "unexpected error for {left}/{right}: {err}");
+        match out {
+            CliOutcome::LaunchGui(LaunchRequest::Compare { kind, .. }) => {
+                assert_eq!(kind, expected, "wrong inferred kind for {left} vs {right}");
+            }
+            other => panic!("expected Compare for {left} vs {right}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn headless_text_reports_html_md_json_patch_and_exit_codes() {
+    let tmp = TempDirGuard::new("text-report");
+    let same_a = tmp.write("same_a.rs", "fn main() {\n    println!(\"hi\");\n}\n");
+    let same_b = tmp.write("same_b.rs", "fn main() {\n    println!(\"hi\");\n}\n");
+    let diff_b = tmp.write(
+        "diff_b.rs",
+        "fn main() {\n    println!(\"hello lovelycompare\");\n    let x = 42;\n}\n",
+    );
+
+    let sa = same_a.to_string_lossy().into_owned();
+    let sb = same_b.to_string_lossy().into_owned();
+    let db = diff_b.to_string_lossy().into_owned();
+
+    // 1. Identical files -> exit code 0
+    let (eq_out, eq_json, _) = invoke(&["lovelycompare", "report", &sa, &sb, "--format", "json"]);
+    assert_eq!(eq_out, CliOutcome::Exit(EXIT_OK));
+    let eq_doc: ReportDocument = serde_json::from_str(&eq_json).expect("valid JSON report");
+    assert_eq!(eq_doc.summary.added, 0);
+    assert_eq!(eq_doc.summary.removed, 0);
+    assert_eq!(eq_doc.summary.modified, 0);
+
+    // 2. HTML report to file with WarmPaper theme -> exit code 1
+    let html_path = tmp.join("out/report.html");
+    let hp = html_path.to_string_lossy().into_owned();
+    let (html_out, _, html_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &sa,
+        &db,
+        "--format",
+        "html",
+        "--theme",
+        "warm-paper",
+        "--algo",
+        "patience",
+        "--output",
+        &hp,
+    ]);
+    assert_eq!(html_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(html_err.contains("differences found"));
+    let html = fs::read_to_string(&html_path).expect("read html report");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains(&ThemeId::WarmPaper.palette().window_bg.to_css()));
+    assert!(html.contains("hello lovelycompare"));
+
+    // 3. Markdown report to stdout -> exit code 1
+    let (md_out, md, _) = invoke(&["lovelycompare", "report", &sa, &db, "--format", "md"]);
+    assert_eq!(md_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(md.contains("```diff"));
+    assert!(md.contains("-    println!(\"hi\");"));
+    assert!(md.contains("+    println!(\"hello lovelycompare\");"));
+
+    // 4. JSON report -> exit code 1
+    let (json_out, json_str, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &sa,
+        &db,
+        "--format",
+        "json",
+        "--algo",
+        "myers",
+    ]);
+    assert_eq!(json_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    let doc: ReportDocument = serde_json::from_str(&json_str).expect("decode json report");
+    assert_eq!(doc.kind, SessionKind::TextCompare);
+    assert!(doc.summary.added + doc.summary.modified > 0);
+
+    // 5. Unified Patch report -> exit code 1
+    let (patch_out, patch, _) = invoke(&["lovelycompare", "report", &sa, &db, "--format", "patch"]);
+    assert_eq!(patch_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(patch.contains("--- a/same_a.rs"));
+    assert!(patch.contains("+++ b/diff_b.rs"));
+    assert!(patch.contains("@@ -"));
+    assert!(patch.contains("+    let x = 42;"));
+
+    // 6. Missing file -> exit code 2
+    let (missing_out, _, missing_err) = invoke(&[
+        "lovelycompare",
+        "report",
+        &sa,
+        "E:/nonexistent_path_for_lc_cli_test.rs",
+        "--format",
+        "md",
+    ]);
+    assert_eq!(missing_out, CliOutcome::Exit(EXIT_ERROR));
+    assert!(!missing_err.is_empty());
+}
+
+#[test]
+fn headless_folder_reports_identical_and_different_across_all_formats() {
+    let tmp = TempDirGuard::new("folder-report");
+    let left_same = tmp.join("same_l");
+    let right_same = tmp.join("same_r");
+    tmp.write("same_l/a.txt", "alpha\n");
+    tmp.write("same_r/a.txt", "alpha\n");
+
+    let ls = left_same.to_string_lossy().into_owned();
+    let rs = right_same.to_string_lossy().into_owned();
+    let (same_out, same_md, _) = invoke(&["lovelycompare", "report", &ls, &rs, "--format", "md"]);
+    assert_eq!(same_out, CliOutcome::Exit(EXIT_OK));
+    assert!(same_md.contains("| `a.txt` |"));
+
+    // Now build two folders with equal, modified, left-only, and right-only files
+    let left_diff = tmp.join("diff_l");
+    let right_diff = tmp.join("diff_r");
+    tmp.write("diff_l/common.txt", "unchanged\n");
+    tmp.write("diff_r/common.txt", "unchanged\n");
+    tmp.write("diff_l/mod.rs", "fn v() -> u32 { 1 }\n");
+    tmp.write("diff_r/mod.rs", "fn v() -> u32 { 2 }\n");
+    tmp.write("diff_l/only_left.txt", "old\n");
+    tmp.write("diff_r/only_right.txt", "new\n");
+
+    let ld = left_diff.to_string_lossy().into_owned();
+    let rd = right_diff.to_string_lossy().into_owned();
+
+    let (json_out, json_text, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &ld,
+        &rd,
+        "--format",
+        "json",
+        "--mode",
+        "folder",
+    ]);
+    assert_eq!(json_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    let doc: ReportDocument = serde_json::from_str(&json_text).expect("folder json");
+    assert_eq!(doc.kind, SessionKind::FolderCompare);
+    assert_eq!(doc.summary.equal, 1);
+    assert_eq!(doc.summary.modified, 1);
+    assert_eq!(doc.summary.removed, 1);
+    assert_eq!(doc.summary.added, 1);
+
+    let (html_out, html_text, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &ld,
+        &rd,
+        "--format",
+        "html",
+        "--theme",
+        "precision-dark",
+    ]);
+    assert_eq!(html_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(html_text.contains("Folder Comparison"));
+    assert!(html_text.contains("only_left.txt"));
+    assert!(html_text.contains("only_right.txt"));
+
+    let (patch_out, patch_text, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &ld,
+        &rd,
+        "--format",
+        "patch",
+    ]);
+    assert_eq!(patch_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(patch_text.contains("--- a/mod.rs"));
+    assert!(patch_text.contains("-fn v() -> u32 { 1 }"));
+    assert!(patch_text.contains("+fn v() -> u32 { 2 }"));
+}
+
+#[test]
+fn headless_table_and_structured_reports() {
+    let tmp = TempDirGuard::new("table-structured");
+
+    // Table CSV: reordered rows with identical data match via --key-column id -> exit 0
+    let csv_l = tmp.write("l.csv", "id,name,price\n1,Apple,1.50\n2,Pear,2.00\n");
+    let csv_r_same = tmp.write("r_same.csv", "id,name,price\n2,Pear,2.00\n1,Apple,1.50\n");
+    let csv_r_diff = tmp.write("r_diff.csv", "id,name,price\n1,Apple,1.75\n3,Plum,3.00\n");
+
+    let cl = csv_l.to_string_lossy().into_owned();
+    let crs = csv_r_same.to_string_lossy().into_owned();
+    let crd = csv_r_diff.to_string_lossy().into_owned();
+
+    let (t_same, _, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &cl,
+        &crs,
+        "--format",
+        "json",
+        "--key-column",
+        "id",
+    ]);
+    assert_eq!(t_same, CliOutcome::Exit(EXIT_OK));
+
+    let (t_diff, t_md, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &cl,
+        &crd,
+        "--format",
+        "md",
+        "--key-column",
+        "id",
+    ]);
+    assert_eq!(t_diff, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(t_md.contains("1.50 -> 1.75"));
+
+    // Structured JSON: key-order-only difference -> exit 0; type change -> exit 1
+    let j_l = tmp.write("l.json", r#"{"b": 2, "a": 1, "port": 8080}"#);
+    let j_r_same = tmp.write("r_same.json", r#"{"port": 8080, "a": 1, "b": 2}"#);
+    let j_r_diff = tmp.write("r_diff.json", r#"{"b": 2, "a": 1, "port": "8080"}"#);
+
+    let jl = j_l.to_string_lossy().into_owned();
+    let jrs = j_r_same.to_string_lossy().into_owned();
+    let jrd = j_r_diff.to_string_lossy().into_owned();
+
+    let (s_same, _, _) = invoke(&["lovelycompare", "report", &jl, &jrs, "--format", "json"]);
+    assert_eq!(s_same, CliOutcome::Exit(EXIT_OK));
+
+    let (s_diff, s_json, _) = invoke(&["lovelycompare", "report", &jl, &jrd, "--format", "json"]);
+    assert_eq!(s_diff, CliOutcome::Exit(EXIT_DIFFERENCES));
+    let doc: ReportDocument = serde_json::from_str(&s_json).expect("structured json report");
+    assert_eq!(doc.kind, SessionKind::StructuredCompare);
+    assert!(doc.summary.modified >= 1);
+}
+
+#[test]
+fn headless_merge_clean_conflict_and_auto_only() {
+    let tmp = TempDirGuard::new("headless-merge");
+
+    // 1. Clean 3-way auto-merge
+    let base = tmp.write("base.txt", "line1\nline2\nline3\nline4\n");
+    let left = tmp.write("left.txt", "line1_left\nline2\nline3\nline4\n");
+    let right = tmp.write("right.txt", "line1\nline2\nline3\nline4_right\n");
+    let out_clean = tmp.join("merged_clean.txt");
+
+    let (res_clean, stdout_clean, _) = invoke(&[
+        "lovelycompare",
+        "headless-merge",
+        &left.to_string_lossy(),
+        &right.to_string_lossy(),
+        &base.to_string_lossy(),
+        &out_clean.to_string_lossy(),
+    ]);
+    assert_eq!(res_clean, CliOutcome::Exit(EXIT_OK));
+    assert!(stdout_clean.contains("0 conflicts"));
+    assert_eq!(
+        fs::read_to_string(&out_clean).unwrap(),
+        "line1_left\nline2\nline3\nline4_right\n"
+    );
+
+    // 2. Conflict without --auto-only -> writes diff3 markers and returns exit 1
+    let c_left = tmp.write("c_left.txt", "header\nval = left\nfooter\n");
+    let c_base = tmp.write("c_base.txt", "header\nval = base\nfooter\n");
+    let c_right = tmp.write("c_right.txt", "header\nval = right\nfooter\n");
+    let out_conflict = tmp.join("merged_conflict.txt");
+
+    let (res_conf, _, stderr_conf) = invoke(&[
+        "lovelycompare",
+        "headless-merge",
+        &c_left.to_string_lossy(),
+        &c_right.to_string_lossy(),
+        &c_base.to_string_lossy(),
+        &out_conflict.to_string_lossy(),
+    ]);
+    assert_eq!(res_conf, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(stderr_conf.contains("1 unresolved conflict"));
+    let written = fs::read_to_string(&out_conflict).unwrap();
+    assert!(written.contains("<<<<<<< LOCAL"));
+    assert!(written.contains("||||||| BASE"));
+    assert!(written.contains("======="));
+    assert!(written.contains(">>>>>>> REMOTE"));
+
+    // 3. Conflict with --auto-only -> refuses to write output and returns exit 1
+    let out_auto = tmp.join("merged_auto_only.txt");
+    let (res_auto, _, stderr_auto) = invoke(&[
+        "lovelycompare",
+        "headless-merge",
+        &c_left.to_string_lossy(),
+        &c_right.to_string_lossy(),
+        &c_base.to_string_lossy(),
+        &out_auto.to_string_lossy(),
+        "--auto-only",
+    ]);
+    assert_eq!(res_auto, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(stderr_auto.contains("--auto-only"));
+    assert!(!out_auto.exists());
+}
+
+#[test]
+fn git_setup_prints_commands_and_applies_to_temp_git_repo() {
+    // 1. Print-only global preview with Windows path containing spaces
+    let (out_print, stdout_print, stderr_print) = invoke(&[
+        "lovelycompare",
+        "git-setup",
+        "--global",
+        "--exe",
+        r"C:\Program Files\LovelyCompare\lovelycompare.exe",
+    ]);
+    assert_eq!(out_print, CliOutcome::Exit(EXIT_OK));
+    assert!(stderr_print.is_empty());
+    assert!(stdout_print.contains("git config --global diff.tool lovelycompare"));
+    assert!(stdout_print.contains("git config --global merge.tool lovelycompare"));
+    assert!(stdout_print.contains("git config --global mergetool.lovelycompare.trustExitCode true"));
+    assert!(
+        stdout_print.contains("C:/Program Files/LovelyCompare/lovelycompare.exe"),
+        "expected forward-slash normalized exe path in:\n{stdout_print}"
+    );
+
+    // 2. Real --apply inside an isolated temporary git repository
+    let tmp = TempDirGuard::new("git-setup-apply");
+    let init_status = Command::new("git")
+        .arg("init")
+        .current_dir(&tmp.path)
+        .output()
+        .expect("run git init");
+    assert!(
+        init_status.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init_status.stderr)
+    );
+
+    let repo_str = tmp.path.to_string_lossy().into_owned();
+    let (apply_out, apply_stdout, apply_stderr) = invoke(&[
+        "lovelycompare",
+        "git-setup",
+        "--apply",
+        "--repo",
+        &repo_str,
+        "--exe",
+        r"E:\LovelyCompare\target\release\lovelycompare.exe",
+    ]);
+    assert_eq!(
+        apply_out,
+        CliOutcome::Exit(EXIT_OK),
+        "git-setup --apply failed: {apply_stderr}"
+    );
+    assert!(apply_stdout.contains("Applied LovelyCompare"));
+
+    let read_git = |key: &str| -> String {
+        let out = Command::new("git")
+            .args(["config", "--local", "--get", key])
+            .current_dir(&tmp.path)
+            .output()
+            .expect("git config --get");
+        assert!(out.status.success(), "missing git config key {key}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    assert_eq!(read_git("diff.tool"), "lovelycompare");
+    assert_eq!(read_git("difftool.prompt"), "false");
+    assert_eq!(
+        read_git("difftool.lovelycompare.cmd"),
+        "\"E:/LovelyCompare/target/release/lovelycompare.exe\" \"$LOCAL\" \"$REMOTE\""
+    );
+    assert_eq!(read_git("merge.tool"), "lovelycompare");
+    assert_eq!(read_git("mergetool.prompt"), "false");
+    assert_eq!(read_git("mergetool.keepBackup"), "false");
+    assert_eq!(
+        read_git("mergetool.lovelycompare.cmd"),
+        "\"E:/LovelyCompare/target/release/lovelycompare.exe\" merge \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\""
+    );
+    assert_eq!(read_git("mergetool.lovelycompare.trustExitCode"), "true");
+
+    // 3. Verify non-git directory returns EXIT_ERROR (2) on --apply
+    let non_git = TempDirGuard::new("non-git-dir");
+    assert!(!Path::new(&non_git.join(".git")).exists());
+    let (fail_out, _, fail_err) = invoke(&[
+        "lovelycompare",
+        "git-setup",
+        "--apply",
+        "--repo",
+        &non_git.path.to_string_lossy(),
+    ]);
+    assert_eq!(fail_out, CliOutcome::Exit(EXIT_ERROR));
+    assert!(fail_err.contains("git command failed"));
+}
+
+#[test]
+fn structured_patch_auto_falls_back_to_text_and_headless_merge_missing_file_errors() {
+    let tmp = TempDirGuard::new("edge-cases");
+    let left_toml = tmp.write("a.toml", "name = \"app\"\nversion = \"1.0.0\"\n");
+    let right_toml = tmp.write("b.toml", "name = \"app\"\nversion = \"2.0.0\"\n");
+
+    // Auto-mode + --format patch on structured files produces a real unified diff patch
+    let (patch_out, patch_text, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &left_toml.to_string_lossy(),
+        &right_toml.to_string_lossy(),
+        "--format",
+        "patch",
+    ]);
+    assert_eq!(patch_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(patch_text.contains("--- a/a.toml"));
+    assert!(patch_text.contains("+++ b/b.toml"));
+    assert!(patch_text.contains("-version = \"1.0.0\""));
+    assert!(patch_text.contains("+version = \"2.0.0\""));
+
+    // Explicit --mode structured + warm-charcoal HTML report on TOML
+    let (html_out, html_text, _) = invoke(&[
+        "lovelycompare",
+        "report",
+        &left_toml.to_string_lossy(),
+        &right_toml.to_string_lossy(),
+        "--format",
+        "html",
+        "--mode",
+        "structured",
+        "--theme",
+        "warm-charcoal",
+    ]);
+    assert_eq!(html_out, CliOutcome::Exit(EXIT_DIFFERENCES));
+    assert!(html_text.contains(&ThemeId::WarmCharcoal.palette().window_bg.to_css()));
+    assert!(html_text.contains("version"));
+
+    // Headless merge missing input file -> EXIT_ERROR (2)
+    let out_file = tmp.join("missing_out.txt");
+    let (m_err_out, _, m_err) = invoke(&[
+        "lovelycompare",
+        "headless-merge",
+        "E:/does_not_exist_left.txt",
+        &right_toml.to_string_lossy(),
+        &left_toml.to_string_lossy(),
+        &out_file.to_string_lossy(),
+    ]);
+    assert_eq!(m_err_out, CliOutcome::Exit(EXIT_ERROR));
+    assert!(!m_err.is_empty());
+
+    // --merge without enough paths -> EXIT_ERROR (2)
+    let (bad_merge, _, bad_merge_err) = invoke(&["lovelycompare", "--merge", "only_left.rs"]);
+    assert_eq!(bad_merge, CliOutcome::Exit(EXIT_ERROR));
+    assert!(bad_merge_err.contains("merge requires"));
+}

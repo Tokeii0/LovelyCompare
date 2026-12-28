@@ -4,7 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "CLI argument parsing, git difftool/mergetool compatibility, headless report export, and git-setup."
+description = "CLI argument parsing, Beyond Compare and git difftool/mergetool compatibility, headless report export, headless 3-way merge, and git-setup."
 
 [dependencies]
 lc-core.workspace = true
+lc-diff.workspace = true
+lc-vfs.workspace = true
+lc-data.workspace = true
+clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
