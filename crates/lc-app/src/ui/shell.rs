@@ -1,0 +1,1591 @@
+//! Precision Graphite Studio desktop shell (`LovelyCompareShell`) built on GPUI Kit 1.1.
+//!
+//! Layout composition:
+//! - Unified custom `TitleBar`: flat geometric brand mark, draggable `TabBar` (`on_reorder`),
+//!   `+` new session tab, `Ctrl+K` Command Palette trigger pill, live `中 / EN` toggle,
+//!   theme cycle, Left/Bottom dock toggles, and Settings button.
+//! - Collapsible Left Dock (`Sessions` / `Git` / `AST Outline`).
+//! - Main Session Canvas (Home Launcher or active Wave 3B comparison view slot).
+//! - Collapsible Bottom Dock (`AI 差异解析` / `当前行字符放大镜` / `操作日志`).
+//! - Crisp 24px Status Bar (`tabular-nums` stats, encoding/EOL, theme/locale, GPUI Kit 1.1 backend).
+//! - Floating `Ctrl+K` Command Palette, Tabbed Settings Modal, and subtle Toast banner.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::Selectable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use lc_core::{DiffKind, ThemeId};
+
+use crate::i18n::I18n;
+use crate::state::{
+    BottomDockTab, FocusedLineDetail, LeftDockTab, LogLevel, SessionTab, ShellCommand, TabKind,
+    WorkspaceState,
+};
+use crate::theme::{DiffThemeColors, apply_theme};
+use crate::ui::command_palette::{CommandPaletteState, render_command_palette};
+use crate::ui::home_view::{HomeInputs, render_home_view};
+use crate::ui::settings_dialog::{SettingsAction, SettingsDialogState, render_settings_dialog};
+use crate::ui::views_placeholder::{git_dialog, render_session_slot};
+use crate::ui::{brand_mark, hairline_h, hairline_v, icon_14, keycap, status_dot};
+
+actions!(
+    lovelycompare,
+    [
+        Quit,
+        OpenCommandPalette,
+        CloseOverlay,
+        ToggleLeftDock,
+        ToggleBottomDock,
+        ToggleLanguage,
+        CycleTheme,
+        OpenSettings,
+        NewTextCompare,
+        NewFolderCompare,
+        CloseActiveTab,
+        NextTab,
+        PrevTab,
+        PaletteMoveUp,
+        PaletteMoveDown,
+        PaletteConfirm,
+    ]
+);
+
+/// Register all global shell keyboard shortcuts.
+pub fn bind_shell_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-k", OpenCommandPalette, None),
+        KeyBinding::new("escape", CloseOverlay, None),
+        KeyBinding::new("ctrl-b", ToggleLeftDock, None),
+        KeyBinding::new("ctrl-j", ToggleBottomDock, None),
+        KeyBinding::new("alt-l", ToggleLanguage, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-n", NewTextCompare, None),
+        KeyBinding::new("ctrl-shift-f", NewFolderCompare, None),
+        KeyBinding::new("ctrl-w", CloseActiveTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new("up", PaletteMoveUp, Some("CommandPalette")),
+        KeyBinding::new("down", PaletteMoveDown, Some("CommandPalette")),
+        KeyBinding::new("enter", PaletteConfirm, Some("CommandPalette")),
+    ]);
+}
+
+/// Root desktop shell entity rendered inside GPUI Kit's `Root`.
+pub struct LovelyCompareShell {
+    pub workspace: WorkspaceState,
+    pub colors: DiffThemeColors,
+    pub focus_handle: FocusHandle,
+    pub home_inputs: HomeInputs,
+    pub command_palette: CommandPaletteState,
+    pub settings_dialog: SettingsDialogState,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl LovelyCompareShell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let workspace = WorkspaceState::load_default();
+        let colors = apply_theme(workspace.theme(), cx);
+        let focus_handle = cx.focus_handle();
+        let home_inputs = HomeInputs::new(window, cx);
+        let command_palette = CommandPaletteState::new(workspace.locale(), window, cx);
+        let settings_dialog = SettingsDialogState::new(window, cx);
+
+        // Live-filter Command Palette on every keystroke and execute on Enter.
+        let palette_sub = cx.subscribe_in(
+            &command_palette.input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.command_palette.refresh_filter(this.workspace.locale(), cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(cmd) = this.command_palette.selected_command() {
+                        this.command_palette.close();
+                        this.dispatch_command(cmd, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        focus_handle.focus(window, cx);
+
+        Self {
+            workspace,
+            colors,
+            focus_handle,
+            home_inputs,
+            command_palette,
+            settings_dialog,
+            _subscriptions: vec![palette_sub],
+        }
+    }
+
+    pub fn i18n(&self) -> I18n {
+        I18n::new(self.workspace.locale())
+    }
+
+    /// Central command dispatcher invoked by toolbar, tabs, docks, Home view, Command Palette, and shortcuts.
+    pub fn dispatch_command(
+        &mut self,
+        cmd: ShellCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let i18n = self.i18n();
+        match cmd {
+            ShellCommand::NewSession(kind) => {
+                self.workspace.open_new_session(kind);
+                let title = self.workspace.active_tab().title.clone();
+                self.workspace
+                    .push_log(LogLevel::Info, format!("{}: {title}", i18n.t("session.new_session")));
+            }
+            ShellCommand::OpenProfile { title, profile } => {
+                self.workspace.open_profile(title, profile);
+            }
+            ShellCommand::OpenQuickCompare {
+                left,
+                right,
+                explicit_kind,
+            } => match self.workspace.open_quick_compare(&left, &right, explicit_kind) {
+                Ok(_) => {}
+                Err(err) => self.workspace.show_toast(LogLevel::Warning, err),
+            },
+            ShellCommand::OpenSavedSession(id) => {
+                if let Some(saved) = self
+                    .workspace
+                    .saved_sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .cloned()
+                {
+                    self.workspace
+                        .open_profile(Some(saved.name), saved.profile);
+                }
+            }
+            ShellCommand::DeleteSavedSession(id) => {
+                self.workspace.delete_saved_session(id);
+                self.workspace.show_toast(
+                    LogLevel::Info,
+                    i18n.pick("已删除已保存会话", "Saved session deleted"),
+                );
+            }
+            ShellCommand::OpenRecent(id) => {
+                if let Some(entry) = self
+                    .workspace
+                    .recent_history
+                    .iter()
+                    .find(|e| e.id == id)
+                    .cloned()
+                {
+                    let profile = lc_core::SessionProfile {
+                        kind: entry.kind,
+                        left: Some(entry.left),
+                        right: entry.right,
+                        base: entry.base,
+                        rules: self.workspace.config.default_rules.clone(),
+                        sync: self.workspace.config.default_sync.clone(),
+                        ..lc_core::SessionProfile::default()
+                    };
+                    self.workspace.open_profile(None, profile);
+                }
+            }
+            ShellCommand::SaveActiveSession => match self.workspace.save_active_session() {
+                Ok(saved) => self.workspace.show_toast(
+                    LogLevel::Success,
+                    format!("{}: {}", i18n.t("session.save_session"), saved.name),
+                ),
+                Err(err) => self.workspace.show_toast(LogLevel::Warning, err),
+            },
+            ShellCommand::SelectTab(ix) => {
+                self.workspace.select_tab_index(ix);
+            }
+            ShellCommand::CloseTab(id) => {
+                self.workspace.close_tab(id);
+            }
+            ShellCommand::CloseActiveTab => {
+                let id = self.workspace.active_tab_id;
+                self.workspace.close_tab(id);
+            }
+            ShellCommand::CloseOtherTabs(id) => {
+                self.workspace.close_other_tabs(id);
+            }
+            ShellCommand::ReorderTabs { from, to } => {
+                self.workspace.reorder_tabs(from, to);
+            }
+            ShellCommand::SwitchTheme(theme_id) => {
+                self.apply_theme_change(theme_id, cx);
+            }
+            ShellCommand::CycleTheme => {
+                let next = self.workspace.theme().next();
+                self.apply_theme_change(next, cx);
+            }
+            ShellCommand::ToggleLocale => {
+                let next = self.workspace.locale().toggle();
+                self.apply_locale_change(next);
+            }
+            ShellCommand::SetLocale(locale) => {
+                self.apply_locale_change(locale);
+            }
+            ShellCommand::ToggleLeftDock => {
+                self.workspace.left_dock_open = !self.workspace.left_dock_open;
+                let _ = self.workspace.persist_config();
+            }
+            ShellCommand::SetLeftDockTab(tab) => {
+                self.workspace.left_dock_open = true;
+                self.workspace.left_dock_tab = tab;
+            }
+            ShellCommand::ToggleBottomDock => {
+                self.workspace.bottom_dock_open = !self.workspace.bottom_dock_open;
+                let _ = self.workspace.persist_config();
+            }
+            ShellCommand::SetBottomDockTab(tab) => {
+                self.workspace.bottom_dock_open = true;
+                self.workspace.bottom_dock_tab = tab;
+            }
+            ShellCommand::ToggleMinimap => {
+                self.workspace.config.show_minimap = !self.workspace.config.show_minimap;
+                let _ = self.workspace.persist_config();
+            }
+            ShellCommand::ToggleLineDetailStrip => {
+                self.workspace.config.show_line_detail_strip =
+                    !self.workspace.config.show_line_detail_strip;
+                self.workspace.bottom_dock_open = self.workspace.config.show_line_detail_strip;
+                self.workspace.bottom_dock_tab = BottomDockTab::LineDetail;
+                let _ = self.workspace.persist_config();
+            }
+            ShellCommand::ToggleBezierRibbons => {
+                self.workspace.config.show_bezier_ribbons =
+                    !self.workspace.config.show_bezier_ribbons;
+                let _ = self.workspace.persist_config();
+            }
+            ShellCommand::OpenCommandPalette => {
+                self.settings_dialog.close();
+                self.command_palette
+                    .open(self.workspace.locale(), window, cx);
+            }
+            ShellCommand::CloseCommandPalette => {
+                self.command_palette.close();
+                self.focus_handle.focus(window, cx);
+            }
+            ShellCommand::OpenSettings => {
+                self.command_palette.close();
+                self.settings_dialog.open_from(&self.workspace, window, cx);
+            }
+            ShellCommand::CloseSettings => {
+                self.settings_dialog.close();
+                self.focus_handle.focus(window, cx);
+            }
+            ShellCommand::OpenGitQuickCompare => {
+                self.workspace.left_dock_open = true;
+                self.workspace.left_dock_tab = LeftDockTab::Git;
+                self.workspace.push_log(
+                    LogLevel::Info,
+                    i18n.pick("已打开 Git 快捷对比面板", "Opened Git Quick Compare panel"),
+                );
+            }
+            ShellCommand::TriggerAiSummary => {
+                self.workspace.bottom_dock_open = true;
+                self.workspace.bottom_dock_tab = BottomDockTab::AiAssistant;
+                if self.workspace.config.ai.resolve_api_key().is_none() {
+                    self.workspace
+                        .show_toast(LogLevel::Warning, i18n.t("ai.not_configured"));
+                } else {
+                    self.workspace.show_toast(
+                        LogLevel::Info,
+                        i18n.pick(
+                            "AI 客户端已就绪，请在对比视图中选中差异块触发分析",
+                            "AI client configured; select a diff hunk to request manual analysis",
+                        ),
+                    );
+                }
+            }
+            ShellCommand::ClearOperationLog => {
+                self.workspace.logs.clear();
+            }
+            ShellCommand::DismissToast => {
+                self.workspace.toast = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_theme_change(&mut self, theme_id: ThemeId, cx: &mut Context<Self>) {
+        self.workspace.config.theme = theme_id;
+        self.colors = apply_theme(theme_id, cx);
+        let _ = self.workspace.persist_config();
+        let label = theme_id.display_name(self.workspace.locale());
+        self.workspace.push_log(
+            LogLevel::Info,
+            format!("{}: {label}", self.i18n().t("shell.theme")),
+        );
+    }
+
+    fn apply_locale_change(&mut self, locale: lc_core::Locale) {
+        self.workspace.config.locale = locale;
+        self.workspace.refresh_localized_tab_titles();
+        let _ = self.workspace.persist_config();
+        self.workspace.push_log(
+            LogLevel::Info,
+            format!("{}: {}", self.i18n().t("shell.language"), locale.native_name()),
+        );
+    }
+
+    fn handle_settings_action(
+        &mut self,
+        action: SettingsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SettingsAction::Close => {
+                self.settings_dialog.close();
+                self.focus_handle.focus(window, cx);
+            }
+            SettingsAction::ResetDefaults => {
+                self.settings_dialog.reset_defaults(window, cx);
+            }
+            SettingsAction::Mutate(f) => {
+                f(&mut self.settings_dialog, window, cx);
+            }
+            SettingsAction::Save => {
+                self.settings_dialog.sync_inputs_to_draft(cx);
+                let new_theme = self.settings_dialog.draft_config.theme;
+                let new_locale = self.settings_dialog.draft_config.locale;
+                self.workspace.config = self.settings_dialog.draft_config.clone();
+                self.workspace.format_rules = self.settings_dialog.draft_rules.clone();
+                self.workspace.refresh_localized_tab_titles();
+                self.colors = apply_theme(new_theme, cx);
+                let i18n = I18n::new(new_locale);
+                match self.workspace.persist_config() {
+                    Ok(()) => {
+                        self.settings_dialog.close();
+                        self.workspace.show_toast(
+                            LogLevel::Success,
+                            i18n.pick("设置已保存到配置文件", "Settings saved"),
+                        );
+                    }
+                    Err(err) => {
+                        self.workspace.show_toast(LogLevel::Error, err);
+                    }
+                }
+                self.focus_handle.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+        let active_ix = self.workspace.active_tab_index();
+        let theme_id = self.workspace.theme();
+        let shell_entity = cx.entity().clone();
+
+        let tab_elements = self.workspace.tabs.iter().enumerate().map(|(ix, tab)| {
+            let tab_id = tab.id;
+            let show_close = !(self.workspace.tabs.len() == 1 && tab.kind == TabKind::Home);
+            let mut t = Tab::new()
+                .label(tab.title.clone())
+                .prefix(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .child(icon_14(
+                            tab.kind.icon(),
+                            if ix == active_ix {
+                                c.accent
+                            } else {
+                                c.text_secondary
+                            },
+                        ))
+                        .when(tab.dirty, |el| el.child(status_dot(c.warning))),
+                );
+
+            if show_close {
+                t = t.suffix(
+                    div()
+                        .id(("tab-close-btn", ix))
+                        .ml(px(4.))
+                        .w(px(16.))
+                        .h(px(16.))
+                        .rounded(px(3.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(c.surface_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.dispatch_command(ShellCommand::CloseTab(tab_id), window, cx);
+                        }))
+                        .child(icon_14(IconName::X, c.text_muted)),
+                );
+            }
+            t
+        });
+
+        TitleBar::new().child(
+            h_flex()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .pr(px(8.))
+                // Brand + Draggable TabBar + New Tab
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .h_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.dispatch_command(
+                                            ShellCommand::NewSession(TabKind::Home),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(brand_mark(&c))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .child(i18n.t("app.name")),
+                                ),
+                        )
+                        .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(120.))
+                                .overflow_hidden()
+                                .child(
+                                    TabBar::new("workspace-tab-bar")
+                                        .underline()
+                                        .small()
+                                        .menu(true)
+                                        .max_width(px(200.))
+                                        .selected_index(active_ix)
+                                        .children(tab_elements)
+                                        .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                                            this.dispatch_command(
+                                                ShellCommand::SelectTab(*ix),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .on_reorder(move |from, to, window, cx| {
+                                            shell_entity.update(cx, |this, cx| {
+                                                this.dispatch_command(
+                                                    ShellCommand::ReorderTabs { from, to },
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Button::new("new-session-tab")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip(i18n.t("shell.new_tab"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(
+                                        ShellCommand::NewSession(TabKind::Home),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                // Right cluster: Ctrl+K pill, ZH/EN, Theme, Left/Bottom Dock toggles, Settings
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .flex_shrink_0()
+                        // Ctrl+K Command Palette pill
+                        .child(
+                            h_flex()
+                                .id("titlebar-cmd-palette")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .gap(px(6.))
+                                .rounded(px(5.))
+                                .bg(c.surface_panel)
+                                .border_1()
+                                .border_color(c.border_default)
+                                .hover(|s| s.bg(c.surface_hover).border_color(c.border_strong))
+                                .items_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(
+                                        ShellCommand::OpenCommandPalette,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(icon_14(IconName::Search, c.text_muted))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.text_secondary)
+                                        .child(i18n.t("shell.command_palette")),
+                                )
+                                .child(keycap("Ctrl+K", &c)),
+                        )
+                        .child(
+                            Button::new("titlebar-toggle-locale")
+                                .ghost()
+                                .xsmall()
+                                .label(i18n.locale().short_label())
+                                .tooltip(i18n.t("shell.language"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(ShellCommand::ToggleLocale, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("titlebar-cycle-theme")
+                                .ghost()
+                                .xsmall()
+                                .icon(if theme_id.is_dark() {
+                                    IconName::Moon
+                                } else {
+                                    IconName::Sun
+                                })
+                                .tooltip(theme_id.display_name(i18n.locale()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(ShellCommand::CycleTheme, window, cx);
+                                })),
+                        )
+                        .child(div().w(px(1.)).h(px(14.)).bg(c.border_default))
+                        .child(
+                            Button::new("titlebar-toggle-left-dock")
+                                .ghost()
+                                .xsmall()
+                                .selected(self.workspace.left_dock_open)
+                                .icon(IconName::PanelLeft)
+                                .tooltip(i18n.t("shell.toggle_left_dock"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(ShellCommand::ToggleLeftDock, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("titlebar-toggle-bottom-dock")
+                                .ghost()
+                                .xsmall()
+                                .selected(self.workspace.bottom_dock_open)
+                                .icon(IconName::PanelBottom)
+                                .tooltip(i18n.t("shell.toggle_bottom_dock"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(
+                                        ShellCommand::ToggleBottomDock,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("titlebar-open-settings")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Settings)
+                                .tooltip(i18n.t("shell.settings"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(ShellCommand::OpenSettings, window, cx);
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    fn render_left_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+        let active_tab = self.workspace.left_dock_tab;
+
+        let dock_tabs = [
+            (LeftDockTab::Sessions, IconName::Bookmark, i18n.t("session.saved")),
+            (LeftDockTab::Git, IconName::GitBranch, i18n.pick("Git", "Git")),
+            (LeftDockTab::Outline, IconName::ListTree, i18n.pick("AST 大纲", "AST")),
+        ];
+
+        let content: AnyElement = match active_tab {
+            LeftDockTab::Sessions => self.render_left_sessions_list(cx).into_any_element(),
+            LeftDockTab::Git => git_dialog::render_left_dock_git_panel(
+                &c,
+                i18n,
+                |cmd, this: &mut Self, window, cx| this.dispatch_command(cmd, window, cx),
+                cx,
+            )
+            .into_any_element(),
+            LeftDockTab::Outline => self.render_left_ast_outline().into_any_element(),
+        };
+
+        v_flex()
+            .w(px(256.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(c.surface_sidebar)
+            // Left dock tab header (36px)
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .px(px(6.))
+                    .gap(px(2.))
+                    .items_center()
+                    .bg(c.surface_toolbar)
+                    .children(dock_tabs.into_iter().enumerate().map(|(ix, (tab, icon, label))| {
+                        let selected = active_tab == tab;
+                        h_flex()
+                            .id(("left-dock-tab", ix))
+                            .flex_1()
+                            .h(px(26.))
+                            .px(px(6.))
+                            .gap(px(4.))
+                            .rounded(px(5.))
+                            .items_center()
+                            .justify_center()
+                            .bg(if selected {
+                                c.surface_active
+                            } else {
+                                rgba(0x0000_0000).into()
+                            })
+                            .hover(|s| s.bg(c.surface_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.dispatch_command(ShellCommand::SetLeftDockTab(tab), window, cx);
+                            }))
+                            .child(icon_14(
+                                icon,
+                                if selected { c.accent } else { c.text_secondary },
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if selected {
+                                        c.text_primary
+                                    } else {
+                                        c.text_secondary
+                                    })
+                                    .truncate()
+                                    .child(label),
+                            )
+                    })),
+            )
+            .child(hairline_h(&c))
+            .child(
+                div()
+                    .id("left-dock-body")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+    }
+
+    fn render_left_sessions_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+
+        v_flex()
+            .p(px(10.))
+            .gap(px(14.))
+            // Quick Session Launchers
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_muted)
+                            .child(i18n.t("session.new_session")),
+                    )
+                    .children(
+                        [
+                            TabKind::FolderCompare,
+                            TabKind::TextCompare,
+                            TabKind::TextMerge,
+                            TabKind::TableCompare,
+                            TabKind::StructuredCompare,
+                            TabKind::HexCompare,
+                            TabKind::ImageCompare,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, kind)| {
+                            h_flex()
+                                .id(("dock-new-session", ix))
+                                .h(px(30.))
+                                .px(px(8.))
+                                .gap(px(8.))
+                                .rounded(px(5.))
+                                .items_center()
+                                .hover(|s| s.bg(c.surface_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dispatch_command(ShellCommand::NewSession(kind), window, cx);
+                                }))
+                                .child(icon_14(kind.icon(), c.text_secondary))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.text_primary)
+                                        .child(i18n.t(kind.label_key())),
+                                )
+                        }),
+                    ),
+            )
+            .child(hairline_h(&c))
+            // Saved Sessions
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .px(px(6.))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_muted)
+                                    .child(i18n.t("session.saved")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_muted)
+                                    .child(self.workspace.saved_sessions.len().to_string()),
+                            ),
+                    )
+                    .children(if self.workspace.saved_sessions.is_empty() {
+                        vec![
+                            div()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .text_xs()
+                                .text_color(c.text_muted)
+                                .child(i18n.t("session.empty_saved"))
+                                .into_any_element(),
+                        ]
+                    } else {
+                        self.workspace
+                            .saved_sessions
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, s)| {
+                                let sid = s.id;
+                                let kind = TabKind::from_session_kind(s.profile.kind);
+                                h_flex()
+                                    .id(("dock-saved", ix))
+                                    .h(px(30.))
+                                    .px(px(8.))
+                                    .gap(px(8.))
+                                    .rounded(px(5.))
+                                    .items_center()
+                                    .hover(|st| st.bg(c.surface_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.dispatch_command(
+                                            ShellCommand::OpenSavedSession(sid),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon_14(kind.icon(), c.accent))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c.text_primary)
+                                            .truncate()
+                                            .child(s.name.clone()),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect()
+                    }),
+            )
+    }
+
+    fn render_left_ast_outline(&self) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+        let outline = &self.workspace.active_tab().ast_outline;
+
+        v_flex().p(px(10.)).gap(px(4.)).children(if outline.is_empty() {
+            vec![
+                v_flex()
+                    .p(px(8.))
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_secondary)
+                            .child(i18n.t("text.ast_outline")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(i18n.pick(
+                                "打开代码文件对比后，此处将显示函数、结构体与类的语义变更列表",
+                                "Open a code comparison to inspect function, struct, and class AST changes",
+                            )),
+                    )
+                    .into_any_element(),
+            ]
+        } else {
+            outline
+                .iter()
+                .enumerate()
+                .map(|(ix, sym)| {
+                    let dot_color = match sym.diff_kind {
+                        DiffKind::Added => c.add_gutter,
+                        DiffKind::Removed => c.del_gutter,
+                        DiffKind::Modified => c.mod_gutter,
+                        DiffKind::Moved => c.move_gutter,
+                        DiffKind::Conflict => c.conflict_border,
+                        DiffKind::Unchanged => c.text_muted,
+                    };
+                    h_flex()
+                        .id(("ast-sym", ix))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(4.))
+                        .items_center()
+                        .justify_between()
+                        .hover(|s| s.bg(c.surface_hover))
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .overflow_hidden()
+                                .child(status_dot(dot_color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.text_primary)
+                                        .truncate()
+                                        .child(sym.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c.text_muted)
+                                .flex_shrink_0()
+                                .child(format!("L{}", sym.line)),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        })
+    }
+
+    fn render_bottom_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+        let active_tab = self.workspace.bottom_dock_tab;
+
+        let tabs = [
+            (BottomDockTab::AiAssistant, IconName::Sparkles, i18n.t("ai.panel_title")),
+            (
+                BottomDockTab::LineDetail,
+                IconName::Columns2,
+                i18n.t("text.line_detail_strip"),
+            ),
+            (BottomDockTab::OperationLog, IconName::Terminal, i18n.t("shell.logs")),
+        ];
+
+        let body: AnyElement = match active_tab {
+            BottomDockTab::AiAssistant => self.render_bottom_ai_panel(cx).into_any_element(),
+            BottomDockTab::LineDetail => self
+                .render_line_detail_strip(self.workspace.active_tab())
+                .into_any_element(),
+            BottomDockTab::OperationLog => self.render_operation_log(cx).into_any_element(),
+        };
+
+        v_flex()
+            .w_full()
+            .h(px(204.))
+            .flex_shrink_0()
+            .bg(c.surface_panel)
+            .child(hairline_h(&c))
+            // Bottom dock header (32px)
+            .child(
+                h_flex()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .bg(c.surface_toolbar)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .items_center()
+                            .children(tabs.into_iter().enumerate().map(|(ix, (tab, icon, label))| {
+                                let selected = active_tab == tab;
+                                h_flex()
+                                    .id(("bottom-dock-tab", ix))
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .gap(px(6.))
+                                    .rounded(px(4.))
+                                    .items_center()
+                                    .bg(if selected {
+                                        c.surface_active
+                                    } else {
+                                        rgba(0x0000_0000).into()
+                                    })
+                                    .hover(|s| s.bg(c.surface_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.dispatch_command(
+                                            ShellCommand::SetBottomDockTab(tab),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon_14(
+                                        icon,
+                                        if selected { c.accent } else { c.text_secondary },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if selected {
+                                                c.text_primary
+                                            } else {
+                                                c.text_secondary
+                                            })
+                                            .child(label),
+                                    )
+                            })),
+                    )
+                    .child(
+                        Button::new("bottom-dock-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dispatch_command(ShellCommand::ToggleBottomDock, window, cx);
+                            })),
+                    ),
+            )
+            .child(hairline_h(&c))
+            .child(
+                div()
+                    .id("bottom-dock-body")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+    }
+
+    fn render_bottom_ai_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+        let has_key = self.workspace.config.ai.resolve_api_key().is_some();
+        let response = self.workspace.active_tab().ai_response.clone();
+
+        v_flex()
+            .p(px(12.))
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(status_dot(if has_key { c.success } else { c.warning }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_secondary)
+                                    .child(format!(
+                                        "{} ({})",
+                                        self.workspace.config.ai.model,
+                                        if has_key {
+                                            i18n.pick("手动触发就绪", "Manual-trigger ready")
+                                        } else {
+                                            i18n.pick("未配置密钥", "Key not configured")
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("ai-dock-config")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::KeyRound)
+                                    .label(i18n.t("settings.ai"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_command(ShellCommand::OpenSettings, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-dock-trigger")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Sparkles)
+                                    .label(i18n.t("ai.summarize_diff"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_command(
+                                            ShellCommand::TriggerAiSummary,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(c.surface_editor)
+                    .border_1()
+                    .border_color(c.border_default)
+                    .text_xs()
+                    .text_color(c.text_secondary)
+                    .child(
+                        response.unwrap_or_else(|| i18n.t("ai.manual_only_notice").to_string()),
+                    ),
+            )
+    }
+
+    /// Scheme B classic feature: stacked character-level line alignment strip.
+    fn render_line_detail_strip(&self, tab: &SessionTab) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+
+        let Some(detail) = &tab.focused_line else {
+            return v_flex()
+                .p(px(12.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c.text_muted)
+                        .child(i18n.pick(
+                            "在文本对比或三路合并中选中任意行，此处将上下叠放并精确高亮字符级差异",
+                            "Select any line in Text Compare or 3-Way Merge to inspect stacked character-level alignment",
+                        )),
+                )
+                .into_any_element();
+        };
+
+        render_stacked_line_pair(detail, &c).into_any_element()
+    }
+
+    fn render_operation_log(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+
+        v_flex()
+            .p(px(10.))
+            .gap(px(6.))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(format!(
+                                "{} {}",
+                                self.workspace.logs.len(),
+                                i18n.pick("条记录", "entries")
+                            )),
+                    )
+                    .child(
+                        Button::new("clear-op-log")
+                            .ghost()
+                            .xsmall()
+                            .label(i18n.pick("清空日志", "Clear"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dispatch_command(
+                                    ShellCommand::ClearOperationLog,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .children(self.workspace.logs.iter().rev().take(60).enumerate().map(
+                        |(ix, entry)| {
+                            let dot = match entry.level {
+                                LogLevel::Info => c.info,
+                                LogLevel::Success => c.success,
+                                LogLevel::Warning => c.warning,
+                                LogLevel::Error => c.danger,
+                            };
+                            h_flex()
+                                .id(("log-row", ix))
+                                .h(px(22.))
+                                .px(px(6.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(4.))
+                                .child(status_dot(dot))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.text_muted)
+                                        .flex_shrink_0()
+                                        .child(entry.timestamp.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.text_primary)
+                                        .truncate()
+                                        .child(entry.message.clone()),
+                                )
+                        },
+                    )),
+            )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+        let active = self.workspace.active_tab();
+        let st = &active.status;
+        let backend_label = if gpui_kit::GPUI_FAST {
+            "GPUI Kit 1.1 · gpui-fast"
+        } else {
+            "GPUI Kit 1.1 · gpui-pre"
+        };
+        let ai_ready = self.workspace.config.ai.resolve_api_key().is_some();
+
+        h_flex()
+            .h(px(24.))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.))
+            .bg(c.surface_statusbar)
+            .border_t_1()
+            .border_color(c.border_default)
+            .items_center()
+            .justify_between()
+            .text_xs()
+            // Left group: active mode + encoding/EOL + diff counts
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(status_dot(c.accent))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_primary)
+                                    .child(i18n.t(active.kind.label_key())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(c.text_muted)
+                            .child(format!("{}  {}", st.encoding, st.eol)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_color(c.add_fg)
+                                    .child(format!("+{}", st.added)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(c.del_fg)
+                                    .child(format!("-{}", st.removed)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(c.mod_fg)
+                                    .child(format!("~{}", st.modified)),
+                            )
+                            .when(st.moved > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(c.move_fg)
+                                        .child(format!("M{}", st.moved)),
+                                )
+                            }),
+                    )
+                    .when_some(st.summary_note.clone(), |el, note| {
+                        el.child(div().text_color(c.text_secondary).child(note))
+                    }),
+            )
+            // Right group: AI status, Theme, Locale, Backend
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .items_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(
+                                        ShellCommand::SetBottomDockTab(BottomDockTab::AiAssistant),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(status_dot(if ai_ready { c.success } else { c.text_muted }))
+                            .child(
+                                div()
+                                    .text_color(c.text_secondary)
+                                    .child(if ai_ready { "AI BYOK" } else { "AI Off" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(c.text_secondary)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(ShellCommand::CycleTheme, window, cx);
+                                }),
+                            )
+                            .child(self.workspace.theme().display_name(i18n.locale())),
+                    )
+                    .child(
+                        div()
+                            .text_color(c.text_secondary)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.dispatch_command(ShellCommand::ToggleLocale, window, cx);
+                                }),
+                            )
+                            .child(i18n.locale().code()),
+                    )
+                    .child(div().text_color(c.text_muted).child(backend_label)),
+            )
+    }
+
+    fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let toast = self.workspace.toast.as_ref()?;
+        let c = self.colors;
+        let dot = match toast.level {
+            LogLevel::Info => c.info,
+            LogLevel::Success => c.success,
+            LogLevel::Warning => c.warning,
+            LogLevel::Error => c.danger,
+        };
+        Some(
+            h_flex()
+                .id("shell-toast")
+                .absolute()
+                .right(px(16.))
+                .bottom(px(36.))
+                .max_w(px(420.))
+                .px(px(12.))
+                .py(px(8.))
+                .gap(px(8.))
+                .rounded(px(6.))
+                .bg(c.surface_elevated)
+                .border_1()
+                .border_color(c.border_strong)
+                .items_center()
+                .child(status_dot(dot))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(c.text_primary)
+                        .child(toast.text.clone()),
+                )
+                .child(
+                    Button::new("toast-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_command(ShellCommand::DismissToast, window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn render_stacked_line_pair(detail: &FocusedLineDetail, c: &DiffThemeColors) -> impl IntoElement {
+    let left_ln = detail
+        .left_line
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "-".into());
+    let right_ln = detail
+        .right_line
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "-".into());
+
+    v_flex()
+        .p(px(10.))
+        .gap(px(4.))
+        .child(
+            h_flex()
+                .px(px(8.))
+                .py(px(4.))
+                .gap(px(10.))
+                .rounded(px(4.))
+                .bg(c.del_bg)
+                .border_l_2()
+                .border_color(c.del_gutter)
+                .child(
+                    div()
+                        .w(px(44.))
+                        .text_right()
+                        .text_xs()
+                        .text_color(c.text_muted)
+                        .child(left_ln),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(c.text_primary)
+                        .child(detail.left_text.clone()),
+                ),
+        )
+        .child(
+            h_flex()
+                .px(px(8.))
+                .py(px(4.))
+                .gap(px(10.))
+                .rounded(px(4.))
+                .bg(c.add_bg)
+                .border_l_2()
+                .border_color(c.add_gutter)
+                .child(
+                    div()
+                        .w(px(44.))
+                        .text_right()
+                        .text_xs()
+                        .text_color(c.text_muted)
+                        .child(right_ln),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(c.text_primary)
+                        .child(detail.right_text.clone()),
+                ),
+        )
+}
+
+impl Focusable for LovelyCompareShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for LovelyCompareShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+        let active_tab = self.workspace.active_tab();
+
+        let active_canvas: AnyElement = if active_tab.kind == TabKind::Home {
+            render_home_view(
+                &self.workspace,
+                &self.home_inputs,
+                &c,
+                i18n,
+                |cmd, this: &mut Self, window, cx| this.dispatch_command(cmd, window, cx),
+                cx,
+            )
+            .into_any_element()
+        } else {
+            render_session_slot(
+                active_tab,
+                &c,
+                i18n,
+                |cmd, this: &mut Self, window, cx| this.dispatch_command(cmd, window, cx),
+                cx,
+            )
+        };
+
+        let key_ctx = if self.command_palette.is_open {
+            "CommandPalette"
+        } else {
+            "LovelyCompareShell"
+        };
+
+        v_flex()
+            .id("lovelycompare-shell")
+            .relative()
+            .size_full()
+            .bg(c.surface_window)
+            .text_color(c.text_primary)
+            .key_context(key_ctx)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.dispatch_command(ShellCommand::OpenCommandPalette, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.command_palette.is_open {
+                    this.dispatch_command(ShellCommand::CloseCommandPalette, window, cx);
+                } else if this.settings_dialog.is_open {
+                    this.dispatch_command(ShellCommand::CloseSettings, window, cx);
+                } else if this.workspace.toast.is_some() {
+                    this.dispatch_command(ShellCommand::DismissToast, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| {
+                this.dispatch_command(ShellCommand::ToggleLeftDock, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBottomDock, window, cx| {
+                this.dispatch_command(ShellCommand::ToggleBottomDock, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLanguage, window, cx| {
+                this.dispatch_command(ShellCommand::ToggleLocale, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CycleTheme, window, cx| {
+                this.dispatch_command(ShellCommand::CycleTheme, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.dispatch_command(ShellCommand::OpenSettings, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewTextCompare, window, cx| {
+                this.dispatch_command(ShellCommand::NewSession(TabKind::TextCompare), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewFolderCompare, window, cx| {
+                this.dispatch_command(ShellCommand::NewSession(TabKind::FolderCompare), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+                this.dispatch_command(ShellCommand::CloseActiveTab, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                this.workspace.select_next_tab();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                this.workspace.select_prev_tab();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PaletteMoveUp, _, cx| {
+                if this.command_palette.is_open {
+                    this.command_palette.move_up();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PaletteMoveDown, _, cx| {
+                if this.command_palette.is_open {
+                    this.command_palette.move_down();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PaletteConfirm, window, cx| {
+                if this.command_palette.is_open {
+                    if let Some(cmd) = this.command_palette.selected_command() {
+                        this.command_palette.close();
+                        this.dispatch_command(cmd, window, cx);
+                    }
+                }
+            }))
+            // 1. Unified TitleBar with draggable tabs
+            .child(self.render_title_bar(cx))
+            // 2. Main Studio Body: Left Dock + (Session Canvas / Bottom Dock)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(self.workspace.left_dock_open, |row| {
+                        row.child(self.render_left_dock(cx)).child(hairline_v(&c))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(div().flex_1().w_full().overflow_hidden().child(active_canvas))
+                            .when(self.workspace.bottom_dock_open, |col| {
+                                col.child(self.render_bottom_dock(cx))
+                            }),
+                    ),
+            )
+            // 3. Crisp 24px Status Bar
+            .child(self.render_status_bar(cx))
+            // 4. Floating Toast
+            .when_some(self.render_toast(cx), |root, toast| root.child(toast))
+            // 5. Floating Ctrl+K Command Palette
+            .when(self.command_palette.is_open, |root| {
+                root.child(render_command_palette(
+                    &self.command_palette,
+                    &c,
+                    i18n,
+                    |cmd, this: &mut Self, window, cx| {
+                        this.command_palette.close();
+                        this.dispatch_command(cmd, window, cx);
+                    },
+                    cx,
+                ))
+            })
+            // 6. Floating Tabbed Settings Modal
+            .when(self.settings_dialog.is_open, |root| {
+                root.child(render_settings_dialog(
+                    &self.settings_dialog,
+                    &c,
+                    i18n,
+                    |action, this: &mut Self, window, cx| {
+                        this.handle_settings_action(action, window, cx);
+                    },
+                    cx,
+                ))
+            })
+    }
+}

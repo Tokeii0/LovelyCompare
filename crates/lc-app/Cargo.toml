@@ -6,6 +6,10 @@ license.workspace = true
 authors.workspace = true
 description = "LovelyCompare desktop application built on GPUI Kit 1.1."
 
+[lib]
+name = "lc_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "lovelycompare"
 path = "src/main.rs"
@@ -16,5 +20,7 @@ gpui-pre = ["gpui-kit/gpui-pre"]
 gpui-fast = ["gpui-kit/gpui-fast"]
 
 [dependencies]
+chrono.workspace = true
 gpui-kit.workspace = true
 lc-core.workspace = true
+uuid.workspace = true

@@ -1,0 +1,1568 @@
+//! Tabbed Settings modal dialog (`Appearance`, `Rules & Grammar`, `AI BYOK`, `SFTP Profiles`)
+//! persisting directly through `lc_core::ConfigStore`.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::*;
+use lc_core::{
+    AiConfig, AppConfig, ComparisonMode, DiffAlgorithmKind, FileFormatRule, GrammarElementKind,
+    GrammarRule, Locale, SftpAuthKind, SftpProfile, ThemeId,
+};
+use uuid::Uuid;
+
+use crate::i18n::I18n;
+use crate::state::WorkspaceState;
+use crate::theme::{DiffThemeColors, rgba_to_hsla};
+use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+
+/// Navigation tab inside the Settings modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    RulesAndGrammar,
+    AiByok,
+    SftpProfiles,
+}
+
+/// Auth selector choice for editing an SFTP profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SftpAuthChoice {
+    #[default]
+    Agent,
+    PrivateKey,
+    Password,
+}
+
+/// Persistent interactive state for the tabbed Settings modal.
+pub struct SettingsDialogState {
+    pub is_open: bool,
+    pub active_tab: SettingsTab,
+    pub draft_config: AppConfig,
+    pub draft_rules: Vec<FileFormatRule>,
+    pub selected_format_ix: usize,
+
+    // AI BYOK inputs
+    pub ai_base_url: Entity<InputState>,
+    pub ai_model: Entity<InputState>,
+    pub ai_api_key: Entity<InputState>,
+    pub show_api_key: bool,
+
+    // Custom Grammar regex inputs
+    pub grammar_name: Entity<InputState>,
+    pub grammar_pattern: Entity<InputState>,
+    pub grammar_end_pattern: Entity<InputState>,
+
+    // SFTP Profile editor inputs
+    pub editing_sftp_id: Option<String>,
+    pub sftp_name: Entity<InputState>,
+    pub sftp_host: Entity<InputState>,
+    pub sftp_port: Entity<InputState>,
+    pub sftp_username: Entity<InputState>,
+    pub sftp_path: Entity<InputState>,
+    pub sftp_secret_ref: Entity<InputState>,
+    pub sftp_auth_choice: SftpAuthChoice,
+    pub sftp_use_ssh_config: bool,
+}
+
+impl SettingsDialogState {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        let ai_base_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://api.openai.com/v1"));
+        let ai_model = cx.new(|cx| InputState::new(window, cx).placeholder("gpt-4o-mini"));
+        let ai_api_key = cx.new(|cx| InputState::new(window, cx).placeholder("sk-..."));
+
+        let grammar_name = cx.new(|cx| InputState::new(window, cx).placeholder("Rule name (e.g. Doc Comment)"));
+        let grammar_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("Regex or start token (e.g. ^//!)"));
+        let grammar_end_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("Optional end token"));
+
+        let sftp_name = cx.new(|cx| InputState::new(window, cx).placeholder("Production Server"));
+        let sftp_host = cx.new(|cx| InputState::new(window, cx).placeholder("host.example.com"));
+        let sftp_port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
+        let sftp_username = cx.new(|cx| InputState::new(window, cx).placeholder("deploy"));
+        let sftp_path = cx.new(|cx| InputState::new(window, cx).placeholder("/var/www"));
+        let sftp_secret_ref = cx.new(|cx| InputState::new(window, cx).placeholder("~/.ssh/id_ed25519 or ENV_VAR"));
+
+        Self {
+            is_open: false,
+            active_tab: SettingsTab::Appearance,
+            draft_config: AppConfig::default(),
+            draft_rules: FileFormatRule::builtin_defaults(),
+            selected_format_ix: 0,
+            ai_base_url,
+            ai_model,
+            ai_api_key,
+            show_api_key: false,
+            grammar_name,
+            grammar_pattern,
+            grammar_end_pattern,
+            editing_sftp_id: None,
+            sftp_name,
+            sftp_host,
+            sftp_port,
+            sftp_username,
+            sftp_path,
+            sftp_secret_ref,
+            sftp_auth_choice: SftpAuthChoice::Agent,
+            sftp_use_ssh_config: true,
+        }
+    }
+
+    /// Populate draft state and input widgets from the active workspace configuration.
+    pub fn open_from(&mut self, workspace: &WorkspaceState, window: &mut Window, cx: &mut App) {
+        self.is_open = true;
+        self.draft_config = workspace.config.clone();
+        self.draft_rules = workspace.format_rules.clone();
+        if self.draft_rules.is_empty() {
+            self.draft_rules = FileFormatRule::builtin_defaults();
+        }
+        self.selected_format_ix = self.selected_format_ix.min(self.draft_rules.len().saturating_sub(1));
+        self.show_api_key = false;
+
+        let base_url = self.draft_config.ai.base_url.clone();
+        let model = self.draft_config.ai.model.clone();
+        let api_key = self.draft_config.ai.api_key.clone().unwrap_or_default();
+
+        self.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
+        self.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
+        self.ai_api_key.update(cx, |s, cx| s.set_value(api_key, window, cx));
+        self.reset_sftp_form(window, cx);
+    }
+
+    pub fn close(&mut self) {
+        self.is_open = false;
+    }
+
+    /// Flush live text inputs into `draft_config` before saving.
+    pub fn sync_inputs_to_draft(&mut self, cx: &App) {
+        let base_url = self.ai_base_url.read(cx).value().trim().to_string();
+        if !base_url.is_empty() {
+            self.draft_config.ai.base_url = base_url;
+        }
+        let model = self.ai_model.read(cx).value().trim().to_string();
+        if !model.is_empty() {
+            self.draft_config.ai.model = model;
+        }
+        let key = self.ai_api_key.read(cx).value().trim().to_string();
+        self.draft_config.ai.api_key = if key.is_empty() { None } else { Some(key) };
+    }
+
+    pub fn reset_defaults(&mut self, window: &mut Window, cx: &mut App) {
+        self.draft_config = AppConfig::default();
+        self.draft_rules = FileFormatRule::builtin_defaults();
+        self.selected_format_ix = 0;
+        let base_url = self.draft_config.ai.base_url.clone();
+        let model = self.draft_config.ai.model.clone();
+        self.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
+        self.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
+        self.ai_api_key.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    /// Add a custom regex grammar rule to the selected `FileFormatRule`.
+    pub fn add_custom_grammar_rule(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let name = self.grammar_name.read(cx).value().trim().to_string();
+        let pattern = self.grammar_pattern.read(cx).value().trim().to_string();
+        let end_raw = self.grammar_end_pattern.read(cx).value().trim().to_string();
+        if name.is_empty() || pattern.is_empty() {
+            return false;
+        }
+        if let Some(fmt) = self.draft_rules.get_mut(self.selected_format_ix) {
+            fmt.grammars.push(GrammarRule {
+                name,
+                kind: GrammarElementKind::Custom("regex".into()),
+                pattern,
+                end_pattern: if end_raw.is_empty() { None } else { Some(end_raw) },
+                important: false,
+                case_sensitive: true,
+                multiline: false,
+            });
+            self.grammar_name.update(cx, |s, cx| s.set_value("", window, cx));
+            self.grammar_pattern.update(cx, |s, cx| s.set_value("", window, cx));
+            self.grammar_end_pattern.update(cx, |s, cx| s.set_value("", window, cx));
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_grammar_rule(&mut self, rule_ix: usize) {
+        if let Some(fmt) = self.draft_rules.get_mut(self.selected_format_ix) {
+            if rule_ix < fmt.grammars.len() {
+                fmt.grammars.remove(rule_ix);
+            }
+        }
+    }
+
+    pub fn reset_sftp_form(&mut self, window: &mut Window, cx: &mut App) {
+        self.editing_sftp_id = None;
+        self.sftp_auth_choice = SftpAuthChoice::Agent;
+        self.sftp_use_ssh_config = true;
+        self.sftp_name.update(cx, |s, cx| s.set_value("", window, cx));
+        self.sftp_host.update(cx, |s, cx| s.set_value("", window, cx));
+        self.sftp_port.update(cx, |s, cx| s.set_value("22", window, cx));
+        self.sftp_username.update(cx, |s, cx| s.set_value("", window, cx));
+        self.sftp_path.update(cx, |s, cx| s.set_value("/", window, cx));
+        self.sftp_secret_ref.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    pub fn load_sftp_profile_into_form(&mut self, profile: &SftpProfile, window: &mut Window, cx: &mut App) {
+        self.editing_sftp_id = Some(profile.id.clone());
+        self.sftp_use_ssh_config = profile.use_ssh_config;
+        let (choice, secret_ref) = match &profile.auth {
+            SftpAuthKind::Agent => (SftpAuthChoice::Agent, String::new()),
+            SftpAuthKind::PrivateKey { key_path, .. } => (
+                SftpAuthChoice::PrivateKey,
+                key_path.to_string_lossy().into_owned(),
+            ),
+            SftpAuthKind::Password { password_env } => (
+                SftpAuthChoice::Password,
+                password_env.clone().unwrap_or_default(),
+            ),
+        };
+        self.sftp_auth_choice = choice;
+        self.sftp_name.update(cx, |s, cx| s.set_value(profile.name.clone(), window, cx));
+        self.sftp_host.update(cx, |s, cx| s.set_value(profile.host.clone(), window, cx));
+        self.sftp_port.update(cx, |s, cx| s.set_value(profile.port.to_string(), window, cx));
+        self.sftp_username.update(cx, |s, cx| s.set_value(profile.username.clone(), window, cx));
+        self.sftp_path.update(cx, |s, cx| s.set_value(profile.default_path.clone(), window, cx));
+        self.sftp_secret_ref.update(cx, |s, cx| s.set_value(secret_ref, window, cx));
+    }
+
+    pub fn save_sftp_form(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let host = self.sftp_host.read(cx).value().trim().to_string();
+        if host.is_empty() {
+            return false;
+        }
+        let name_raw = self.sftp_name.read(cx).value().trim().to_string();
+        let name = if name_raw.is_empty() { host.clone() } else { name_raw };
+        let port = self
+            .sftp_port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(22);
+        let username = self.sftp_username.read(cx).value().trim().to_string();
+        let path_raw = self.sftp_path.read(cx).value().trim().to_string();
+        let default_path = if path_raw.is_empty() { "/".into() } else { path_raw };
+        let secret = self.sftp_secret_ref.read(cx).value().trim().to_string();
+
+        let auth = match self.sftp_auth_choice {
+            SftpAuthChoice::Agent => SftpAuthKind::Agent,
+            SftpAuthChoice::PrivateKey => SftpAuthKind::PrivateKey {
+                key_path: secret.into(),
+                passphrase_env: None,
+            },
+            SftpAuthChoice::Password => SftpAuthKind::Password {
+                password_env: if secret.is_empty() { None } else { Some(secret) },
+            },
+        };
+
+        let profile = SftpProfile {
+            id: self
+                .editing_sftp_id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            name,
+            host,
+            port,
+            username,
+            default_path,
+            auth,
+            use_ssh_config: self.sftp_use_ssh_config,
+        };
+
+        if let Some(existing) = self
+            .draft_config
+            .sftp_profiles
+            .iter_mut()
+            .find(|p| p.id == profile.id)
+        {
+            *existing = profile;
+        } else {
+            self.draft_config.sftp_profiles.push(profile);
+        }
+        self.reset_sftp_form(window, cx);
+        true
+    }
+
+    pub fn delete_sftp_profile(&mut self, id: &str) {
+        self.draft_config.sftp_profiles.retain(|p| p.id != id);
+        if self.editing_sftp_id.as_deref() == Some(id) {
+            self.editing_sftp_id = None;
+        }
+    }
+}
+
+/// Actions emitted by the Settings modal back to the shell entity.
+pub enum SettingsAction {
+    Close,
+    Save,
+    ResetDefaults,
+    Mutate(Box<dyn FnOnce(&mut SettingsDialogState, &mut Window, &mut App)>),
+}
+
+fn masked_key_preview(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "*".repeat(chars.len());
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}••••••••{suffix}")
+}
+
+/// Render the floating tabbed Settings modal.
+pub fn render_settings_dialog<V: 'static>(
+    state: &SettingsDialogState,
+    colors: &DiffThemeColors,
+    i18n: I18n,
+    on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let on_scrim_close = on_action.clone();
+    let on_close_btn = on_action.clone();
+    let on_cancel_btn = on_action.clone();
+    let on_reset_btn = on_action.clone();
+    let on_save_btn = on_action.clone();
+
+    let nav_items = [
+        (SettingsTab::Appearance, IconName::Palette, i18n.t("settings.appearance")),
+        (SettingsTab::RulesAndGrammar, IconName::SlidersHorizontal, i18n.t("settings.rules")),
+        (SettingsTab::AiByok, IconName::Sparkles, i18n.t("settings.ai")),
+        (SettingsTab::SftpProfiles, IconName::Server, i18n.t("settings.sftp")),
+    ];
+
+    let active_body: AnyElement = match state.active_tab {
+        SettingsTab::Appearance => render_appearance_tab(state, colors, i18n, on_action.clone(), cx).into_any_element(),
+        SettingsTab::RulesAndGrammar => render_rules_tab(state, colors, i18n, on_action.clone(), cx).into_any_element(),
+        SettingsTab::AiByok => render_ai_tab(state, colors, i18n, on_action.clone(), cx).into_any_element(),
+        SettingsTab::SftpProfiles => render_sftp_tab(state, colors, i18n, on_action.clone(), cx).into_any_element(),
+    };
+
+    div()
+        .id("settings-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(colors.modal_scrim())
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                on_scrim_close(SettingsAction::Close, this, window, cx);
+            }),
+        )
+        .child(
+            v_flex()
+                .id("settings-modal-card")
+                .w(px(780.))
+                .h(px(560.))
+                .rounded(px(10.))
+                .bg(colors.surface_elevated)
+                .border_1()
+                .border_color(colors.border_strong)
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Header
+                .child(
+                    h_flex()
+                        .h(px(44.))
+                        .px(px(16.))
+                        .bg(colors.surface_titlebar)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(icon_16(IconName::Settings, colors.text_secondary))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.text_primary)
+                                        .child(i18n.t("settings.title")),
+                                ),
+                        )
+                        .child(
+                            Button::new("settings-close-x")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_close_btn(SettingsAction::Close, this, window, cx);
+                                })),
+                        ),
+                )
+                .child(hairline_h(colors))
+                // Body: Left nav + Right pane
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .overflow_hidden()
+                        // Left Navigation
+                        .child(
+                            v_flex()
+                                .w(px(196.))
+                                .h_full()
+                                .bg(colors.surface_sidebar)
+                                .p(px(8.))
+                                .gap(px(4.))
+                                .children(nav_items.into_iter().enumerate().map(|(ix, (tab, icon, label))| {
+                                    let active = state.active_tab == tab;
+                                    let dispatch = on_action.clone();
+                                    h_flex()
+                                        .id(("settings-nav", ix))
+                                        .h(px(34.))
+                                        .px(px(10.))
+                                        .rounded(px(6.))
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .bg(if active {
+                                            colors.surface_active
+                                        } else {
+                                            rgba(0x0000_0000).into()
+                                        })
+                                        .hover(|s| s.bg(colors.surface_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            dispatch(
+                                                SettingsAction::Mutate(Box::new(move |st, _, _| {
+                                                    st.active_tab = tab;
+                                                })),
+                                                this,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon_16(
+                                            icon,
+                                            if active { colors.accent } else { colors.text_secondary },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(if active {
+                                                    colors.text_primary
+                                                } else {
+                                                    colors.text_secondary
+                                                })
+                                                .child(label),
+                                        )
+                                })),
+                        )
+                        .child(hairline_v(colors))
+                        // Right content scroll area
+                        .child(
+                            div()
+                                .id("settings-content-scroll")
+                                .flex_1()
+                                .h_full()
+                                .overflow_y_scroll()
+                                .bg(colors.surface_panel)
+                                .p(px(20.))
+                                .child(active_body),
+                        ),
+                )
+                .child(hairline_h(colors))
+                // Footer bar
+                .child(
+                    h_flex()
+                        .h(px(48.))
+                        .px(px(16.))
+                        .bg(colors.surface_titlebar)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            Button::new("settings-reset")
+                                .ghost()
+                                .small()
+                                .label(i18n.t("settings.reset"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_reset_btn(SettingsAction::ResetDefaults, this, window, cx);
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    Button::new("settings-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label(i18n.t("common.cancel"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_cancel_btn(SettingsAction::Close, this, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-save")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Save)
+                                        .label(i18n.t("settings.save"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_save_btn(SettingsAction::Save, this, window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn render_appearance_tab<V: 'static>(
+    state: &SettingsDialogState,
+    colors: &DiffThemeColors,
+    i18n: I18n,
+    on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let cfg = &state.draft_config;
+    let font_size = cfg.font_size;
+
+    v_flex()
+        .gap(px(20.))
+        // 4 Theme swatch cards
+        .child(
+            v_flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_primary)
+                        .child(i18n.t("shell.theme")),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(8.))
+                        .children(ThemeId::ALL.chunks(2).enumerate().map(|(row_ix, pair)| {
+                            h_flex()
+                                .id(("theme-row", row_ix))
+                                .gap(px(8.))
+                                .children(pair.iter().copied().enumerate().map(|(col_ix, tid)| {
+                                    let pal = tid.palette();
+                                    let selected = cfg.theme == tid;
+                                    let dispatch = on_action.clone();
+                                    v_flex()
+                                        .id(("theme-card", row_ix * 2 + col_ix))
+                                        .flex_1()
+                                        .p(px(12.))
+                                        .gap(px(8.))
+                                        .rounded(px(8.))
+                                        .bg(colors.surface_editor)
+                                        .border_1()
+                                        .border_color(if selected {
+                                            colors.accent
+                                        } else {
+                                            colors.border_default
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            dispatch(
+                                                SettingsAction::Mutate(Box::new(move |st, _, _| {
+                                                    st.draft_config.theme = tid;
+                                                })),
+                                                this,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        // Mini palette preview bar
+                                        .child(
+                                            h_flex()
+                                                .h(px(28.))
+                                                .rounded(px(4.))
+                                                .overflow_hidden()
+                                                .border_1()
+                                                .border_color(rgba_to_hsla(pal.border))
+                                                .child(div().w(px(32.)).h_full().bg(rgba_to_hsla(pal.sidebar_bg)))
+                                                .child(
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .h_full()
+                                                        .bg(rgba_to_hsla(pal.editor_bg))
+                                                        .px(px(6.))
+                                                        .gap(px(4.))
+                                                        .items_center()
+                                                        .child(div().w(px(28.)).h(px(6.)).rounded(px(2.)).bg(rgba_to_hsla(pal.diff_del_gutter)))
+                                                        .child(div().w(px(28.)).h(px(6.)).rounded(px(2.)).bg(rgba_to_hsla(pal.diff_add_gutter)))
+                                                        .child(div().w(px(20.)).h(px(6.)).rounded(px(2.)).bg(rgba_to_hsla(pal.accent))),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.text_primary)
+                                                        .child(tid.display_name(i18n.locale())),
+                                                )
+                                                .child(status_dot(if selected {
+                                                    colors.accent
+                                                } else {
+                                                    colors.border_strong
+                                                })),
+                                        )
+                                }))
+                        })),
+                ),
+        )
+        .child(hairline_h(colors))
+        // Language & Font Size
+        .child(
+            h_flex()
+                .gap(px(16.))
+                .items_center()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.text_secondary)
+                                .child(i18n.t("shell.language")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .children(Locale::ALL.into_iter().enumerate().map(|(ix, loc)| {
+                                    let active = cfg.locale == loc;
+                                    let dispatch = on_action.clone();
+                                    let mut btn = Button::new(("set-locale", ix))
+                                        .small()
+                                        .label(loc.native_name())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            dispatch(
+                                                SettingsAction::Mutate(Box::new(move |st, _, _| {
+                                                    st.draft_config.locale = loc;
+                                                })),
+                                                this,
+                                                window,
+                                                cx,
+                                            );
+                                        }));
+                                    btn = if active { btn.primary() } else { btn.secondary() };
+                                    btn
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.text_secondary)
+                                .child(i18n.pick("字号 (px)", "Font size (px)")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    Button::new("font-dec")
+                                        .secondary()
+                                        .xsmall()
+                                        .label("-")
+                                        .on_click({
+                                            let dispatch = on_action.clone();
+                                            cx.listener(move |this, _, window, cx| {
+                                                dispatch(
+                                                    SettingsAction::Mutate(Box::new(|st, _, _| {
+                                                        st.draft_config.font_size =
+                                                            (st.draft_config.font_size - 1.0).clamp(11.0, 18.0);
+                                                    })),
+                                                    this,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(44.))
+                                        .text_center()
+                                        .text_sm()
+                                        .text_color(colors.text_primary)
+                                        .child(format!("{font_size:.0} px")),
+                                )
+                                .child(
+                                    Button::new("font-inc")
+                                        .secondary()
+                                        .xsmall()
+                                        .label("+")
+                                        .on_click({
+                                            let dispatch = on_action.clone();
+                                            cx.listener(move |this, _, window, cx| {
+                                                dispatch(
+                                                    SettingsAction::Mutate(Box::new(|st, _, _| {
+                                                        st.draft_config.font_size =
+                                                            (st.draft_config.font_size + 1.0).clamp(11.0, 18.0);
+                                                    })),
+                                                    this,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        .child(hairline_h(colors))
+        // Visual workspace toggles
+        .child(
+            v_flex()
+                .gap(px(10.))
+                .child(render_toggle_row(
+                    "toggle-line-numbers",
+                    i18n.pick("显示行号", "Show line numbers"),
+                    cfg.show_line_numbers,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.show_line_numbers = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "toggle-minimap",
+                    i18n.t("shell.toggle_minimap"),
+                    cfg.show_minimap,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.show_minimap = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "toggle-line-strip",
+                    i18n.t("text.line_detail_strip"),
+                    cfg.show_line_detail_strip,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.show_line_detail_strip = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "toggle-bezier",
+                    i18n.t("text.bezier_ribbons"),
+                    cfg.show_bezier_ribbons,
+                    colors,
+                    on_action,
+                    |st, v| st.draft_config.show_bezier_ribbons = v,
+                    cx,
+                )),
+        )
+}
+
+fn render_rules_tab<V: 'static>(
+    state: &SettingsDialogState,
+    colors: &DiffThemeColors,
+    i18n: I18n,
+    on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let rules = &state.draft_config.default_rules;
+    let modes = [
+        (ComparisonMode::TimestampSize, i18n.t("folder.compare_timestamp")),
+        (ComparisonMode::BinaryBlake3, i18n.t("folder.compare_binary")),
+        (ComparisonMode::RulesBasedText, i18n.t("folder.compare_rules")),
+    ];
+    let algos = [
+        (DiffAlgorithmKind::Myers, i18n.t("text.algo_myers")),
+        (DiffAlgorithmKind::Patience, i18n.t("text.algo_patience")),
+        (DiffAlgorithmKind::Histogram, i18n.t("text.algo_histogram")),
+    ];
+    let current_format = state.draft_rules.get(state.selected_format_ix);
+
+    v_flex()
+        .gap(px(16.))
+        // Comparison strategy & diff algorithm
+        .child(
+            v_flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_secondary)
+                        .child(i18n.t("toolbar.rules")),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .children(modes.into_iter().enumerate().map(|(ix, (mode, label))| {
+                            let active = rules.mode == mode;
+                            let dispatch = on_action.clone();
+                            let mut btn = Button::new(("cmp-mode", ix))
+                                .xsmall()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    dispatch(
+                                        SettingsAction::Mutate(Box::new(move |st, _, _| {
+                                            st.draft_config.default_rules.mode = mode;
+                                        })),
+                                        this,
+                                        window,
+                                        cx,
+                                    );
+                                }));
+                            btn = if active { btn.primary() } else { btn.secondary() };
+                            btn
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.text_muted)
+                                .child(i18n.t("text.algorithm")),
+                        )
+                        .children(algos.into_iter().enumerate().map(|(ix, (algo, label))| {
+                            let active = rules.algorithm == algo;
+                            let dispatch = on_action.clone();
+                            let mut btn = Button::new(("diff-algo", ix))
+                                .xsmall()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    dispatch(
+                                        SettingsAction::Mutate(Box::new(move |st, _, _| {
+                                            st.draft_config.default_rules.algorithm = algo;
+                                        })),
+                                        this,
+                                        window,
+                                        cx,
+                                    );
+                                }));
+                            btn = if active { btn.primary() } else { btn.secondary() };
+                            btn
+                        })),
+                ),
+        )
+        .child(hairline_h(colors))
+        // Ignore toggles
+        .child(
+            v_flex()
+                .gap(px(8.))
+                .child(render_toggle_row(
+                    "rule-ign-ws",
+                    i18n.t("text.ignore_whitespace"),
+                    rules.ignore_whitespace,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.default_rules.ignore_whitespace = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "rule-ign-comments",
+                    i18n.t("text.ignore_comments"),
+                    rules.ignore_comments,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.default_rules.ignore_comments = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "rule-ign-case",
+                    i18n.t("text.ignore_case"),
+                    rules.ignore_case,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.default_rules.ignore_case = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "rule-ign-eol",
+                    i18n.t("text.ignore_eol"),
+                    rules.ignore_eol,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.default_rules.ignore_eol = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "rule-ast",
+                    i18n.t("text.ast_semantic"),
+                    rules.use_ast_semantics,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.default_rules.use_ast_semantics = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "rule-moves",
+                    i18n.t("text.move_detection"),
+                    rules.detect_moves,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.default_rules.detect_moves = v,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "rule-gitignore",
+                    i18n.t("folder.gitignore"),
+                    rules.respect_gitignore,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.draft_config.default_rules.respect_gitignore = v,
+                    cx,
+                )),
+        )
+        .child(hairline_h(colors))
+        // Custom Grammar Regex Rules per FileFormatRule
+        .child(
+            v_flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_secondary)
+                        .child(i18n.pick("文件格式与自定义语法正则规则", "File format & custom grammar regex rules")),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .children(state.draft_rules.iter().enumerate().map(|(ix, fmt)| {
+                            let active = ix == state.selected_format_ix;
+                            let dispatch = on_action.clone();
+                            let mut btn = Button::new(("fmt-select", ix))
+                                .xsmall()
+                                .label(fmt.name.clone())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    dispatch(
+                                        SettingsAction::Mutate(Box::new(move |st, _, _| {
+                                            st.selected_format_ix = ix;
+                                        })),
+                                        this,
+                                        window,
+                                        cx,
+                                    );
+                                }));
+                            btn = if active { btn.primary() } else { btn.ghost() };
+                            btn
+                        })),
+                )
+                .child(
+                    v_flex()
+                        .p(px(10.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .bg(colors.surface_editor)
+                        .border_1()
+                        .border_color(colors.border_default)
+                        .children(
+                            current_format
+                                .map(|fmt| {
+                                    fmt.grammars
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(rix, rule)| {
+                                            let dispatch = on_action.clone();
+                                            h_flex()
+                                                .id(("grammar-row", rix))
+                                                .h(px(28.))
+                                                .px(px(6.))
+                                                .rounded(px(4.))
+                                                .bg(colors.surface_panel)
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.))
+                                                .child(
+                                                    h_flex()
+                                                        .gap(px(8.))
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(colors.text_primary)
+                                                                .child(rule.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(colors.text_muted)
+                                                                .child(format!(
+                                                                    "{}{}",
+                                                                    rule.pattern,
+                                                                    rule.end_pattern
+                                                                        .as_deref()
+                                                                        .map(|e| format!(" .. {e}"))
+                                                                        .unwrap_or_default()
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new(("del-grammar", rix))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::X)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                dispatch(
+                                                                    SettingsAction::Mutate(Box::new(
+                                                                        move |st, _, _| {
+                                                                            st.delete_grammar_rule(rix);
+                                                                        },
+                                                                    )),
+                                                                    this,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .into_any_element()
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default(),
+                        )
+                        // Add new custom regex grammar rule row
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .pt(px(4.))
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&state.grammar_name).xsmall()))
+                                .child(div().flex_1().child(Input::new(&state.grammar_pattern).xsmall()))
+                                .child(div().w(px(110.)).child(Input::new(&state.grammar_end_pattern).xsmall()))
+                                .child(
+                                    Button::new("add-grammar-rule")
+                                        .secondary()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .label(i18n.pick("添加", "Add"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_action(
+                                                SettingsAction::Mutate(Box::new(|st, window, cx| {
+                                                    st.add_custom_grammar_rule(window, cx);
+                                                })),
+                                                this,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn render_ai_tab<V: 'static>(
+    state: &SettingsDialogState,
+    colors: &DiffThemeColors,
+    i18n: I18n,
+    on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let raw_key = state.ai_api_key.read(cx).value().to_string();
+    let probe_cfg = AiConfig {
+        api_key: if raw_key.trim().is_empty() {
+            None
+        } else {
+            Some(raw_key.clone())
+        },
+        ..state.draft_config.ai.clone()
+    };
+
+    let (status_color, status_text) = if !raw_key.trim().is_empty() {
+        (
+            colors.success,
+            i18n.pick("已使用设置中的 API Key", "Active: API Key from Settings"),
+        )
+    } else if std::env::var(AiConfig::ENV_PRIMARY_KEY)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        (
+            colors.success,
+            i18n.pick(
+                "已回退读取环境变量 LOVELYCOMPARE_AI_KEY",
+                "Active: Fallback to LOVELYCOMPARE_AI_KEY",
+            ),
+        )
+    } else if std::env::var(AiConfig::ENV_FALLBACK_KEY)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        (
+            colors.success,
+            i18n.pick(
+                "已回退读取环境变量 OPENAI_API_KEY",
+                "Active: Fallback to OPENAI_API_KEY",
+            ),
+        )
+    } else {
+        (
+            colors.warning,
+            i18n.t("ai.not_configured"),
+        )
+    };
+    let _ = probe_cfg.resolve_api_key();
+
+    v_flex()
+        .gap(px(16.))
+        // Privacy guarantee callout
+        .child(
+            h_flex()
+                .p(px(12.))
+                .gap(px(10.))
+                .rounded(px(6.))
+                .bg(colors.surface_editor)
+                .border_1()
+                .border_color(colors.border_default)
+                .items_start()
+                .child(icon_16(IconName::ShieldCheck, colors.success))
+                .child(
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.text_primary)
+                                .child(i18n.pick("严格手动触发隐私策略", "Strict Manual-Trigger Privacy Policy")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.text_secondary)
+                                .child(i18n.t("ai.manual_only_notice")),
+                        ),
+                ),
+        )
+        // Base URL
+        .child(
+            v_flex()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_secondary)
+                        .child(i18n.t("ai.base_url")),
+                )
+                .child(Input::new(&state.ai_base_url).small()),
+        )
+        // Model
+        .child(
+            v_flex()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_secondary)
+                        .child(i18n.t("ai.model")),
+                )
+                .child(Input::new(&state.ai_model).small()),
+        )
+        // API Key with masked preview & show/hide toggle
+        .child(
+            v_flex()
+                .gap(px(6.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.text_secondary)
+                                .child(i18n.t("ai.api_key")),
+                        )
+                        .child(
+                            Button::new("toggle-key-mask")
+                                .ghost()
+                                .xsmall()
+                                .icon(if state.show_api_key {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                })
+                                .label(if state.show_api_key {
+                                    i18n.pick("隐藏密钥", "Mask key")
+                                } else {
+                                    i18n.pick("编辑 / 显示明文", "Edit / Reveal")
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_action(
+                                        SettingsAction::Mutate(Box::new(|st, _, _| {
+                                            st.show_api_key = !st.show_api_key;
+                                        })),
+                                        this,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(if state.show_api_key || raw_key.trim().is_empty() {
+                    Input::new(&state.ai_api_key).small().cleanable(true).into_any_element()
+                } else {
+                    h_flex()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .bg(colors.surface_editor)
+                        .border_1()
+                        .border_color(colors.border_default)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.text_primary)
+                                .child(masked_key_preview(&raw_key)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.text_muted)
+                                .child(i18n.pick("已脱敏隐藏", "Masked")),
+                        )
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.text_muted)
+                        .child(i18n.t("ai.env_fallback_hint")),
+                ),
+        )
+        // Live Key Resolution status
+        .child(
+            h_flex()
+                .px(px(10.))
+                .py(px(8.))
+                .gap(px(8.))
+                .rounded(px(6.))
+                .bg(colors.surface_editor)
+                .border_1()
+                .border_color(colors.border_default)
+                .items_center()
+                .child(status_dot(status_color))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.text_secondary)
+                        .child(status_text),
+                ),
+        )
+}
+
+fn render_sftp_tab<V: 'static>(
+    state: &SettingsDialogState,
+    colors: &DiffThemeColors,
+    i18n: I18n,
+    on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let auth_choices = [
+        (SftpAuthChoice::Agent, i18n.pick("SSH Agent", "SSH Agent")),
+        (SftpAuthChoice::PrivateKey, i18n.pick("SSH 私钥", "Private Key")),
+        (SftpAuthChoice::Password, i18n.pick("密码 / 环境变量", "Password / Env")),
+    ];
+
+    v_flex()
+        .gap(px(14.))
+        // Saved SFTP profiles list
+        .child(
+            v_flex()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_secondary)
+                        .child(format!(
+                            "{} ({})",
+                            i18n.t("settings.sftp"),
+                            state.draft_config.sftp_profiles.len()
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .p(px(8.))
+                        .gap(px(4.))
+                        .rounded(px(6.))
+                        .bg(colors.surface_editor)
+                        .border_1()
+                        .border_color(colors.border_default)
+                        .children(if state.draft_config.sftp_profiles.is_empty() {
+                            vec![
+                                div()
+                                    .py(px(10.))
+                                    .px(px(6.))
+                                    .text_xs()
+                                    .text_color(colors.text_muted)
+                                    .child(i18n.pick(
+                                        "暂无 SFTP 远程配置，可在下方添加",
+                                        "No SFTP profiles configured yet",
+                                    ))
+                                    .into_any_element(),
+                            ]
+                        } else {
+                            state
+                                .draft_config
+                                .sftp_profiles
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, prof)| {
+                                    let prof_clone = prof.clone();
+                                    let del_id = prof.id.clone();
+                                    let edit_action = on_action.clone();
+                                    let del_action = on_action.clone();
+                                    let editing = state.editing_sftp_id.as_deref() == Some(prof.id.as_str());
+
+                                    h_flex()
+                                        .id(("sftp-prof", ix))
+                                        .h(px(32.))
+                                        .px(px(8.))
+                                        .rounded(px(4.))
+                                        .bg(if editing {
+                                            colors.surface_active
+                                        } else {
+                                            colors.surface_panel
+                                        })
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let p = prof_clone.clone();
+                                            edit_action(
+                                                SettingsAction::Mutate(Box::new(move |st, window, cx| {
+                                                    st.load_sftp_profile_into_form(&p, window, cx);
+                                                })),
+                                                this,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .gap(px(8.))
+                                                .items_center()
+                                                .child(icon_14(IconName::Server, colors.text_secondary))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.text_primary)
+                                                        .child(prof.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(colors.text_muted)
+                                                        .child(format!(
+                                                            "{}@{}:{}{}",
+                                                            prof.username, prof.host, prof.port, prof.default_path
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("del-sftp", ix))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::X)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let id = del_id.clone();
+                                                    del_action(
+                                                        SettingsAction::Mutate(Box::new(move |st, _, _| {
+                                                            st.delete_sftp_profile(&id);
+                                                        })),
+                                                        this,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .into_any_element()
+                                })
+                                .collect()
+                        }),
+                ),
+        )
+        .child(hairline_h(colors))
+        // Add / Edit SFTP form
+        .child(
+            v_flex()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_secondary)
+                        .child(if state.editing_sftp_id.is_some() {
+                            i18n.pick("编辑 SFTP 配置", "Edit SFTP Profile")
+                        } else {
+                            i18n.pick("添加 SFTP 配置", "Add SFTP Profile")
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(Input::new(&state.sftp_name).small()))
+                        .child(div().flex_1().child(Input::new(&state.sftp_host).small()))
+                        .child(div().w(px(72.)).child(Input::new(&state.sftp_port).small())),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(Input::new(&state.sftp_username).small()))
+                        .child(div().flex_1().child(Input::new(&state.sftp_path).small())),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .children(auth_choices.into_iter().enumerate().map(|(ix, (choice, label))| {
+                            let active = state.sftp_auth_choice == choice;
+                            let dispatch = on_action.clone();
+                            let mut btn = Button::new(("sftp-auth", ix))
+                                .xsmall()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    dispatch(
+                                        SettingsAction::Mutate(Box::new(move |st, _, _| {
+                                            st.sftp_auth_choice = choice;
+                                        })),
+                                        this,
+                                        window,
+                                        cx,
+                                    );
+                                }));
+                            btn = if active { btn.primary() } else { btn.secondary() };
+                            btn
+                        })),
+                )
+                .child(Input::new(&state.sftp_secret_ref).small())
+                .child(render_toggle_row(
+                    "sftp-ssh-cfg",
+                    i18n.pick("读取 ~/.ssh/config", "Read ~/.ssh/config"),
+                    state.sftp_use_ssh_config,
+                    colors,
+                    on_action.clone(),
+                    |st, v| st.sftp_use_ssh_config = v,
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .justify_end()
+                        .child(
+                            Button::new("sftp-clear-form")
+                                .ghost()
+                                .small()
+                                .label(i18n.pick("清空", "Clear"))
+                                .on_click({
+                                    let dispatch = on_action.clone();
+                                    cx.listener(move |this, _, window, cx| {
+                                        dispatch(
+                                            SettingsAction::Mutate(Box::new(|st, window, cx| {
+                                                st.reset_sftp_form(window, cx);
+                                            })),
+                                            this,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                }),
+                        )
+                        .child(
+                            Button::new("sftp-save-profile")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(if state.editing_sftp_id.is_some() {
+                                    i18n.pick("更新配置", "Update Profile")
+                                } else {
+                                    i18n.pick("保存配置", "Add Profile")
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_action(
+                                        SettingsAction::Mutate(Box::new(|st, window, cx| {
+                                            st.save_sftp_form(window, cx);
+                                        })),
+                                        this,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        )
+}
+
+fn render_toggle_row<V: 'static>(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    colors: &DiffThemeColors,
+    on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    setter: fn(&mut SettingsDialogState, bool),
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .h(px(28.))
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors.text_primary)
+                .child(label),
+        )
+        .child(
+            Switch::new(id)
+                .small()
+                .checked(checked)
+                .on_change(cx.listener(move |this, next: &bool, window, cx| {
+                    let val = *next;
+                    on_action(
+                        SettingsAction::Mutate(Box::new(move |st, _, _| setter(st, val))),
+                        this,
+                        window,
+                        cx,
+                    );
+                })),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::masked_key_preview;
+
+    #[test]
+    fn api_key_masking_never_exposes_middle_characters() {
+        assert_eq!(masked_key_preview(""), "");
+        assert_eq!(masked_key_preview("short"), "*****");
+        let masked = masked_key_preview("sk-proj-1234567890abcdef");
+        assert!(masked.starts_with("sk-p"));
+        assert!(masked.ends_with("cdef"));
+        assert!(!masked.contains("1234567890"));
+    }
+}
