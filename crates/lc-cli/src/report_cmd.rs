@@ -571,6 +571,7 @@ fn upgrade_archive_uri(uri: &VfsUri) -> VfsUri {
     match uri.extension().as_deref() {
         Some("zip") => VfsUri::zip(local, ""),
         Some("tar" | "gz" | "tgz") => VfsUri::tar(local, ""),
+        Some("7z") => VfsUri::seven_z(local, ""),
         _ => uri.clone(),
     }
 }
@@ -592,7 +593,9 @@ fn display_label(uri: &VfsUri) -> String {
 
 fn patch_display_path(uri: &VfsUri) -> String {
     match uri {
-        VfsUri::Zip { inner, .. } | VfsUri::Tar { inner, .. } if !inner.is_empty() => {
+        VfsUri::Zip { inner, .. } | VfsUri::Tar { inner, .. } | VfsUri::SevenZ { inner, .. }
+            if !inner.is_empty() =>
+        {
             inner.trim_start_matches('/').to_string()
         }
         VfsUri::Git { path, .. } if !path.is_empty() => path.trim_start_matches('/').to_string(),

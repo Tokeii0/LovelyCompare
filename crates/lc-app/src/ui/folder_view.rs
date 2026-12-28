@@ -2401,6 +2401,7 @@ fn looks_like_archive(name: &str) -> bool {
         || lower.ends_with(".tar")
         || lower.ends_with(".tar.gz")
         || lower.ends_with(".tgz")
+        || lower.ends_with(".7z")
 }
 
 fn scheme_tag(scheme: VfsScheme) -> &'static str {
@@ -2408,8 +2409,12 @@ fn scheme_tag(scheme: VfsScheme) -> &'static str {
         VfsScheme::File => "LOCAL",
         VfsScheme::Zip => "ZIP",
         VfsScheme::Tar => "TAR",
+        VfsScheme::SevenZ => "7Z",
         VfsScheme::Sftp => "SFTP",
         VfsScheme::Git => "GIT",
+        VfsScheme::S3 => "S3",
+        VfsScheme::WebDav => "WEBDAV",
+        VfsScheme::Ftp => "FTP",
     }
 }
 

@@ -91,6 +91,10 @@ pub enum CompareModeArg {
     Image,
     Plagiarism,
     Apk,
+    Sqlite,
+    Binary,
+    Doc,
+    Audio,
 }
 
 impl CompareModeArg {
@@ -108,6 +112,10 @@ impl CompareModeArg {
             Self::Image => SessionKind::ImageCompare,
             Self::Plagiarism => SessionKind::PlagiarismCompare,
             Self::Apk => SessionKind::ApkCompare,
+            Self::Sqlite => SessionKind::SqliteCompare,
+            Self::Binary => SessionKind::BinaryCompare,
+            Self::Doc => SessionKind::DocCompare,
+            Self::Audio => SessionKind::AudioCompare,
         }
     }
 }
@@ -962,7 +970,9 @@ pub fn infer_session_kind(left: &VfsUri, right: &VfsUri) -> SessionKind {
 
     // Archive root URIs (empty inner path) or local directories always open Folder Compare.
     let is_archive_root = |u: &VfsUri| match u {
-        VfsUri::Zip { inner, .. } | VfsUri::Tar { inner, .. } => inner.is_empty(),
+        VfsUri::Zip { inner, .. } | VfsUri::Tar { inner, .. } | VfsUri::SevenZ { inner, .. } => {
+            inner.is_empty()
+        }
         _ => false,
     };
     if is_archive_root(left) || is_archive_root(right) {

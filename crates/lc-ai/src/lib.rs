@@ -15,7 +15,7 @@ pub mod types;
 
 pub use client::{AiClient, chat_completions_endpoint, resolve_credential, resolve_credential_with};
 pub use error::{AiError, AiResult};
-pub use lc_core::{AiConfig, AiPrivacyPolicy, Locale};
+pub use lc_core::{AiConfig, AiPrivacyPolicy, AiProviderPreset, Locale};
 pub use privacy::{
     DEFAULT_MAX_CONTEXT_BYTES, InvocationSource, ManualInvocation, PrivacyOptions, RedactedText,
     RedactionKind, RedactionRecord, redact_secrets,

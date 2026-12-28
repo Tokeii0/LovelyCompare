@@ -365,6 +365,34 @@ impl TextDiffView {
         cx.notify();
     }
 
+    /// Populate both sides directly from in-memory text (e.g. Clipboard Quick Compare)
+    /// without writing temporary files to disk.
+    pub fn load_inline_texts(
+        &mut self,
+        left_text: String,
+        right_text: String,
+        left_label: impl Into<String>,
+        right_label: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left_label = left_label.into();
+        let right_label = right_label.into();
+        self.left_doc = EditableTextDoc::from_text(&left_text);
+        self.right_doc = EditableTextDoc::from_text(&right_text);
+        self.is_sample = false;
+        self.profile.left = None;
+        self.profile.right = None;
+        self.manual_alignment = ManualAlignment::new();
+        self.pending_left_anchor = None;
+        self.editing_target = None;
+        self.left_path_input
+            .update(cx, |s, cx| s.set_value(left_label, window, cx));
+        self.right_path_input
+            .update(cx, |s, cx| s.set_value(right_label, window, cx));
+        self.recompute_and_emit(cx);
+    }
+
     /// Apply an AI-suggested replacement snippet to the currently selected hunk on the right side.
     pub fn apply_ai_merge_suggestion(&mut self, code: String, cx: &mut Context<Self>) {
         let Some(hunk) = self.selected_or_first_hunk() else {

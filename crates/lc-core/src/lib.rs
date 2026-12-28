@@ -13,10 +13,10 @@ pub use config_store::ConfigStore;
 pub use error::{CoreError, CoreResult};
 pub use i18n::{Locale, all_i18n_keys, tr, tr_or_key};
 pub use model::{
-    AiConfig, AiPrivacyPolicy, AppConfig, ComparisonMode, ComparisonRules, DiffAlgorithmKind,
-    DiffKind, EolPolicy, FileFormatRule, GrammarElementKind, GrammarRule, ItemStatus, RecentEntry,
-    SavedSession, SessionKind, SessionProfile, SftpAuthKind, SftpProfile, SyncDirection,
-    SyncOptions,
+    AiConfig, AiPrivacyPolicy, AiProviderPreset, AppConfig, ComparisonMode, ComparisonRules,
+    DiffAlgorithmKind, DiffKind, EolPolicy, FileFormatRule, GrammarElementKind, GrammarRule,
+    ItemStatus, RecentEntry, SavedSession, SessionKind, SessionProfile, SftpAuthKind, SftpProfile,
+    SyncDirection, SyncOptions,
 };
 pub use report::{
     ReportDiffLine, ReportDocument, ReportFolderEntry, ReportSection, ReportSummary,

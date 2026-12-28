@@ -4,6 +4,8 @@
 //! `FocusedLineDetail`) so Wave 3B comparison views plug straight into the shell without
 //! rewriting chrome, tabs, docks, palette, or settings.
 
+use std::path::PathBuf;
+
 use chrono::Local;
 use gpui_kit::assets::IconName;
 use lc_ai::{AiPayloadPreview, DiffSummaryResponse};
@@ -33,10 +35,37 @@ pub enum TabKind {
     ImageCompare,
     PlagiarismCompare,
     ApkCompare,
+    SqliteCompare,
+    BinaryCompare,
+    DocCompare,
+    AudioCompare,
 }
 
 impl TabKind {
-    pub const ALL_SESSION_CARDS: [Self; 10] = [
+    /// Core & Data comparison modes (8 cards: 4×2 uniform Home grid).
+    pub const CORE_SESSION_CARDS: [Self; 8] = [
+        Self::FolderCompare,
+        Self::FolderSync,
+        Self::TextCompare,
+        Self::TextMerge,
+        Self::TableCompare,
+        Self::StructuredCompare,
+        Self::HexCompare,
+        Self::ImageCompare,
+    ];
+
+    /// Forensics & Specialized Analysis modes (6 cards: 3×2 uniform Home grid).
+    pub const FORENSIC_SESSION_CARDS: [Self; 6] = [
+        Self::PlagiarismCompare,
+        Self::ApkCompare,
+        Self::SqliteCompare,
+        Self::BinaryCompare,
+        Self::DocCompare,
+        Self::AudioCompare,
+    ];
+
+    /// All 14 comparison and analysis session modes.
+    pub const ALL_SESSION_CARDS: [Self; 14] = [
         Self::FolderCompare,
         Self::FolderSync,
         Self::TextCompare,
@@ -47,6 +76,10 @@ impl TabKind {
         Self::ImageCompare,
         Self::PlagiarismCompare,
         Self::ApkCompare,
+        Self::SqliteCompare,
+        Self::BinaryCompare,
+        Self::DocCompare,
+        Self::AudioCompare,
     ];
 
     pub const fn to_session_kind(self) -> SessionKind {
@@ -62,6 +95,10 @@ impl TabKind {
             Self::ImageCompare => SessionKind::ImageCompare,
             Self::PlagiarismCompare => SessionKind::PlagiarismCompare,
             Self::ApkCompare => SessionKind::ApkCompare,
+            Self::SqliteCompare => SessionKind::SqliteCompare,
+            Self::BinaryCompare => SessionKind::BinaryCompare,
+            Self::DocCompare => SessionKind::DocCompare,
+            Self::AudioCompare => SessionKind::AudioCompare,
         }
     }
 
@@ -78,6 +115,10 @@ impl TabKind {
             SessionKind::ImageCompare => Self::ImageCompare,
             SessionKind::PlagiarismCompare => Self::PlagiarismCompare,
             SessionKind::ApkCompare => Self::ApkCompare,
+            SessionKind::SqliteCompare => Self::SqliteCompare,
+            SessionKind::BinaryCompare => Self::BinaryCompare,
+            SessionKind::DocCompare => Self::DocCompare,
+            SessionKind::AudioCompare => Self::AudioCompare,
         }
     }
 
@@ -99,6 +140,10 @@ impl TabKind {
             Self::ImageCompare => IconName::Images,
             Self::PlagiarismCompare => IconName::ScanSearch,
             Self::ApkCompare => IconName::Smartphone,
+            Self::SqliteCompare => IconName::Database,
+            Self::BinaryCompare => IconName::Cpu,
+            Self::DocCompare => IconName::FileText,
+            Self::AudioCompare => IconName::AudioWaveform,
         }
     }
 }
@@ -367,6 +412,12 @@ pub enum ShellCommand {
     OpenSettings,
     CloseSettings,
     OpenGitQuickCompare,
+    CompareClipboard,
+    HandleExternalDrop(Vec<PathBuf>),
+    PopulateHomePath {
+        is_left: bool,
+        path: String,
+    },
     TriggerAiSummary,
     PreviewAiPayload,
     ClearAiPanel,
@@ -392,6 +443,8 @@ pub struct WorkspaceState {
     pub bottom_dock_tab: BottomDockTab,
 
     pub git_dialog_open: bool,
+    /// Rolling last-2 OS clipboard text snapshots for zero-tempfile Clipboard Quick Compare.
+    pub clipboard_history: Vec<String>,
     pub logs: Vec<OperationLogEntry>,
     pub toast: Option<ToastMessage>,
     next_toast_seq: u64,
@@ -444,6 +497,7 @@ impl WorkspaceState {
             bottom_dock_open,
             bottom_dock_tab: BottomDockTab::LineDetail,
             git_dialog_open: false,
+            clipboard_history: Vec::new(),
             logs: Vec::new(),
             toast: None,
             next_toast_seq: 1,
@@ -748,6 +802,36 @@ impl WorkspaceState {
         self.push_log(level, text.clone());
         self.toast = Some(ToastMessage { id, level, text });
     }
+
+    /// Record a non-empty clipboard text snapshot into the rolling 2-item comparison buffer.
+    /// Returns the total number of stored snapshots (`0..=2`).
+    pub fn push_clipboard_snapshot(&mut self, text: String) -> usize {
+        if text.is_empty() {
+            return self.clipboard_history.len();
+        }
+        if self.clipboard_history.last().is_some_and(|last| last == &text) {
+            return self.clipboard_history.len();
+        }
+        self.clipboard_history.push(text);
+        if self.clipboard_history.len() > 2 {
+            let overflow = self.clipboard_history.len() - 2;
+            self.clipboard_history.drain(0..overflow);
+        }
+        self.clipboard_history.len()
+    }
+
+    /// Return `(previous, current)` clipboard snippets when 2 snapshots have been captured.
+    pub fn clipboard_compare_pair(&self) -> Option<(String, String)> {
+        if self.clipboard_history.len() >= 2 {
+            let len = self.clipboard_history.len();
+            Some((
+                self.clipboard_history[len - 2].clone(),
+                self.clipboard_history[len - 1].clone(),
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 fn derive_tab_title(kind: TabKind, profile: &SessionProfile, locale: Locale) -> String {
@@ -843,5 +927,41 @@ mod tests {
         let preview = client.preview_diff_summary(&req).unwrap();
         assert!(preview.redaction_count >= 1);
         assert!(!preview.user_prompt.contains("secretvalue1234567890"));
+    }
+
+    #[test]
+    fn rolling_clipboard_history_tracks_last_two_distinct_items() {
+        let mut ws = WorkspaceState::in_memory(AppConfig::default());
+        assert!(ws.clipboard_compare_pair().is_none());
+        assert_eq!(ws.push_clipboard_snapshot("first snippet".into()), 1);
+        assert!(ws.clipboard_compare_pair().is_none());
+
+        // Consecutive duplicate does not overwrite previous slot
+        assert_eq!(ws.push_clipboard_snapshot("first snippet".into()), 1);
+
+        assert_eq!(ws.push_clipboard_snapshot("second snippet".into()), 2);
+        assert_eq!(
+            ws.clipboard_compare_pair(),
+            Some(("first snippet".into(), "second snippet".into()))
+        );
+
+        assert_eq!(ws.push_clipboard_snapshot("third snippet".into()), 2);
+        assert_eq!(
+            ws.clipboard_compare_pair(),
+            Some(("second snippet".into(), "third snippet".into()))
+        );
+    }
+
+    #[test]
+    fn tab_kind_covers_all_14_session_cards_cleanly() {
+        assert_eq!(TabKind::CORE_SESSION_CARDS.len(), 8);
+        assert_eq!(TabKind::FORENSIC_SESSION_CARDS.len(), 6);
+        assert_eq!(TabKind::ALL_SESSION_CARDS.len(), 14);
+        for kind in TabKind::ALL_SESSION_CARDS {
+            let sk = kind.to_session_kind();
+            assert_eq!(TabKind::from_session_kind(sk), kind);
+            assert!(!lc_core::tr(Locale::ZhCn, kind.label_key()).is_empty());
+            assert!(!lc_core::tr(Locale::EnUs, kind.label_key()).is_empty());
+        }
     }
 }

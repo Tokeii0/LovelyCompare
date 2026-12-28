@@ -13,8 +13,12 @@ pub enum VfsScheme {
     File,
     Zip,
     Tar,
+    SevenZ,
     Sftp,
     Git,
+    S3,
+    WebDav,
+    Ftp,
 }
 
 impl VfsScheme {
@@ -23,8 +27,12 @@ impl VfsScheme {
             Self::File => "file",
             Self::Zip => "zip",
             Self::Tar => "tar",
+            Self::SevenZ => "7z",
             Self::Sftp => "sftp",
             Self::Git => "git",
+            Self::S3 => "s3",
+            Self::WebDav => "webdav",
+            Self::Ftp => "ftp",
         }
     }
 }
@@ -38,11 +46,15 @@ impl fmt::Display for VfsScheme {
 /// Canonical virtual filesystem URI used across all LovelyCompare sessions.
 ///
 /// Supported canonical string forms:
-/// - `file:///E:/src/main.rs` or `file:///etc/hosts`
+/// - `file:///E:/src/main.rs`, `file:///etc/hosts`, or Windows UNC `file://server/share/file.txt` (`\\server\share\file.txt`)
 /// - `zip:///E:/bundle.zip!/dir/file.txt` (inner path empty means archive root)
 /// - `tar:///E:/backup.tar.gz!/dir/file.txt`
+/// - `7z:///E:/archive.7z!/dir/file.txt`
 /// - `sftp://alice@example.com:22/srv/app/config.toml` (user and port optional)
 /// - `git:///E:/repo@HEAD!/src/lib.rs` (also parses `git:///E:/repo?rev=HEAD&path=src/lib.rs`)
+/// - `s3://my-bucket/prefix/object.parquet` (optional `?endpoint=https://...`)
+/// - `webdav://user@dav.example.com/path` (`dav://` alias, `davs://`/`webdavs://` for TLS)
+/// - `ftp://user@ftp.example.com/pub/file.bin` (`ftps://` for TLS)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum VfsUri {
     File {
@@ -56,6 +68,10 @@ pub enum VfsUri {
         archive: PathBuf,
         inner: String,
     },
+    SevenZ {
+        archive: PathBuf,
+        inner: String,
+    },
     Sftp {
         username: Option<String>,
         host: String,
@@ -65,6 +81,25 @@ pub enum VfsUri {
     Git {
         repo: PathBuf,
         rev: String,
+        path: String,
+    },
+    S3 {
+        bucket: String,
+        key: String,
+        endpoint: Option<String>,
+    },
+    WebDav {
+        tls: bool,
+        username: Option<String>,
+        host: String,
+        port: Option<u16>,
+        path: String,
+    },
+    Ftp {
+        tls: bool,
+        username: Option<String>,
+        host: String,
+        port: u16,
         path: String,
     },
 }
@@ -90,6 +125,66 @@ impl VfsUri {
         Self::Tar {
             archive: normalize_local_path(archive.into()),
             inner: normalize_inner_path(&inner.into()),
+        }
+    }
+
+    /// Construct a `7z://` URI pointing to a `.7z` archive and optional inner relative path.
+    pub fn seven_z(archive: impl Into<PathBuf>, inner: impl Into<String>) -> Self {
+        Self::SevenZ {
+            archive: normalize_local_path(archive.into()),
+            inner: normalize_inner_path(&inner.into()),
+        }
+    }
+
+    /// Construct an `s3://` object storage URI.
+    pub fn s3(bucket: impl Into<String>, key: impl Into<String>) -> Self {
+        Self::s3_with_endpoint(bucket, key, None)
+    }
+
+    /// Construct an `s3://` object storage URI with an optional custom endpoint URL (e.g. MinIO / R2).
+    pub fn s3_with_endpoint(
+        bucket: impl Into<String>,
+        key: impl Into<String>,
+        endpoint: Option<String>,
+    ) -> Self {
+        Self::S3 {
+            bucket: bucket.into().trim().to_string(),
+            key: normalize_inner_path(&key.into()),
+            endpoint: endpoint.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()),
+        }
+    }
+
+    /// Construct a `webdav://` or `davs://` URI.
+    pub fn webdav(
+        tls: bool,
+        username: Option<String>,
+        host: impl Into<String>,
+        port: Option<u16>,
+        path: impl Into<String>,
+    ) -> Self {
+        Self::WebDav {
+            tls,
+            username: username.filter(|u| !u.is_empty()),
+            host: host.into(),
+            port,
+            path: normalize_remote_slash_path(&path.into()),
+        }
+    }
+
+    /// Construct an `ftp://` or `ftps://` URI.
+    pub fn ftp(
+        tls: bool,
+        username: Option<String>,
+        host: impl Into<String>,
+        port: u16,
+        path: impl Into<String>,
+    ) -> Self {
+        Self::Ftp {
+            tls,
+            username: username.filter(|u| !u.is_empty()),
+            host: host.into(),
+            port,
+            path: normalize_remote_slash_path(&path.into()),
         }
     }
 
@@ -144,19 +239,25 @@ impl VfsUri {
             });
         }
 
-        // Handle Windows drive letter paths like `C:\foo` or `E:/bar` before scheme splitting.
-        if looks_like_windows_drive_path(trimmed) || trimmed.starts_with("\\\\") {
-            return Ok(Self::from_local_path(trimmed));
+        // Handle Windows drive letter paths like `C:\foo`, `E:/bar`, or UNC `\\server\share`.
+        if looks_like_windows_drive_path(trimmed) || is_unc_path_str(trimmed) {
+            return Ok(Self::from_local_path(normalize_unc_if_needed(trimmed)));
         }
 
         if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
             let scheme = scheme_raw.to_ascii_lowercase();
             match scheme.as_str() {
                 "file" => parse_file_uri(input, rest),
-                "zip" => parse_archive_uri(input, rest, true),
-                "tar" => parse_archive_uri(input, rest, false),
+                "zip" => parse_archive_uri(input, rest, ArchiveKind::Zip),
+                "tar" => parse_archive_uri(input, rest, ArchiveKind::Tar),
+                "7z" => parse_archive_uri(input, rest, ArchiveKind::SevenZ),
                 "sftp" => parse_sftp_uri(input, rest),
                 "git" => parse_git_uri(input, rest),
+                "s3" => parse_s3_uri(input, rest),
+                "webdav" | "dav" => parse_webdav_uri(input, rest, false),
+                "davs" | "webdavs" => parse_webdav_uri(input, rest, true),
+                "ftp" => parse_ftp_uri(input, rest, false),
+                "ftps" => parse_ftp_uri(input, rest, true),
                 other => Err(CoreError::UnsupportedScheme(other.to_string())),
             }
         } else {
@@ -170,8 +271,12 @@ impl VfsUri {
             Self::File { .. } => VfsScheme::File,
             Self::Zip { .. } => VfsScheme::Zip,
             Self::Tar { .. } => VfsScheme::Tar,
+            Self::SevenZ { .. } => VfsScheme::SevenZ,
             Self::Sftp { .. } => VfsScheme::Sftp,
             Self::Git { .. } => VfsScheme::Git,
+            Self::S3 { .. } => VfsScheme::S3,
+            Self::WebDav { .. } => VfsScheme::WebDav,
+            Self::Ftp { .. } => VfsScheme::Ftp,
         }
     }
 
@@ -189,7 +294,9 @@ impl VfsUri {
             Self::File { path } => path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned()),
-            Self::Zip { archive, inner } | Self::Tar { archive, inner } => {
+            Self::Zip { archive, inner }
+            | Self::Tar { archive, inner }
+            | Self::SevenZ { archive, inner } => {
                 if inner.is_empty() {
                     archive
                         .file_name()
@@ -198,7 +305,9 @@ impl VfsUri {
                     inner.rsplit('/').next().map(ToString::to_string)
                 }
             }
-            Self::Sftp { path, host, .. } => {
+            Self::Sftp { path, host, .. }
+            | Self::WebDav { path, host, .. }
+            | Self::Ftp { path, host, .. } => {
                 let clean = path.trim_end_matches('/');
                 if clean.is_empty() {
                     Some(host.clone())
@@ -215,6 +324,13 @@ impl VfsUri {
                     Some(format!("{repo_name}@{rev}"))
                 } else {
                     path.rsplit('/').next().map(ToString::to_string)
+                }
+            }
+            Self::S3 { bucket, key, .. } => {
+                if key.is_empty() {
+                    Some(bucket.clone())
+                } else {
+                    key.rsplit('/').next().map(ToString::to_string)
                 }
             }
         }
@@ -257,6 +373,17 @@ impl VfsUri {
                     format!("{name}!/{inner}")
                 }
             }
+            Self::SevenZ { archive, inner } => {
+                let name = archive
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| archive.to_string_lossy().into_owned());
+                if inner.is_empty() {
+                    format!("7z:{name}")
+                } else {
+                    format!("{name}!/{inner}")
+                }
+            }
             Self::Sftp {
                 username,
                 host,
@@ -285,6 +412,47 @@ impl VfsUri {
                     format!("git:{repo_name}@{rev}:{path}")
                 }
             }
+            Self::S3 { bucket, key, .. } => {
+                if key.is_empty() {
+                    format!("s3://{bucket}")
+                } else {
+                    format!("s3://{bucket}/{key}")
+                }
+            }
+            Self::WebDav {
+                tls,
+                username,
+                host,
+                port,
+                path,
+            } => {
+                let scheme = if *tls { "davs" } else { "webdav" };
+                let auth = username
+                    .as_deref()
+                    .map(|u| format!("{u}@"))
+                    .unwrap_or_default();
+                let port_part = port.map(|p| format!(":{p}")).unwrap_or_default();
+                format!("{scheme}://{auth}{host}{port_part}{path}")
+            }
+            Self::Ftp {
+                tls,
+                username,
+                host,
+                port,
+                path,
+            } => {
+                let (scheme, default_port) = if *tls { ("ftps", 990) } else { ("ftp", 21) };
+                let auth = username
+                    .as_deref()
+                    .map(|u| format!("{u}@"))
+                    .unwrap_or_default();
+                let port_part = if *port == default_port {
+                    String::new()
+                } else {
+                    format!(":{port}")
+                };
+                format!("{scheme}://{auth}{host}{port_part}{path}")
+            }
         }
     }
 
@@ -306,25 +474,60 @@ impl VfsUri {
                 archive: archive.clone(),
                 inner: join_inner(inner, clean_seg),
             },
+            Self::SevenZ { archive, inner } => Self::SevenZ {
+                archive: archive.clone(),
+                inner: join_inner(inner, clean_seg),
+            },
             Self::Sftp {
                 username,
                 host,
                 port,
                 path,
-            } => {
-                let base = path.trim_end_matches('/');
-                let next = format!("{base}/{}", clean_seg.replace('\\', "/"));
-                Self::Sftp {
-                    username: username.clone(),
-                    host: host.clone(),
-                    port: *port,
-                    path: next,
-                }
-            }
+            } => Self::Sftp {
+                username: username.clone(),
+                host: host.clone(),
+                port: *port,
+                path: join_remote_path(path, clean_seg),
+            },
             Self::Git { repo, rev, path } => Self::Git {
                 repo: repo.clone(),
                 rev: rev.clone(),
                 path: join_inner(path, clean_seg),
+            },
+            Self::S3 {
+                bucket,
+                key,
+                endpoint,
+            } => Self::S3 {
+                bucket: bucket.clone(),
+                key: join_inner(key, clean_seg),
+                endpoint: endpoint.clone(),
+            },
+            Self::WebDav {
+                tls,
+                username,
+                host,
+                port,
+                path,
+            } => Self::WebDav {
+                tls: *tls,
+                username: username.clone(),
+                host: host.clone(),
+                port: *port,
+                path: join_remote_path(path, clean_seg),
+            },
+            Self::Ftp {
+                tls,
+                username,
+                host,
+                port,
+                path,
+            } => Self::Ftp {
+                tls: *tls,
+                username: username.clone(),
+                host: host.clone(),
+                port: *port,
+                path: join_remote_path(path, clean_seg),
             },
         }
     }
@@ -355,27 +558,27 @@ impl VfsUri {
                     })
                 }
             }
+            Self::SevenZ { archive, inner } => {
+                if inner.is_empty() {
+                    None
+                } else {
+                    Some(Self::SevenZ {
+                        archive: archive.clone(),
+                        inner: parent_inner(inner),
+                    })
+                }
+            }
             Self::Sftp {
                 username,
                 host,
                 port,
                 path,
-            } => {
-                let trimmed = path.trim_end_matches('/');
-                if trimmed.is_empty() {
-                    return None;
-                }
-                let next = match trimmed.rfind('/') {
-                    Some(0) | None => "/".to_string(),
-                    Some(idx) => trimmed[..idx].to_string(),
-                };
-                Some(Self::Sftp {
-                    username: username.clone(),
-                    host: host.clone(),
-                    port: *port,
-                    path: next,
-                })
-            }
+            } => parent_remote_path(path).map(|next| Self::Sftp {
+                username: username.clone(),
+                host: host.clone(),
+                port: *port,
+                path: next,
+            }),
             Self::Git { repo, rev, path } => {
                 if path.is_empty() {
                     None
@@ -387,6 +590,47 @@ impl VfsUri {
                     })
                 }
             }
+            Self::S3 {
+                bucket,
+                key,
+                endpoint,
+            } => {
+                if key.is_empty() {
+                    None
+                } else {
+                    Some(Self::S3 {
+                        bucket: bucket.clone(),
+                        key: parent_inner(key),
+                        endpoint: endpoint.clone(),
+                    })
+                }
+            }
+            Self::WebDav {
+                tls,
+                username,
+                host,
+                port,
+                path,
+            } => parent_remote_path(path).map(|next| Self::WebDav {
+                tls: *tls,
+                username: username.clone(),
+                host: host.clone(),
+                port: *port,
+                path: next,
+            }),
+            Self::Ftp {
+                tls,
+                username,
+                host,
+                port,
+                path,
+            } => parent_remote_path(path).map(|next| Self::Ftp {
+                tls: *tls,
+                username: username.clone(),
+                host: host.clone(),
+                port: *port,
+                path: next,
+            }),
         }
     }
 }
@@ -394,7 +638,17 @@ impl VfsUri {
 impl fmt::Display for VfsUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::File { path } => write!(f, "file://{}", format_uri_path(path)),
+            Self::File { path } => {
+                let raw = path.to_string_lossy();
+                if is_unc_path_str(&raw) {
+                    let unc_body = raw
+                        .trim_start_matches(['\\', '/'])
+                        .replace('\\', "/");
+                    write!(f, "file://{unc_body}")
+                } else {
+                    write!(f, "file://{}", format_uri_path(path))
+                }
+            }
             Self::Zip { archive, inner } => {
                 let base = format_uri_path(archive);
                 if inner.is_empty() {
@@ -409,6 +663,14 @@ impl fmt::Display for VfsUri {
                     write!(f, "tar://{base}")
                 } else {
                     write!(f, "tar://{base}!/{inner}")
+                }
+            }
+            Self::SevenZ { archive, inner } => {
+                let base = format_uri_path(archive);
+                if inner.is_empty() {
+                    write!(f, "7z://{base}")
+                } else {
+                    write!(f, "7z://{base}!/{inner}")
                 }
             }
             Self::Sftp {
@@ -439,6 +701,67 @@ impl fmt::Display for VfsUri {
                     write!(f, "git://{base}@{rev}!/{path}")
                 }
             }
+            Self::S3 {
+                bucket,
+                key,
+                endpoint,
+            } => {
+                if key.is_empty() {
+                    write!(f, "s3://{bucket}")?;
+                } else {
+                    write!(f, "s3://{bucket}/{key}")?;
+                }
+                if let Some(ep) = endpoint {
+                    write!(f, "?endpoint={ep}")?;
+                }
+                Ok(())
+            }
+            Self::WebDav {
+                tls,
+                username,
+                host,
+                port,
+                path,
+            } => {
+                f.write_str(if *tls { "davs://" } else { "webdav://" })?;
+                if let Some(user) = username {
+                    write!(f, "{user}@")?;
+                }
+                f.write_str(host)?;
+                if let Some(p) = port {
+                    let is_default = (*tls && *p == 443) || (!*tls && *p == 80);
+                    if !is_default {
+                        write!(f, ":{p}")?;
+                    }
+                }
+                if path.starts_with('/') {
+                    f.write_str(path)
+                } else {
+                    write!(f, "/{path}")
+                }
+            }
+            Self::Ftp {
+                tls,
+                username,
+                host,
+                port,
+                path,
+            } => {
+                let (scheme, default_port) = if *tls { ("ftps://", 990) } else { ("ftp://", 21) };
+                f.write_str(scheme)?;
+                if let Some(user) = username {
+                    write!(f, "{user}@")?;
+                }
+                f.write_str(host)?;
+                if *port != default_port {
+                    write!(f, ":{port}")?;
+                }
+                if path.starts_with('/') {
+                    f.write_str(path)
+                } else {
+                    write!(f, "/{path}")
+                }
+            }
         }
     }
 }
@@ -467,6 +790,53 @@ impl<'de> Deserialize<'de> for VfsUri {
 fn looks_like_windows_drive_path(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_unc_path_str(s: &str) -> bool {
+    s.starts_with(r"\\") || (s.starts_with("//") && !s.starts_with("///"))
+}
+
+fn normalize_unc_if_needed(s: &str) -> PathBuf {
+    if is_unc_path_str(s) {
+        let body = s.trim_start_matches(['\\', '/']).replace('/', r"\");
+        PathBuf::from(format!(r"\\{body}"))
+    } else {
+        PathBuf::from(s)
+    }
+}
+
+fn normalize_remote_slash_path(raw_path: &str) -> String {
+    if raw_path.is_empty() {
+        "/".to_string()
+    } else if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else {
+        format!("/{raw_path}")
+    }
+}
+
+fn join_remote_path(path: &str, clean_seg: &str) -> String {
+    let base = path.trim_end_matches('/');
+    format!("{base}/{}", clean_seg.replace('\\', "/"))
+}
+
+fn parent_remote_path(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let next = match trimmed.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => trimmed[..idx].to_string(),
+    };
+    Some(next)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ArchiveKind {
+    Zip,
+    Tar,
+    SevenZ,
 }
 
 fn normalize_local_path(path: PathBuf) -> PathBuf {
@@ -554,11 +924,40 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn parse_file_uri(original: &str, rest: &str) -> CoreResult<VfsUri> {
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if rest.is_empty() {
         return Err(CoreError::InvalidVfsUri {
             input: original.to_string(),
             reason: "file:// URI is missing a path".into(),
+        });
+    }
+    // `file://localhost/E:/foo` or `file://localhost/etc/hosts`
+    if let Some(after_local) = rest.strip_prefix("localhost")
+        && after_local.starts_with('/')
+    {
+        return Ok(VfsUri::File {
+            path: decode_uri_path(after_local),
+        });
+    }
+    // 4-slash Windows UNC form: `file:////server/share/dir/file.txt`
+    if rest.starts_with("//") && !rest.starts_with("///") {
+        let decoded = percent_decode(rest);
+        let body = decoded.trim_start_matches('/').replace('/', r"\");
+        if body.is_empty() {
+            return Err(CoreError::InvalidVfsUri {
+                input: original.to_string(),
+                reason: "file:// UNC URI is missing server/share".into(),
+            });
+        }
+        return Ok(VfsUri::File {
+            path: PathBuf::from(format!(r"\\{body}")),
+        });
+    }
+    // Standard RFC 8089 UNC authority form: `file://server/share/dir/file.txt`
+    if !rest.starts_with('/') && !looks_like_windows_drive_path(rest) {
+        let decoded = percent_decode(rest);
+        let body = decoded.trim_start_matches(['/', '\\']).replace('/', r"\");
+        return Ok(VfsUri::File {
+            path: PathBuf::from(format!(r"\\{body}")),
         });
     }
     Ok(VfsUri::File {
@@ -566,7 +965,7 @@ fn parse_file_uri(original: &str, rest: &str) -> CoreResult<VfsUri> {
     })
 }
 
-fn parse_archive_uri(original: &str, rest: &str, is_zip: bool) -> CoreResult<VfsUri> {
+fn parse_archive_uri(original: &str, rest: &str, kind: ArchiveKind) -> CoreResult<VfsUri> {
     if rest.is_empty() {
         return Err(CoreError::InvalidVfsUri {
             input: original.to_string(),
@@ -588,18 +987,22 @@ fn parse_archive_uri(original: &str, rest: &str, is_zip: bool) -> CoreResult<Vfs
         });
     }
     let inner = normalize_inner_path(&percent_decode(inner_raw));
-    if is_zip {
-        Ok(VfsUri::Zip { archive, inner })
-    } else {
-        Ok(VfsUri::Tar { archive, inner })
+    match kind {
+        ArchiveKind::Zip => Ok(VfsUri::Zip { archive, inner }),
+        ArchiveKind::Tar => Ok(VfsUri::Tar { archive, inner }),
+        ArchiveKind::SevenZ => Ok(VfsUri::SevenZ { archive, inner }),
     }
 }
 
-fn parse_sftp_uri(original: &str, rest: &str) -> CoreResult<VfsUri> {
+fn parse_authority_and_path<'a>(
+    original: &str,
+    rest: &'a str,
+    scheme_label: &str,
+) -> CoreResult<(Option<String>, String, Option<u16>, &'a str)> {
     if rest.is_empty() {
         return Err(CoreError::InvalidVfsUri {
             input: original.to_string(),
-            reason: "sftp:// URI is missing host".into(),
+            reason: format!("{scheme_label}:// URI is missing host"),
         });
     }
     let (authority, path) = match rest.find('/') {
@@ -612,40 +1015,109 @@ fn parse_sftp_uri(original: &str, rest: &str) -> CoreResult<VfsUri> {
     };
 
     let (host, port) = if host_port.starts_with('[') {
-        // IPv6 bracketed host `[::1]:2222`
         let end = host_port.find(']').ok_or_else(|| CoreError::InvalidVfsUri {
             input: original.to_string(),
-            reason: "unclosed IPv6 bracket in sftp host".into(),
+            reason: format!("unclosed IPv6 bracket in {scheme_label} host"),
         })?;
         let host = host_port[1..end].to_string();
         let after = &host_port[end + 1..];
         let port = if let Some(port_str) = after.strip_prefix(':') {
-            port_str.parse::<u16>().map_err(|_| CoreError::InvalidVfsUri {
+            Some(port_str.parse::<u16>().map_err(|_| CoreError::InvalidVfsUri {
                 input: original.to_string(),
-                reason: format!("invalid SFTP port '{port_str}'"),
-            })?
+                reason: format!("invalid {scheme_label} port '{port_str}'"),
+            })?)
         } else {
-            22
+            None
         };
         (host, port)
     } else if let Some((h, port_str)) = host_port.rsplit_once(':') {
         let port = port_str.parse::<u16>().map_err(|_| CoreError::InvalidVfsUri {
             input: original.to_string(),
-            reason: format!("invalid SFTP port '{port_str}'"),
+            reason: format!("invalid {scheme_label} port '{port_str}'"),
         })?;
-        (h.to_string(), port)
+        (h.to_string(), Some(port))
     } else {
-        (host_port.to_string(), 22)
+        (host_port.to_string(), None)
     };
 
     if host.is_empty() {
         return Err(CoreError::InvalidVfsUri {
             input: original.to_string(),
-            reason: "sftp:// URI host cannot be empty".into(),
+            reason: format!("{scheme_label}:// URI host cannot be empty"),
         });
     }
 
-    Ok(VfsUri::sftp(username, host, port, percent_decode(path)))
+    Ok((username, host, port, path))
+}
+
+fn parse_sftp_uri(original: &str, rest: &str) -> CoreResult<VfsUri> {
+    let (username, host, port, path) = parse_authority_and_path(original, rest, "sftp")?;
+    Ok(VfsUri::sftp(
+        username,
+        host,
+        port.unwrap_or(22),
+        percent_decode(path),
+    ))
+}
+
+fn parse_s3_uri(original: &str, rest: &str) -> CoreResult<VfsUri> {
+    let (main, query) = match rest.split_once('?') {
+        Some((m, q)) => (m, Some(q)),
+        None => (rest, None),
+    };
+    let trimmed = main.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidVfsUri {
+            input: original.to_string(),
+            reason: "s3:// URI is missing bucket name".into(),
+        });
+    }
+    let (bucket, key) = match trimmed.split_once('/') {
+        Some((b, k)) => (b, k),
+        None => (trimmed, ""),
+    };
+    if bucket.is_empty() {
+        return Err(CoreError::InvalidVfsUri {
+            input: original.to_string(),
+            reason: "s3:// URI bucket cannot be empty".into(),
+        });
+    }
+    let mut endpoint = None;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "endpoint"
+            {
+                let dec = percent_decode(v);
+                if !dec.is_empty() {
+                    endpoint = Some(dec);
+                }
+            }
+        }
+    }
+    Ok(VfsUri::s3_with_endpoint(
+        percent_decode(bucket),
+        percent_decode(key),
+        endpoint,
+    ))
+}
+
+fn parse_webdav_uri(original: &str, rest: &str, tls: bool) -> CoreResult<VfsUri> {
+    let label = if tls { "davs" } else { "webdav" };
+    let (username, host, port, path) = parse_authority_and_path(original, rest, label)?;
+    Ok(VfsUri::webdav(tls, username, host, port, percent_decode(path)))
+}
+
+fn parse_ftp_uri(original: &str, rest: &str, tls: bool) -> CoreResult<VfsUri> {
+    let (label, default_port) = if tls { ("ftps", 990) } else { ("ftp", 21) };
+    let (username, host, port, path) = parse_authority_and_path(original, rest, label)?;
+    Ok(VfsUri::ftp(
+        tls,
+        username,
+        host,
+        port.unwrap_or(default_port),
+        percent_decode(path),
+    ))
 }
 
 fn parse_git_uri(original: &str, rest: &str) -> CoreResult<VfsUri> {
@@ -773,10 +1245,64 @@ mod tests {
     }
 
     #[test]
+    fn parse_and_roundtrip_seven_z_s3_webdav_ftp_and_unc() {
+        // 7z://
+        let sz = VfsUri::parse("7z:///E:/archives/release.7z!/bin/tool.exe").unwrap();
+        assert_eq!(sz.scheme(), VfsScheme::SevenZ);
+        assert_eq!(sz.file_name().as_deref(), Some("tool.exe"));
+        assert_eq!(sz.to_string(), "7z:///E:/archives/release.7z!/bin/tool.exe");
+        assert_eq!(sz.parent().unwrap().to_string(), "7z:///E:/archives/release.7z!/bin");
+        assert_eq!(
+            sz.parent().unwrap().join("readme.md").to_string(),
+            "7z:///E:/archives/release.7z!/bin/readme.md"
+        );
+
+        // s3://
+        let s3 = VfsUri::parse("s3://analytics-lake/2026/sales.parquet").unwrap();
+        assert_eq!(s3.scheme(), VfsScheme::S3);
+        assert_eq!(s3.file_name().as_deref(), Some("sales.parquet"));
+        assert_eq!(s3.extension().as_deref(), Some("parquet"));
+        assert_eq!(s3.to_string(), "s3://analytics-lake/2026/sales.parquet");
+        assert_eq!(s3.parent().unwrap().to_string(), "s3://analytics-lake/2026");
+
+        // webdav://, dav://, davs://
+        let dav = VfsUri::parse("dav://alice@files.example.com:8080/team/spec.docx").unwrap();
+        assert_eq!(dav.scheme(), VfsScheme::WebDav);
+        assert_eq!(dav.file_name().as_deref(), Some("spec.docx"));
+        assert_eq!(dav.to_string(), "webdav://alice@files.example.com:8080/team/spec.docx");
+
+        let davs = VfsUri::parse("davs://secure.example.com/docs/a.pdf").unwrap();
+        assert_eq!(davs.scheme(), VfsScheme::WebDav);
+        assert_eq!(davs.to_string(), "davs://secure.example.com/docs/a.pdf");
+        assert_eq!(VfsUri::parse(&davs.to_string()).unwrap(), davs);
+
+        // ftp:// and ftps://
+        let ftp = VfsUri::parse("ftp://mirror@ftp.example.com/pub/build.bin").unwrap();
+        assert_eq!(ftp.scheme(), VfsScheme::Ftp);
+        assert_eq!(ftp.file_name().as_deref(), Some("build.bin"));
+        assert_eq!(ftp.to_string(), "ftp://mirror@ftp.example.com/pub/build.bin");
+
+        let ftps = VfsUri::parse("ftps://ftp.example.com:2121/secure/data.csv").unwrap();
+        assert_eq!(ftps.scheme(), VfsScheme::Ftp);
+        assert_eq!(ftps.to_string(), "ftps://ftp.example.com:2121/secure/data.csv");
+
+        // Windows UNC paths and file:// UNC roundtrip
+        let unc = VfsUri::parse(r"\\nas01\share\reports\q4.xlsx").unwrap();
+        assert_eq!(unc.scheme(), VfsScheme::File);
+        assert_eq!(unc.local_path(), Some(Path::new(r"\\nas01\share\reports\q4.xlsx")));
+        assert_eq!(unc.to_string(), "file://nas01/share/reports/q4.xlsx");
+        let reparsed_unc = VfsUri::parse("file://nas01/share/reports/q4.xlsx").unwrap();
+        assert_eq!(reparsed_unc, unc);
+        let four_slash_unc = VfsUri::parse("file:////nas01/share/reports/q4.xlsx").unwrap();
+        assert_eq!(four_slash_unc, unc);
+    }
+
+    #[test]
     fn reject_invalid_uris() {
         assert!(VfsUri::parse("").is_err());
-        assert!(VfsUri::parse("ftp://example.com/a").is_err());
+        assert!(VfsUri::parse("gopher://example.com/a").is_err());
         assert!(VfsUri::parse("sftp://host:badport/a").is_err());
+        assert!(VfsUri::parse("s3://").is_err());
         assert!(VfsUri::parse("file://").is_err());
     }
 

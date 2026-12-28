@@ -164,8 +164,71 @@ pub trait VfsProvider: Send + Sync {
     }
 }
 
-/// Multi-scheme router dispatching `file://`, `zip://`, `tar://`, `sftp://`, and `git://` URIs
-/// to their corresponding [`VfsProvider`] implementations.
+/// Placeholder read-only provider for newly registered VFS schemes (`7z://`, `s3://`,
+/// `webdav://`, `ftp://`) until their dedicated transport/archive engines plug into `VfsRouter`.
+#[derive(Debug, Clone, Copy)]
+struct UnsupportedSchemeProvider {
+    scheme: VfsScheme,
+}
+
+impl UnsupportedSchemeProvider {
+    const fn new(scheme: VfsScheme) -> Self {
+        Self { scheme }
+    }
+
+    fn err(&self, operation: &'static str) -> VfsError {
+        VfsError::Unsupported {
+            scheme: self.scheme,
+            operation,
+        }
+    }
+}
+
+impl VfsProvider for UnsupportedSchemeProvider {
+    fn scheme(&self) -> VfsScheme {
+        self.scheme
+    }
+
+    fn capabilities(&self) -> VfsCapabilities {
+        VfsCapabilities::default()
+    }
+
+    fn list_dir(&self, _uri: &VfsUri) -> VfsResult<Vec<VfsDirEntry>> {
+        Err(self.err("list_dir"))
+    }
+
+    fn stat(&self, _uri: &VfsUri) -> VfsResult<VfsMetadata> {
+        Err(self.err("stat"))
+    }
+
+    fn read_bytes(&self, _uri: &VfsUri) -> VfsResult<Vec<u8>> {
+        Err(self.err("read_bytes"))
+    }
+
+    fn write_bytes(&self, _uri: &VfsUri, _data: &[u8]) -> VfsResult<()> {
+        Err(self.err("write_bytes"))
+    }
+
+    fn create_dir_all(&self, _uri: &VfsUri) -> VfsResult<()> {
+        Err(self.err("create_dir_all"))
+    }
+
+    fn delete(&self, _uri: &VfsUri, _policy: DeletePolicy) -> VfsResult<()> {
+        Err(self.err("delete"))
+    }
+
+    fn rename(&self, _from: &VfsUri, _to: &VfsUri) -> VfsResult<()> {
+        Err(self.err("rename"))
+    }
+}
+
+static SEVEN_Z_STUB: UnsupportedSchemeProvider = UnsupportedSchemeProvider::new(VfsScheme::SevenZ);
+static S3_STUB: UnsupportedSchemeProvider = UnsupportedSchemeProvider::new(VfsScheme::S3);
+static WEBDAV_STUB: UnsupportedSchemeProvider = UnsupportedSchemeProvider::new(VfsScheme::WebDav);
+static FTP_STUB: UnsupportedSchemeProvider = UnsupportedSchemeProvider::new(VfsScheme::Ftp);
+
+/// Multi-scheme router dispatching `file://`, `zip://`, `tar://`, `7z://`, `sftp://`, `git://`,
+/// `s3://`, `webdav://`, and `ftp://` URIs to their corresponding [`VfsProvider`] implementations.
 #[derive(Clone)]
 pub struct VfsRouter {
     local: Arc<LocalFs>,
@@ -252,8 +315,12 @@ impl VfsRouter {
             VfsScheme::File => self.local.as_ref(),
             VfsScheme::Zip => self.zip.as_ref(),
             VfsScheme::Tar => self.tar.as_ref(),
+            VfsScheme::SevenZ => &SEVEN_Z_STUB,
             VfsScheme::Sftp => self.sftp.as_ref(),
             VfsScheme::Git => self.git.as_ref(),
+            VfsScheme::S3 => &S3_STUB,
+            VfsScheme::WebDav => &WEBDAV_STUB,
+            VfsScheme::Ftp => &FTP_STUB,
         }
     }
 }

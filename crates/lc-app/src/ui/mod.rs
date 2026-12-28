@@ -1,7 +1,11 @@
 //! Modular GPUI Kit 1.1 desktop UI components for LovelyCompare.
 
 pub mod apk_view;
+pub mod audio_view;
+pub mod binary_view;
 pub mod command_palette;
+pub mod doc_view;
+pub mod file_picker;
 pub mod folder_view;
 pub mod git_dialog;
 pub mod hex_view;
@@ -11,6 +15,7 @@ pub mod merge_view;
 pub mod plagiarism_view;
 pub mod settings_dialog;
 pub mod shell;
+pub mod sqlite_view;
 pub mod syntax_render;
 pub mod table_view;
 pub mod text_diff_view;

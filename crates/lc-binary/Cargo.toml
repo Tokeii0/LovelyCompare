@@ -1,0 +1,14 @@
+[package]
+name = "lc-binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Executable & package forensics (PE/ELF/Mach-O/IPA/JAR/WAR) comparison engine for LovelyCompare."
+
+[dependencies]
+lc-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }

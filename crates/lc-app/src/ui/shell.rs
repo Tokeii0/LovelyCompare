@@ -11,6 +11,7 @@
 //! - Floating `Ctrl+K` Command Palette, Tabbed Settings Modal, and subtle Toast banner.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable as _;
@@ -35,7 +36,10 @@ use crate::state::{
 };
 use crate::theme::{DiffThemeColors, apply_theme};
 use crate::ui::apk_view::ApkView;
+use crate::ui::audio_view::AudioView;
+use crate::ui::binary_view::BinaryView;
 use crate::ui::command_palette::{CommandPaletteState, render_command_palette};
+use crate::ui::doc_view::DocView;
 use crate::ui::folder_view::FolderView;
 use crate::ui::git_dialog::GitPanelView;
 use crate::ui::hex_view::HexView;
@@ -46,6 +50,7 @@ use crate::ui::plagiarism_view::PlagiarismView;
 use crate::ui::settings_dialog::{
     AiConnectionCheckState, SettingsAction, SettingsDialogState, render_settings_dialog,
 };
+use crate::ui::sqlite_view::SqliteView;
 use crate::ui::table_view::TableView;
 use crate::ui::text_diff_view::TextDiffView;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -64,6 +69,7 @@ actions!(
         OpenSettings,
         NewTextCompare,
         NewFolderCompare,
+        CompareClipboard,
         CloseActiveTab,
         NextTab,
         PrevTab,
@@ -85,6 +91,7 @@ pub fn bind_shell_keys(cx: &mut App) {
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-n", NewTextCompare, None),
         KeyBinding::new("ctrl-shift-f", NewFolderCompare, None),
+        KeyBinding::new("ctrl-shift-v", CompareClipboard, None),
         KeyBinding::new("ctrl-w", CloseActiveTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
@@ -105,6 +112,10 @@ pub enum SessionViewEntity {
     Image(Entity<ImageView>),
     Plagiarism(Entity<PlagiarismView>),
     Apk(Entity<ApkView>),
+    Sqlite(Entity<SqliteView>),
+    Binary(Entity<BinaryView>),
+    Doc(Entity<DocView>),
+    Audio(Entity<AudioView>),
 }
 
 impl SessionViewEntity {
@@ -118,6 +129,10 @@ impl SessionViewEntity {
             Self::Image(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
             Self::Plagiarism(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
             Self::Apk(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Sqlite(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Binary(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Doc(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
+            Self::Audio(e) => e.update(cx, |v, cx| v.sync_runtime(rt, cx)),
         }
     }
 
@@ -131,6 +146,10 @@ impl SessionViewEntity {
             Self::Image(e) => e.clone().into_any_element(),
             Self::Plagiarism(e) => e.clone().into_any_element(),
             Self::Apk(e) => e.clone().into_any_element(),
+            Self::Sqlite(e) => e.clone().into_any_element(),
+            Self::Binary(e) => e.clone().into_any_element(),
+            Self::Doc(e) => e.clone().into_any_element(),
+            Self::Audio(e) => e.clone().into_any_element(),
         }
     }
 }
@@ -406,6 +425,34 @@ impl LovelyCompareShell {
                     this.handle_view_event(ev.clone(), window, cx);
                 });
                 (SessionViewEntity::Apk(e), s)
+            }
+            TabKind::SqliteCompare => {
+                let e = cx.new(|cx| SqliteView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Sqlite(e), s)
+            }
+            TabKind::BinaryCompare => {
+                let e = cx.new(|cx| BinaryView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Binary(e), s)
+            }
+            TabKind::DocCompare => {
+                let e = cx.new(|cx| DocView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Doc(e), s)
+            }
+            TabKind::AudioCompare => {
+                let e = cx.new(|cx| AudioView::new(tab_uuid, profile, rt, window, cx));
+                let s = cx.subscribe_in(&e, window, |this, _, ev: &ViewEvent, window, cx| {
+                    this.handle_view_event(ev.clone(), window, cx);
+                });
+                (SessionViewEntity::Audio(e), s)
             }
             TabKind::Home => return,
         };
@@ -767,6 +814,23 @@ impl LovelyCompareShell {
                     i18n.pick("已打开 Git 快捷对比面板", "Opened Git Quick Compare panel"),
                 );
             }
+            ShellCommand::CompareClipboard => {
+                self.handle_compare_clipboard(window, cx);
+            }
+            ShellCommand::HandleExternalDrop(paths) => {
+                self.handle_external_drop(&paths, window, cx);
+            }
+            ShellCommand::PopulateHomePath { is_left, path } => {
+                if is_left {
+                    self.home_inputs
+                        .left
+                        .update(cx, |s, cx| s.set_value(path, window, cx));
+                } else {
+                    self.home_inputs
+                        .right
+                        .update(cx, |s, cx| s.set_value(path, window, cx));
+                }
+            }
             ShellCommand::TriggerAiSummary => {
                 self.workspace.bottom_dock_open = true;
                 self.workspace.bottom_dock_tab = BottomDockTab::AiAssistant;
@@ -790,6 +854,167 @@ impl LovelyCompareShell {
                 self.workspace.toast = None;
             }
         }
+        cx.notify();
+    }
+
+    /// Read the OS clipboard into the rolling 2-item snapshot buffer and open an in-memory
+    /// `TextCompare` tab with zero temporary files.
+    fn handle_compare_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let i18n = self.i18n();
+        if let Some(clip_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let trimmed_check = !clip_text.is_empty();
+            if trimmed_check {
+                self.workspace.push_clipboard_snapshot(clip_text);
+            }
+        }
+
+        if self.workspace.clipboard_history.is_empty() {
+            self.workspace
+                .show_toast(LogLevel::Warning, i18n.t("clipboard.empty"));
+            return;
+        }
+
+        let (left_text, right_text, left_label, right_label, toast_level, toast_msg) =
+            if let Some((prev, curr)) = self.workspace.clipboard_compare_pair() {
+                (
+                    prev,
+                    curr,
+                    i18n.pick("剪贴板（上一次）", "Clipboard (Previous)").to_string(),
+                    i18n.pick("剪贴板（当前）", "Clipboard (Current)").to_string(),
+                    LogLevel::Success,
+                    i18n.t("clipboard.comparing").to_string(),
+                )
+            } else {
+                let first = self.workspace.clipboard_history[0].clone();
+                (
+                    first,
+                    String::new(),
+                    i18n.pick("剪贴板（第 1 段）", "Clipboard (Snippet 1)").to_string(),
+                    i18n.pick("剪贴板（待粘贴第 2 段）", "Clipboard (Paste Snippet 2)").to_string(),
+                    LogLevel::Info,
+                    i18n.t("clipboard.captured_first").to_string(),
+                )
+            };
+
+        let profile = SessionProfile {
+            kind: SessionKind::TextCompare,
+            rules: self.workspace.config.default_rules.clone(),
+            sync: self.workspace.config.default_sync.clone(),
+            ..SessionProfile::default()
+        };
+        let title = i18n.t("clipboard.compare").to_string();
+        self.workspace.open_profile(Some(title), profile);
+        self.ensure_view_entity_for_active_tab(window, cx);
+        let tab_uuid = self.workspace.active_tab().uuid;
+        if let Some(SessionViewEntity::TextDiff(tv)) = self.view_entities.get(&tab_uuid).cloned() {
+            tv.update(cx, |view, cx| {
+                view.load_inline_texts(left_text, right_text, left_label, right_label, window, cx);
+            });
+        }
+        self.workspace.show_toast(toast_level, toast_msg);
+    }
+
+    /// Handle OS file/folder drops onto the window (`ExternalPaths`):
+    /// - 1 dropped path: populates Home Quick Compare left/right when on Home, or opens an
+    ///   auto-detected single-side session tab.
+    /// - 2+ dropped paths: immediately launches the auto-detected comparison tab via
+    ///   `SessionKind::infer_from_uris` and displays a crisp status toast.
+    fn handle_external_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let i18n = self.i18n();
+        if paths.len() == 1 {
+            let path = &paths[0];
+            let display = path.to_string_lossy().into_owned();
+            if self.workspace.active_tab().kind == TabKind::Home {
+                let left_empty = self.home_inputs.left.read(cx).value().trim().is_empty();
+                let right_empty = self.home_inputs.right.read(cx).value().trim().is_empty();
+                let side_label = if left_empty {
+                    self.home_inputs
+                        .left
+                        .update(cx, |s, cx| s.set_value(display.clone(), window, cx));
+                    i18n.pick("左侧", "Left")
+                } else if right_empty {
+                    self.home_inputs
+                        .right
+                        .update(cx, |s, cx| s.set_value(display.clone(), window, cx));
+                    i18n.pick("右侧", "Right")
+                } else {
+                    self.home_inputs
+                        .left
+                        .update(cx, |s, cx| s.set_value(display.clone(), window, cx));
+                    self.home_inputs
+                        .right
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    i18n.pick("左侧", "Left")
+                };
+                let short_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(display);
+                self.workspace.show_toast(
+                    LogLevel::Info,
+                    format!("{} ({side_label}): {short_name}", i18n.t("drop.single_loaded")),
+                );
+            } else {
+                let left_uri = VfsUri::from_local_path(path);
+                let inferred = SessionKind::infer_from_uris(&left_uri, None);
+                let profile = SessionProfile {
+                    kind: inferred,
+                    left: Some(left_uri.clone()),
+                    rules: self.workspace.config.default_rules.clone(),
+                    sync: self.workspace.config.default_sync.clone(),
+                    ..SessionProfile::default()
+                };
+                self.workspace.open_profile(None, profile);
+                self.ensure_view_entity_for_active_tab(window, cx);
+                self.workspace.show_toast(
+                    LogLevel::Success,
+                    format!(
+                        "{}: {} ({})",
+                        i18n.t("drop.pair_launched"),
+                        i18n.t(inferred.label_key()),
+                        left_uri.display_short()
+                    ),
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        let left_uri = VfsUri::from_local_path(&paths[0]);
+        let right_uri = VfsUri::from_local_path(&paths[1]);
+        let inferred = SessionKind::infer_from_uris(&left_uri, Some(&right_uri));
+        let profile = SessionProfile {
+            kind: inferred,
+            left: Some(left_uri.clone()),
+            right: Some(right_uri.clone()),
+            rules: self.workspace.config.default_rules.clone(),
+            sync: self.workspace.config.default_sync.clone(),
+            ..SessionProfile::default()
+        };
+        self.workspace.open_profile(None, profile);
+        self.ensure_view_entity_for_active_tab(window, cx);
+        let left_name = left_uri
+            .file_name()
+            .unwrap_or_else(|| left_uri.display_short());
+        let right_name = right_uri
+            .file_name()
+            .unwrap_or_else(|| right_uri.display_short());
+        self.workspace.show_toast(
+            LogLevel::Success,
+            format!(
+                "{} [{}]: {left_name} <-> {right_name}",
+                i18n.t("drop.pair_launched"),
+                i18n.t(inferred.label_key()),
+            ),
+        );
         cx.notify();
     }
 
@@ -1423,6 +1648,10 @@ impl LovelyCompareShell {
                             TabKind::ImageCompare,
                             TabKind::PlagiarismCompare,
                             TabKind::ApkCompare,
+                            TabKind::SqliteCompare,
+                            TabKind::BinaryCompare,
+                            TabKind::DocCompare,
+                            TabKind::AudioCompare,
                         ]
                         .into_iter()
                         .enumerate()
@@ -2400,6 +2629,12 @@ impl Render for LovelyCompareShell {
             .text_color(c.text_primary)
             .key_context(key_ctx)
             .track_focus(&self.focus_handle)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(c.accent)
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_external_drop(paths.paths(), window, cx);
+            }))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.dispatch_command(ShellCommand::OpenCommandPalette, window, cx);
@@ -2433,6 +2668,9 @@ impl Render for LovelyCompareShell {
             }))
             .on_action(cx.listener(|this, _: &NewFolderCompare, window, cx| {
                 this.dispatch_command(ShellCommand::NewSession(TabKind::FolderCompare), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CompareClipboard, window, cx| {
+                this.dispatch_command(ShellCommand::CompareClipboard, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
                 this.dispatch_command(ShellCommand::CloseActiveTab, window, cx);
@@ -2539,12 +2777,20 @@ pub fn parse_initial_tab(raw: &str) -> Option<TabKind> {
         "structured" | "structured-compare" | "structured_compare" => {
             Some(TabKind::StructuredCompare)
         }
-        "hex" | "hex-compare" | "hex_compare" | "binary" => Some(TabKind::HexCompare),
+        "hex" | "hex-compare" | "hex_compare" => Some(TabKind::HexCompare),
         "image" | "image-compare" | "image_compare" | "picture" => Some(TabKind::ImageCompare),
         "plagiarism" | "plagiarism-compare" | "plagiarism_compare" => {
             Some(TabKind::PlagiarismCompare)
         }
         "apk" | "apk-compare" | "apk_compare" => Some(TabKind::ApkCompare),
+        "sqlite" | "sqlite-compare" | "sqlite_compare" | "db" => Some(TabKind::SqliteCompare),
+        "binary" | "binary-compare" | "binary_compare" | "pe" | "elf" | "macho" | "ipa" | "jar" => {
+            Some(TabKind::BinaryCompare)
+        }
+        "doc" | "docs" | "doc-compare" | "doc_compare" | "pdf" | "docx" | "pptx" => {
+            Some(TabKind::DocCompare)
+        }
+        "audio" | "audio-compare" | "audio_compare" | "media" => Some(TabKind::AudioCompare),
         _ => None,
     }
 }
@@ -2589,6 +2835,10 @@ mod tests {
         assert_eq!(parse_initial_tab("image"), Some(TabKind::ImageCompare));
         assert_eq!(parse_initial_tab("plagiarism"), Some(TabKind::PlagiarismCompare));
         assert_eq!(parse_initial_tab("apk"), Some(TabKind::ApkCompare));
+        assert_eq!(parse_initial_tab("sqlite"), Some(TabKind::SqliteCompare));
+        assert_eq!(parse_initial_tab("binary"), Some(TabKind::BinaryCompare));
+        assert_eq!(parse_initial_tab("doc"), Some(TabKind::DocCompare));
+        assert_eq!(parse_initial_tab("audio"), Some(TabKind::AudioCompare));
         assert_eq!(parse_initial_tab("unknown"), None);
 
         assert_eq!(parse_initial_theme("precision-dark"), Some(ThemeId::PrecisionDark));

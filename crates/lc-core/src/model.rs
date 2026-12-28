@@ -24,10 +24,14 @@ pub enum SessionKind {
     ImageCompare,
     PlagiarismCompare,
     ApkCompare,
+    SqliteCompare,
+    BinaryCompare,
+    DocCompare,
+    AudioCompare,
 }
 
 impl SessionKind {
-    pub const ALL_COMPARERS: [Self; 10] = [
+    pub const ALL_COMPARERS: [Self; 14] = [
         Self::FolderCompare,
         Self::FolderSync,
         Self::TextCompare,
@@ -38,6 +42,10 @@ impl SessionKind {
         Self::ImageCompare,
         Self::PlagiarismCompare,
         Self::ApkCompare,
+        Self::SqliteCompare,
+        Self::BinaryCompare,
+        Self::DocCompare,
+        Self::AudioCompare,
     ];
 
     /// Returns `true` if the extension represents an Android package archive (`.apk`, `.aab`, `.xapk`).
@@ -60,6 +68,10 @@ impl SessionKind {
             Self::ImageCompare => "session.image_compare",
             Self::PlagiarismCompare => "session.plagiarism_compare",
             Self::ApkCompare => "session.apk_compare",
+            Self::SqliteCompare => "session.sqlite_compare",
+            Self::BinaryCompare => "session.binary_compare",
+            Self::DocCompare => "session.doc_compare",
+            Self::AudioCompare => "session.audio_compare",
         }
     }
 
@@ -68,6 +80,12 @@ impl SessionKind {
         let left_is_dir = left.local_path().is_some_and(|p| p.is_dir());
         let right_is_dir = right.and_then(|u| u.local_path()).is_some_and(|p| p.is_dir());
         if left_is_dir || right_is_dir {
+            return Self::FolderCompare;
+        }
+
+        if matches!(left, VfsUri::SevenZ { inner, .. } if inner.is_empty())
+            || matches!(right, Some(VfsUri::SevenZ { inner, .. }) if inner.is_empty())
+        {
             return Self::FolderCompare;
         }
 
@@ -83,13 +101,18 @@ impl SessionKind {
             Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "ico") => {
                 Self::ImageCompare
             }
-            Some("csv" | "tsv" | "xlsx" | "xls" | "ods") => Self::TableCompare,
+            Some("db" | "sqlite" | "sqlite3" | "db3") => Self::SqliteCompare,
+            Some("exe" | "dll" | "sys" | "so" | "dylib" | "elf" | "o" | "ipa" | "jar" | "war") => {
+                Self::BinaryCompare
+            }
+            Some("pdf" | "docx" | "pptx") => Self::DocCompare,
+            Some("wav" | "mp3" | "flac" | "ogg" | "m4a") => Self::AudioCompare,
+            Some("csv" | "tsv" | "xlsx" | "xls" | "ods" | "parquet" | "ndjson" | "jsonl" | "sql") => {
+                Self::TableCompare
+            }
             Some("json" | "jsonc" | "yaml" | "yml" | "toml" | "xml") => Self::StructuredCompare,
-            Some(
-                "bin" | "exe" | "dll" | "so" | "dylib" | "wasm" | "o" | "obj" | "dat" | "pdf"
-                | "sqlite" | "db",
-            ) => Self::HexCompare,
-            Some("zip" | "tar" | "gz" | "tgz") => Self::FolderCompare,
+            Some("bin" | "wasm" | "obj" | "dat") => Self::HexCompare,
+            Some("zip" | "tar" | "gz" | "tgz" | "7z") => Self::FolderCompare,
             _ => Self::TextCompare,
         }
     }
@@ -632,11 +655,23 @@ pub enum AiPrivacyPolicy {
     ManualTriggerOnly,
 }
 
-/// OpenAI-compatible BYOK AI configuration.
+/// Provider preset for BYOK cloud or 100% offline local OpenAI-compatible LLM endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderPreset {
+    #[default]
+    OpenAiCompatible,
+    OllamaLocal,
+    LmStudioLocal,
+}
+
+/// OpenAI-compatible BYOK AI configuration (supports cloud APIs and offline local Ollama / LM Studio).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub provider_preset: AiProviderPreset,
     pub base_url: String,
     pub model: String,
     #[serde(default)]
@@ -650,6 +685,7 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            provider_preset: AiProviderPreset::OpenAiCompatible,
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4o-mini".into(),
             api_key: None,
@@ -663,6 +699,48 @@ impl Default for AiConfig {
 impl AiConfig {
     pub const ENV_PRIMARY_KEY: &'static str = "LOVELYCOMPARE_AI_KEY";
     pub const ENV_FALLBACK_KEY: &'static str = "OPENAI_API_KEY";
+
+    /// Preset configuration targeting a local offline Ollama daemon (`http://127.0.0.1:11434/v1`).
+    pub fn ollama_default() -> Self {
+        Self {
+            provider_preset: AiProviderPreset::OllamaLocal,
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen2.5-coder:7b".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Preset configuration targeting a local offline LM Studio server (`http://127.0.0.1:1234/v1`).
+    pub fn lm_studio_default() -> Self {
+        Self {
+            provider_preset: AiProviderPreset::LmStudioLocal,
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            model: "local-model".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when configured for an offline local LLM server (Ollama, LM Studio, or loopback host).
+    pub fn is_local_offline(&self) -> bool {
+        if matches!(
+            self.provider_preset,
+            AiProviderPreset::OllamaLocal | AiProviderPreset::LmStudioLocal
+        ) {
+            return true;
+        }
+        let lower = self.base_url.trim().to_ascii_lowercase();
+        let after_scheme = lower
+            .strip_prefix("http://")
+            .or_else(|| lower.strip_prefix("https://"))
+            .unwrap_or(&lower);
+        let host_port = after_scheme.split('/').next().unwrap_or("");
+        let host = if let Some(rest) = host_port.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
+    }
 
     /// Resolve API key in priority order:
     /// 1. Explicit non-empty `config.api_key`
@@ -778,8 +856,44 @@ mod tests {
             SessionKind::StructuredCompare
         );
 
-        let bin = VfsUri::from_local_path("E:/bin/app.dll");
-        assert_eq!(SessionKind::infer_from_uris(&bin, None), SessionKind::HexCompare);
+        let raw_bin = VfsUri::from_local_path("E:/bin/firmware.bin");
+        assert_eq!(SessionKind::infer_from_uris(&raw_bin, None), SessionKind::HexCompare);
+
+        let dll = VfsUri::from_local_path("E:/bin/app.dll");
+        assert_eq!(SessionKind::infer_from_uris(&dll, None), SessionKind::BinaryCompare);
+
+        let jar = VfsUri::from_local_path("E:/lib/service.jar");
+        assert_eq!(SessionKind::infer_from_uris(&jar, None), SessionKind::BinaryCompare);
+
+        let ipa = VfsUri::from_local_path("E:/builds/ios-app.ipa");
+        assert_eq!(SessionKind::infer_from_uris(&ipa, None), SessionKind::BinaryCompare);
+
+        let db = VfsUri::from_local_path("E:/data/app.sqlite3");
+        assert_eq!(SessionKind::infer_from_uris(&db, None), SessionKind::SqliteCompare);
+
+        let pdf = VfsUri::from_local_path("E:/docs/spec.pdf");
+        assert_eq!(SessionKind::infer_from_uris(&pdf, None), SessionKind::DocCompare);
+
+        let docx = VfsUri::from_local_path("E:/docs/contract.docx");
+        assert_eq!(SessionKind::infer_from_uris(&docx, None), SessionKind::DocCompare);
+
+        let wav = VfsUri::from_local_path("E:/audio/master.wav");
+        assert_eq!(SessionKind::infer_from_uris(&wav, None), SessionKind::AudioCompare);
+
+        let parquet = VfsUri::from_local_path("E:/lake/events.parquet");
+        assert_eq!(SessionKind::infer_from_uris(&parquet, None), SessionKind::TableCompare);
+
+        let ndjson = VfsUri::from_local_path("E:/logs/records.jsonl");
+        assert_eq!(SessionKind::infer_from_uris(&ndjson, None), SessionKind::TableCompare);
+
+        let sql = VfsUri::from_local_path("E:/dump/schema.sql");
+        assert_eq!(SessionKind::infer_from_uris(&sql, None), SessionKind::TableCompare);
+
+        let seven_z = VfsUri::from_local_path("E:/archives/release.7z");
+        assert_eq!(SessionKind::infer_from_uris(&seven_z, None), SessionKind::FolderCompare);
+
+        let seven_z_uri = VfsUri::seven_z("E:/archives/release.7z", "");
+        assert_eq!(SessionKind::infer_from_uris(&seven_z_uri, None), SessionKind::FolderCompare);
 
         let code = VfsUri::from_local_path("E:/src/main.rs");
         assert_eq!(SessionKind::infer_from_uris(&code, None), SessionKind::TextCompare);
@@ -792,6 +906,25 @@ mod tests {
 
         let xapk = VfsUri::zip("E:/builds/game.xapk", "");
         assert_eq!(SessionKind::infer_from_uris(&xapk, None), SessionKind::ApkCompare);
+    }
+
+    #[test]
+    fn ai_config_local_offline_presets() {
+        let cloud = AiConfig::default();
+        assert_eq!(cloud.provider_preset, AiProviderPreset::OpenAiCompatible);
+        assert!(!cloud.is_local_offline());
+
+        let ollama = AiConfig::ollama_default();
+        assert_eq!(ollama.provider_preset, AiProviderPreset::OllamaLocal);
+        assert_eq!(ollama.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(ollama.model, "qwen2.5-coder:7b");
+        assert!(ollama.is_local_offline());
+
+        let lm = AiConfig::lm_studio_default();
+        assert_eq!(lm.provider_preset, AiProviderPreset::LmStudioLocal);
+        assert_eq!(lm.base_url, "http://127.0.0.1:1234/v1");
+        assert_eq!(lm.model, "local-model");
+        assert!(lm.is_local_offline());
     }
 
     #[test]

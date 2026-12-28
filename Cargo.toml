@@ -8,6 +8,10 @@ members = [
     "crates/lc-ai",
     "crates/lc-plagiarism",
     "crates/lc-apk",
+    "crates/lc-sqlite",
+    "crates/lc-binary",
+    "crates/lc-docs",
+    "crates/lc-media",
     "crates/lc-cli",
     "crates/lc-app",
 ]
@@ -27,6 +31,10 @@ lc-data = { path = "crates/lc-data" }
 lc-ai = { path = "crates/lc-ai" }
 lc-plagiarism = { path = "crates/lc-plagiarism" }
 lc-apk = { path = "crates/lc-apk" }
+lc-sqlite = { path = "crates/lc-sqlite" }
+lc-binary = { path = "crates/lc-binary" }
+lc-docs = { path = "crates/lc-docs" }
+lc-media = { path = "crates/lc-media" }
 lc-cli = { path = "crates/lc-cli" }
 
 # Core serialization, error handling, time, identifiers, paths

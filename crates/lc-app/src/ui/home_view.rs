@@ -1,4 +1,6 @@
-//! Home Launcher view: 10 session-type cards, Quick Compare path bar, Saved Sessions, and Recent History.
+//! Home Launcher view: 2 logical uniform session-type sections (8 Core & Data + 6 Forensics &
+//! Specialized Analysis), Quick Compare path bar with native Browse pickers, Clipboard Quick
+//! Compare, Saved Sessions, and Recent History.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -9,6 +11,7 @@ use gpui_kit::*;
 use crate::i18n::I18n;
 use crate::state::{ShellCommand, TabKind, WorkspaceState};
 use crate::theme::DiffThemeColors;
+use crate::ui::file_picker::pick_file_async;
 use crate::ui::{hairline_h, icon_14, icon_16, keycap, section_heading};
 
 /// Persistent input handles for the Home Launcher Quick Compare bar.
@@ -70,6 +73,22 @@ fn session_card_description(kind: TabKind, i18n: I18n) -> &'static str {
         TabKind::ApkCompare => i18n.pick(
             "Manifest 权限、DEX 字节码、SO 库 ABI 与签名指纹深度取证对比",
             "Manifest permissions, DEX classes, SO ABI breakdown and signature diff",
+        ),
+        TabKind::SqliteCompare => i18n.pick(
+            "SQLite 表结构 DDL 对比、主键对齐行级差异与迁移 SQL 自动生成",
+            "SQLite DDL schema diff, key-aligned row diff and migration SQL",
+        ),
+        TabKind::BinaryCompare => i18n.pick(
+            "PE / ELF / Mach-O 节区导入导出与 IPA / JAR / WAR 包体结构取证",
+            "PE / ELF / Mach-O sections & imports plus IPA / JAR / WAR analysis",
+        ),
+        TabKind::DocCompare => i18n.pick(
+            "PDF、Word (.docx) 与 PPTX 分页正文、内嵌表格与元数据语义对比",
+            "PDF, Word (.docx) and PPTX page text, tables and metadata diff",
+        ),
+        TabKind::AudioCompare => i18n.pick(
+            "WAV / MP3 / FLAC / OGG 双轨波形渲染、FFT 频谱差异与响度分析",
+            "WAV / MP3 / FLAC / OGG waveforms, FFT spectral diff and loudness",
         ),
         TabKind::Home => "",
     }
@@ -133,6 +152,25 @@ pub fn render_home_view<V: 'static>(
                                 .gap(px(8.))
                                 .items_center()
                                 .child(
+                                    Button::new("home-clipboard-compare")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ClipboardPaste)
+                                        .label(i18n.t("clipboard.compare"))
+                                        .tooltip("Ctrl+Shift+V")
+                                        .on_click({
+                                            let dispatch = on_command.clone();
+                                            cx.listener(move |this, _, window, cx| {
+                                                dispatch(
+                                                    ShellCommand::CompareClipboard,
+                                                    this,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                        }),
+                                )
+                                .child(
                                     Button::new("home-git-quick")
                                         .ghost()
                                         .small()
@@ -182,149 +220,166 @@ pub fn render_home_view<V: 'static>(
                                 ),
                         ),
                 )
-                // Quick Compare path launcher card
-                .child(
-                    h_flex()
-                        .w_full()
-                        .p(px(12.))
-                        .gap(px(8.))
-                        .items_center()
-                        .rounded(px(8.))
-                        .bg(colors.surface_panel)
-                        .border_1()
-                        .border_color(colors.border_default)
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&home_inputs.left).small().cleanable(true)),
-                        )
-                        .child(
-                            Button::new("home-swap-paths")
-                                .ghost()
-                                .small()
-                                .icon(IconName::ArrowLeftRight)
-                                .tooltip(i18n.t("toolbar.swap_sides"))
-                                .on_click(cx.listener(move |_, _, window, cx| {
-                                    let l = swap_left.read(cx).value();
-                                    let r = swap_right.read(cx).value();
-                                    swap_left.update(cx, |s, cx| s.set_value(r, window, cx));
-                                    swap_right.update(cx, |s, cx| s.set_value(l, window, cx));
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&home_inputs.right).small().cleanable(true)),
-                        )
-                        .child(
-                            Button::new("home-quick-launch")
-                                .primary()
-                                .small()
-                                .label(i18n.t("session.quick_compare"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let l = left_input.read(cx).value().to_string();
-                                    let r = right_input.read(cx).value().to_string();
-                                    launch_cmd(
-                                        ShellCommand::OpenQuickCompare {
-                                            left: l,
-                                            right: r,
-                                            explicit_kind: None,
-                                        },
-                                        this,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                ),
-        )
-        // 10 Session-type cards in 2 uniform rows of 5 cards
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .gap(px(12.))
-                .child(section_heading(
-                    i18n.pick("对比与同步模式", "Compare & Sync Modes"),
-                    Some(TabKind::ALL_SESSION_CARDS.len()),
-                    colors,
-                ))
+                // Quick Compare path launcher card + Drag-and-Drop cue
                 .child(
                     v_flex()
                         .w_full()
-                        .min_w_0()
-                        .gap(px(12.))
-                        .children(TabKind::ALL_SESSION_CARDS.chunks(5).enumerate().map(
-                            |(row_ix, row_kinds)| {
-                                h_flex()
-                                    .id(("session-card-row", row_ix))
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_stretch()
-                                    .overflow_hidden()
-                                    .gap(px(12.))
-                                    .children(row_kinds.iter().copied().enumerate().map(
-                                        |(col_ix, kind)| {
+                        .gap(px(6.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .p(px(12.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(colors.surface_panel)
+                                .border_1()
+                                .border_color(colors.border_default)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&home_inputs.left).small().cleanable(true)),
+                                )
+                                .child(
+                                    Button::new("home-browse-left")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::FolderOpen)
+                                        .tooltip(i18n.t("file.browse"))
+                                        .on_click({
                                             let dispatch = on_command.clone();
-                                            v_flex()
-                                                .id(("session-card", row_ix * 5 + col_ix))
-                                                .flex_1()
-                                                .w_0()
-                                                .min_w_0()
-                                                .h(px(104.))
-                                                .justify_start()
-                                                .overflow_hidden()
-                                                .p(px(12.))
-                                                .gap(px(6.))
-                                                .rounded(px(8.))
-                                                .bg(colors.surface_panel)
-                                                .border_1()
-                                                .border_color(colors.border_default)
-                                                .hover(|s| {
-                                                    s.bg(colors.surface_hover)
-                                                        .border_color(colors.border_strong)
-                                                })
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    dispatch(
-                                                        ShellCommand::NewSession(kind),
-                                                        this,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    h_flex()
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .gap(px(8.))
-                                                        .items_center()
-                                                        .child(icon_16(kind.icon(), colors.accent))
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(colors.text_primary)
-                                                                .child(i18n.t(kind.label_key())),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .text_xs()
-                                                        .text_color(colors.text_secondary)
-                                                        .child(session_card_description(kind, i18n)),
-                                                )
-                                        },
-                                    ))
-                            },
-                        )),
+                                            let title = i18n.t("toolbar.open_left").to_string();
+                                            cx.listener(move |_, _, window, cx| {
+                                                let dispatch = dispatch.clone();
+                                                pick_file_async(
+                                                    title.clone(),
+                                                    &[],
+                                                    window,
+                                                    cx,
+                                                    move |this, path, window, cx| {
+                                                        dispatch(
+                                                            ShellCommand::PopulateHomePath {
+                                                                is_left: true,
+                                                                path: path.to_string_lossy().into_owned(),
+                                                            },
+                                                            this,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                );
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    Button::new("home-swap-paths")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ArrowLeftRight)
+                                        .tooltip(i18n.t("toolbar.swap_sides"))
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            let l = swap_left.read(cx).value();
+                                            let r = swap_right.read(cx).value();
+                                            swap_left.update(cx, |s, cx| s.set_value(r, window, cx));
+                                            swap_right.update(cx, |s, cx| s.set_value(l, window, cx));
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&home_inputs.right).small().cleanable(true)),
+                                )
+                                .child(
+                                    Button::new("home-browse-right")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::FolderOpen)
+                                        .tooltip(i18n.t("file.browse"))
+                                        .on_click({
+                                            let dispatch = on_command.clone();
+                                            let title = i18n.t("toolbar.open_right").to_string();
+                                            cx.listener(move |_, _, window, cx| {
+                                                let dispatch = dispatch.clone();
+                                                pick_file_async(
+                                                    title.clone(),
+                                                    &[],
+                                                    window,
+                                                    cx,
+                                                    move |this, path, window, cx| {
+                                                        dispatch(
+                                                            ShellCommand::PopulateHomePath {
+                                                                is_left: false,
+                                                                path: path.to_string_lossy().into_owned(),
+                                                            },
+                                                            this,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                );
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    Button::new("home-quick-launch")
+                                        .primary()
+                                        .small()
+                                        .label(i18n.t("session.quick_compare"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let l = left_input.read(cx).value().to_string();
+                                            let r = right_input.read(cx).value().to_string();
+                                            launch_cmd(
+                                                ShellCommand::OpenQuickCompare {
+                                                    left: l,
+                                                    right: r,
+                                                    explicit_kind: None,
+                                                },
+                                                this,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .px(px(4.))
+                                .gap(px(6.))
+                                .items_center()
+                                .child(icon_14(IconName::Upload, colors.text_muted))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.text_muted)
+                                        .child(i18n.t("drop.hint")),
+                                ),
+                        ),
                 ),
         )
+        // Section 1: Core & Data Compare (8 cards in a uniform 4x2 grid)
+        .child(render_session_card_section(
+            "core-modes",
+            i18n.t("session.section_core"),
+            &TabKind::CORE_SESSION_CARDS,
+            4,
+            colors,
+            i18n,
+            on_command.clone(),
+            cx,
+        ))
+        // Section 2: Forensics & Specialized Analysis (6 cards in a uniform 3x2 grid)
+        .child(render_session_card_section(
+            "forensic-modes",
+            i18n.t("session.section_forensics"),
+            &TabKind::FORENSIC_SESSION_CARDS,
+            3,
+            colors,
+            i18n,
+            on_command.clone(),
+            cx,
+        ))
         // Bottom 2-column split: Saved Sessions & Recent Comparisons
         .child(
             h_flex()
@@ -540,5 +595,94 @@ pub fn render_home_view<V: 'static>(
                                 }),
                         ),
                 ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_session_card_section<V: 'static>(
+    section_id: &'static str,
+    title: &'static str,
+    cards: &[TabKind],
+    columns: usize,
+    colors: &DiffThemeColors,
+    i18n: I18n,
+    on_command: impl Fn(ShellCommand, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let cols = columns.max(1);
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(10.))
+        .child(section_heading(title, Some(cards.len()), colors))
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(10.))
+                .children(cards.chunks(cols).enumerate().map(|(row_ix, row_kinds)| {
+                    h_flex()
+                        .id((section_id, row_ix))
+                        .w_full()
+                        .min_w_0()
+                        .items_stretch()
+                        .overflow_hidden()
+                        .gap(px(10.))
+                        .children(row_kinds.iter().copied().enumerate().map(|(col_ix, kind)| {
+                            let dispatch = on_command.clone();
+                            let card_idx = row_ix * cols + col_ix;
+                            v_flex()
+                                .id((
+                                    SharedString::from(format!("{section_id}-card")),
+                                    card_idx,
+                                ))
+                                .flex_1()
+                                .w_0()
+                                .min_w_0()
+                                .h(px(96.))
+                                .justify_start()
+                                .overflow_hidden()
+                                .p(px(12.))
+                                .gap(px(6.))
+                                .rounded(px(8.))
+                                .bg(colors.surface_panel)
+                                .border_1()
+                                .border_color(colors.border_default)
+                                .hover(|s| {
+                                    s.bg(colors.surface_hover)
+                                        .border_color(colors.border_strong)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    dispatch(ShellCommand::NewSession(kind), this, window, cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .child(icon_16(kind.icon(), colors.accent))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.text_primary)
+                                                .child(i18n.t(kind.label_key())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(colors.text_secondary)
+                                        .child(session_card_description(kind, i18n)),
+                                )
+                        }))
+                })),
         )
 }
