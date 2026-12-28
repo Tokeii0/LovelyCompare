@@ -1083,23 +1083,27 @@ impl LovelyCompareShell {
                 .justify_between()
                 .gap(px(8.))
                 .pr(px(8.))
-                // Brand + Draggable TabBar + New Tab
+                // Brand + Draggable TabBar + New Tab + genuine empty drag spacer
                 .child(
                     h_flex()
                         .flex_1()
+                        .min_w_0()
                         .h_full()
                         .items_center()
                         .gap(px(8.))
                         .overflow_hidden()
                         .child(
                             h_flex()
+                                .h_full()
                                 .gap(px(8.))
                                 .items_center()
                                 .flex_shrink_0()
                                 .cursor_pointer()
+                                .occlude()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
                                         this.dispatch_command(
                                             ShellCommand::NewSession(TabKind::Home),
                                             window,
@@ -1119,9 +1123,13 @@ impl LovelyCompareShell {
                         .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).flex_shrink_0())
                         .child(
                             div()
-                                .flex_1()
                                 .min_w(px(120.))
+                                .max_w(px(720.))
                                 .overflow_hidden()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     TabBar::new("workspace-tab-bar")
                                         .underline()
@@ -1149,32 +1157,53 @@ impl LovelyCompareShell {
                                 ),
                         )
                         .child(
-                            Button::new("new-session-tab")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .tooltip(i18n.t("shell.new_tab"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_command(
-                                        ShellCommand::NewSession(TabKind::Home),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
+                            div()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    Button::new("new-session-tab")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .tooltip(i18n.t("shell.new_tab"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.dispatch_command(
+                                                ShellCommand::NewSession(TabKind::Home),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        // Empty titlebar drag spacer (no occlude / no stop_propagation) so
+                        // dragging or double-clicking empty space moves/maximizes the window.
+                        .child(div().flex_1().min_w(px(24.)).h_full()),
                 )
                 // Right cluster: Ctrl+K pill, ZH/EN, Theme, Left/Bottom Dock toggles, Settings
                 .child(
                     h_flex()
+                        .id("titlebar-right-controls")
+                        .h_full()
                         .gap(px(4.))
                         .items_center()
                         .flex_shrink_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         // Ctrl+K Command Palette pill
                         .child(
                             h_flex()
                                 .id("titlebar-cmd-palette")
                                 .h(px(24.))
-                                .px(px(8.))
+                                .pl(px(8.))
+                                .pr(px(4.))
                                 .gap(px(6.))
                                 .rounded(px(5.))
                                 .bg(c.surface_panel)

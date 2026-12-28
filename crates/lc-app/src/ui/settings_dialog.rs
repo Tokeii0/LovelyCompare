@@ -368,9 +368,11 @@ pub fn render_settings_dialog<V: 'static>(
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
                 on_scrim_close(SettingsAction::Close, this, window, cx);
             }),
         )
@@ -479,6 +481,7 @@ pub fn render_settings_dialog<V: 'static>(
                             div()
                                 .id("settings-content-scroll")
                                 .flex_1()
+                                .min_w_0()
                                 .h_full()
                                 .overflow_y_scroll()
                                 .bg(colors.surface_panel)
@@ -543,6 +546,8 @@ fn render_appearance_tab<V: 'static>(
     let font_size = cfg.font_size;
 
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap(px(20.))
         // 4 Theme swatch cards
         .child(
@@ -804,6 +809,8 @@ fn render_rules_tab<V: 'static>(
     let current_format = state.draft_rules.get(state.selected_format_ix);
 
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap(px(16.))
         // Comparison strategy & diff algorithm
         .child(
@@ -1002,16 +1009,23 @@ fn render_rules_tab<V: 'static>(
                                                 .gap(px(8.))
                                                 .child(
                                                     h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
                                                         .gap(px(8.))
                                                         .items_center()
                                                         .child(
                                                             div()
+                                                                .flex_shrink_0()
                                                                 .text_xs()
                                                                 .text_color(colors.text_primary)
                                                                 .child(rule.name.clone()),
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
                                                                 .text_xs()
                                                                 .text_color(colors.text_muted)
                                                                 .child(format!(
@@ -1125,10 +1139,14 @@ fn render_ai_tab<V: 'static>(
     let is_testing = matches!(state.ai_test_state, AiConnectionCheckState::Testing);
 
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap(px(16.))
         // Privacy guarantee callout
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .p(px(12.))
                 .gap(px(10.))
                 .rounded(px(6.))
@@ -1139,6 +1157,8 @@ fn render_ai_tab<V: 'static>(
                 .child(icon_16(IconName::ShieldCheck, colors.success))
                 .child(
                     v_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap(px(2.))
                         .child(
                             div()
@@ -1258,9 +1278,13 @@ fn render_ai_tab<V: 'static>(
         // Live Key Resolution + Manual Connection Test
         .child(
             v_flex()
+                .w_full()
+                .min_w_0()
                 .gap(px(8.))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .px(px(10.))
                         .py(px(8.))
                         .gap(px(8.))
@@ -1272,11 +1296,15 @@ fn render_ai_tab<V: 'static>(
                         .justify_between()
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .gap(px(8.))
                                 .items_center()
                                 .child(status_dot(status_color))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(colors.text_secondary)
                                         .child(status_text),
@@ -1414,6 +1442,8 @@ fn render_sftp_tab<V: 'static>(
     ];
 
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap(px(14.))
         // Saved SFTP profiles list
         .child(
@@ -1491,11 +1521,15 @@ fn render_sftp_tab<V: 'static>(
                                         }))
                                         .child(
                                             h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
                                                 .gap(px(8.))
                                                 .items_center()
                                                 .child(icon_14(IconName::Server, colors.text_secondary))
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(colors.text_primary)
@@ -1503,6 +1537,9 @@ fn render_sftp_tab<V: 'static>(
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .text_xs()
                                                         .text_color(colors.text_muted)
                                                         .child(format!(

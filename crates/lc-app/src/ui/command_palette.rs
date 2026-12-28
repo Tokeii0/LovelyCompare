@@ -443,9 +443,11 @@ pub fn render_command_palette<V: 'static>(
         .flex_col()
         .items_center()
         .pt(px(88.))
+        .occlude()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
                 on_scrim_close(ShellCommand::CloseCommandPalette, this, window, cx);
             }),
         )

@@ -83,13 +83,18 @@ pub fn icon_14(icon: IconName, color: Hsla) -> impl IntoElement {
 /// Signature monochrome keyboard shortcut keycap (`Ctrl+K`, `Esc`, `Enter`, etc.).
 pub fn keycap(label: impl Into<SharedString>, colors: &DiffThemeColors) -> impl IntoElement {
     div()
-        .px(px(6.))
-        .py(px(1.))
+        .h(px(18.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .px(px(5.))
         .rounded(px(4.))
         .bg(colors.surface_panel)
         .border_1()
         .border_color(colors.border_default)
-        .text_xs()
+        .text_size(px(11.))
+        .line_height(relative(1.))
         .text_color(colors.text_muted)
         .child(label.into())
 }
