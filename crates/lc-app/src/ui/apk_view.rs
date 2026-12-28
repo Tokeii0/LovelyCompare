@@ -816,6 +816,7 @@ impl ApkView {
         h_flex()
             .h(px(36.))
             .w_full()
+            .flex_shrink_0()
             .px(px(10.))
             .gap(px(6.))
             .bg(c.surface_panel)
@@ -920,6 +921,7 @@ impl ApkView {
         h_flex()
             .h(px(36.))
             .w_full()
+            .flex_shrink_0()
             .px(px(10.))
             .gap(px(8.))
             .bg(c.surface_toolbar)
@@ -1115,39 +1117,44 @@ impl ApkView {
             .unwrap_or(1)
             .max(1);
 
-        v_flex()
+        div()
             .id("apk-overview-scroll")
             .flex_1()
+            .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .p(px(14.))
-            .gap(px(12.))
-            // 1. Repackaging Alert Banner (when signing certificates differ or one side unsigned)
-            .when(report.signature_diff.repackaging_alert, |el| {
-                let left_fp = report
-                    .left
-                    .signature
-                    .certificates
-                    .first()
-                    .map(|cert| cert.sha256_fingerprint.as_str())
-                    .unwrap_or("Unsigned");
-                let right_fp = report
-                    .right
-                    .signature
-                    .certificates
-                    .first()
-                    .map(|cert| cert.sha256_fingerprint.as_str())
-                    .unwrap_or("Unsigned");
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(14.))
+                    .gap(px(12.))
+                    // 1. Repackaging Alert Banner (when signing certificates differ or one side unsigned)
+                    .when(report.signature_diff.repackaging_alert, |el| {
+                        let left_fp = report
+                            .left
+                            .signature
+                            .certificates
+                            .first()
+                            .map(|cert| cert.sha256_fingerprint.as_str())
+                            .unwrap_or("Unsigned");
+                        let right_fp = report
+                            .right
+                            .signature
+                            .certificates
+                            .first()
+                            .map(|cert| cert.sha256_fingerprint.as_str())
+                            .unwrap_or("Unsigned");
 
-                el.child(
-                    v_flex()
-                        .w_full()
-                        .p(px(12.))
-                        .gap(px(8.))
-                        .rounded(px(6.))
-                        .bg(c.del_bg)
-                        .border_1()
-                        .border_color(c.danger)
+                        el.child(
+                            v_flex()
+                                .w_full()
+                                .flex_shrink_0()
+                                .p(px(12.))
+                                .gap(px(8.))
+                                .rounded(px(6.))
+                                .bg(c.del_bg)
+                                .border_1()
+                                .border_color(c.danger)
                         .child(
                             h_flex()
                                 .gap(px(8.))
@@ -1215,6 +1222,7 @@ impl ApkView {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .gap(px(8.))
                     .items_stretch()
                     .child(kpi_card(
@@ -1297,6 +1305,7 @@ impl ApkView {
             .child(
                 v_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .rounded(px(6.))
                     .bg(c.surface_panel)
                     .border_1()
@@ -1366,6 +1375,7 @@ impl ApkView {
             .child(
                 v_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .rounded(px(6.))
                     .bg(c.surface_panel)
                     .border_1()
@@ -1484,6 +1494,7 @@ impl ApkView {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .gap(px(12.))
                     .items_stretch()
                     .child(render_signature_card(
@@ -1502,6 +1513,7 @@ impl ApkView {
                         i18n.locale(),
                         &c,
                     )),
+            ),
             )
     }
 
@@ -1564,21 +1576,27 @@ impl ApkView {
                             ))
                             .child(hairline_h(&c))
                             .child(
-                                v_flex()
+                                div()
                                     .id("apk-perms-scroll")
                                     .flex_1()
+                                    .min_h_0()
+                                    .w_full()
                                     .overflow_y_scroll()
-                                    .p(px(8.))
-                                    .gap(px(4.))
-                                    .children(mdiff.added_permissions.iter().map(|p| {
-                                        permission_diff_row(&p.name, p.dangerous, DiffKind::Added, i18n.locale(), &c)
-                                    }))
-                                    .children(mdiff.removed_permissions.iter().map(|p| {
-                                        permission_diff_row(&p.name, p.dangerous, DiffKind::Removed, i18n.locale(), &c)
-                                    }))
-                                    .children(mdiff.unchanged_permissions.iter().map(|p| {
-                                        permission_diff_row(&p.name, p.dangerous, DiffKind::Unchanged, i18n.locale(), &c)
-                                    })),
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .p(px(8.))
+                                            .gap(px(4.))
+                                            .children(mdiff.added_permissions.iter().map(|p| {
+                                                permission_diff_row(&p.name, p.dangerous, DiffKind::Added, i18n.locale(), &c)
+                                            }))
+                                            .children(mdiff.removed_permissions.iter().map(|p| {
+                                                permission_diff_row(&p.name, p.dangerous, DiffKind::Removed, i18n.locale(), &c)
+                                            }))
+                                            .children(mdiff.unchanged_permissions.iter().map(|p| {
+                                                permission_diff_row(&p.name, p.dangerous, DiffKind::Unchanged, i18n.locale(), &c)
+                                            })),
+                                    ),
                             ),
                     )
                     // Components Card
@@ -1607,47 +1625,54 @@ impl ApkView {
                             ))
                             .child(hairline_h(&c))
                             .child(
-                                v_flex()
+                                div()
                                     .id("apk-comps-scroll")
                                     .flex_1()
+                                    .min_h_0()
+                                    .w_full()
                                     .overflow_y_scroll()
-                                    .p(px(8.))
-                                    .gap(px(4.))
-                                    .children(mdiff.added_components.iter().map(|comp| {
-                                        component_diff_row(
-                                            comp.kind.as_str(),
-                                            &comp.name,
-                                            DiffKind::Added,
-                                            comp.is_effectively_exported(),
-                                            None,
-                                            &c,
-                                        )
-                                    }))
-                                    .children(mdiff.modified_components.iter().map(|mc| {
-                                        let exp_changed = mc.right_exported == Some(true);
-                                        let detail = format!(
-                                            "exported: {:?} -> {:?}",
-                                            mc.left_exported, mc.right_exported
-                                        );
-                                        component_diff_row(
-                                            mc.kind.as_str(),
-                                            &mc.name,
-                                            DiffKind::Modified,
-                                            exp_changed,
-                                            Some(detail),
-                                            &c,
-                                        )
-                                    }))
-                                    .children(mdiff.removed_components.iter().map(|comp| {
-                                        component_diff_row(
-                                            comp.kind.as_str(),
-                                            &comp.name,
-                                            DiffKind::Removed,
-                                            false,
-                                            None,
-                                            &c,
-                                        )
-                                    })),
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .p(px(8.))
+                                            .gap(px(4.))
+                                            .children(mdiff.added_components.iter().map(|comp| {
+                                                component_diff_row(
+                                                    comp.kind.as_str(),
+                                                    &comp.name,
+                                                    DiffKind::Added,
+                                                    comp.is_effectively_exported(),
+                                                    None,
+                                                    &c,
+                                                )
+                                            }))
+                                            .children(mdiff.modified_components.iter().map(|mc| {
+                                                let exp_changed = mc.right_exported == Some(true);
+                                                let detail = format!(
+                                                    "exported: {} -> {}",
+                                                    format_opt_bool(mc.left_exported),
+                                                    format_opt_bool(mc.right_exported)
+                                                );
+                                                component_diff_row(
+                                                    mc.kind.as_str(),
+                                                    &mc.name,
+                                                    DiffKind::Modified,
+                                                    exp_changed,
+                                                    Some(detail),
+                                                    &c,
+                                                )
+                                            }))
+                                            .children(mdiff.removed_components.iter().map(|comp| {
+                                                component_diff_row(
+                                                    comp.kind.as_str(),
+                                                    &comp.name,
+                                                    DiffKind::Removed,
+                                                    false,
+                                                    None,
+                                                    &c,
+                                                )
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -2698,6 +2723,7 @@ impl Render for ApkView {
 
         v_flex()
             .size_full()
+            .min_h_0()
             .bg(c.surface_editor)
             .child(self.render_path_bar(cx))
             .child(hairline_h(&c))
@@ -3002,6 +3028,7 @@ fn card_header(
     h_flex()
         .h(px(30.))
         .w_full()
+        .flex_shrink_0()
         .px(px(10.))
         .bg(c.surface_toolbar)
         .items_center()
@@ -3049,6 +3076,7 @@ fn meta_compare_row(
 
     h_flex()
         .w_full()
+        .flex_shrink_0()
         .px(px(10.))
         .py(px(6.))
         .gap(px(10.))
@@ -3239,6 +3267,7 @@ fn permission_diff_row(
     let (bg, fg, tag) = kind_badge_colors(kind, c);
     h_flex()
         .w_full()
+        .flex_shrink_0()
         .px(px(6.))
         .py(px(3.))
         .gap(px(6.))
@@ -3299,6 +3328,7 @@ fn component_diff_row(
     let (bg, fg, tag) = kind_badge_colors(diff_kind, c);
     h_flex()
         .w_full()
+        .flex_shrink_0()
         .px(px(6.))
         .py(px(3.))
         .gap(px(6.))
@@ -3471,16 +3501,20 @@ fn format_manifest_sdks(m: Option<&lc_apk::ParsedManifest>) -> String {
     }
 }
 
+fn format_opt_bool(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unset",
+    }
+}
+
 fn format_manifest_flags(m: Option<&lc_apk::ParsedManifest>) -> String {
     match m {
         Some(m) => format!(
             "debuggable={} / allowBackup={}",
-            m.debuggable
-                .map(|b| b.to_string())
-                .unwrap_or_else(|| "unset".into()),
-            m.allow_backup
-                .map(|b| b.to_string())
-                .unwrap_or_else(|| "unset".into()),
+            format_opt_bool(m.debuggable),
+            format_opt_bool(m.allow_backup),
         ),
         None => "-".into(),
     }
@@ -3540,7 +3574,8 @@ mod tests {
 
     use super::{
         DexStatusFilter, build_ai_forensic_summary, flatten_dex_rows, format_bytes,
-        format_signed_bytes, infer_inner_tab_kind, parse_local_apk_path, prepare_apk_report,
+        format_opt_bool, format_signed_bytes, infer_inner_tab_kind, parse_local_apk_path,
+        prepare_apk_report,
     };
     use crate::state::TabKind;
 
@@ -3553,6 +3588,9 @@ mod tests {
         assert_eq!(infer_inner_tab_kind("classes.dex"), TabKind::HexCompare);
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_signed_bytes(-512), "-512 B");
+        assert_eq!(format_opt_bool(Some(true)), "true");
+        assert_eq!(format_opt_bool(Some(false)), "false");
+        assert_eq!(format_opt_bool(None), "unset");
         assert!(
             parse_local_apk_path("\"E:/builds/app.apk\"")
                 .to_string_lossy()
