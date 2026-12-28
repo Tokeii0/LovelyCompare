@@ -452,9 +452,17 @@ impl LovelyCompareShell {
                         Some(summary)
                     };
                     if let Some(enc_eol) = encoding_eol {
-                        let mut parts = enc_eol.split_whitespace();
-                        tab.status.encoding = parts.next().unwrap_or("").to_string();
-                        tab.status.eol = parts.next().unwrap_or("").to_string();
+                        let trimmed = enc_eol.trim();
+                        if trimmed.contains(" / ") {
+                            tab.status.encoding = trimmed.to_string();
+                            tab.status.eol.clear();
+                        } else if let Some((enc, rest)) = trimmed.split_once(char::is_whitespace) {
+                            tab.status.encoding = enc.to_string();
+                            tab.status.eol = rest.trim().to_string();
+                        } else {
+                            tab.status.encoding = trimmed.to_string();
+                            tab.status.eol.clear();
+                        }
                     } else {
                         tab.status.encoding.clear();
                         tab.status.eol.clear();

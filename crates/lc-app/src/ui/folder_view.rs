@@ -1044,17 +1044,17 @@ impl FolderView {
                     .child(mode_btn(
                         "mode-ts",
                         ComparisonMode::TimestampSize,
-                        i18n.pick("时间戳+大小", "Time+Size"),
+                        i18n.pick("时间+大小", "Time+Size"),
                     ))
                     .child(mode_btn(
                         "mode-b3",
                         ComparisonMode::BinaryBlake3,
-                        i18n.pick("BLAKE3 校验", "BLAKE3"),
+                        i18n.pick("BLAKE3", "BLAKE3"),
                     ))
                     .child(mode_btn(
                         "mode-rules",
                         ComparisonMode::RulesBasedText,
-                        i18n.pick("规则文本", "Rules Text"),
+                        i18n.pick("规则文本", "Rules"),
                     )),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).flex_shrink_0())
@@ -1111,18 +1111,18 @@ impl FolderView {
                     .gap(px(3.))
                     .items_center()
                     .flex_shrink_0()
-                    .child(preset_btn("preset-all", FilterPreset::None, i18n.pick("全部文件", "All Files")))
+                    .child(preset_btn("preset-all", FilterPreset::None, i18n.pick("全部", "All")))
                     .child(preset_btn("preset-src", FilterPreset::SourceOnly, i18n.pick("仅源码", "Source")))
                     .child(preset_btn(
                         "preset-nobuild",
                         FilterPreset::IgnoreBuildArtifacts,
-                        i18n.pick("忽略构建产物", "No Build"),
+                        i18n.pick("忽略构建", "No Build"),
                     )),
             )
             // Glob filter input (wide enough for full placeholder without flex collapse)
             .child(
                 div()
-                    .w(px(188.))
+                    .w(px(168.))
                     .flex_shrink_0()
                     .child(Input::new(&self.glob_input).small().cleanable(true)),
             )
@@ -1141,17 +1141,17 @@ impl FolderView {
                     .child(filter_pill(
                         "status-diff",
                         StatusFilter::DifferencesOnly,
-                        format!("{} ({})", i18n.pick("仅差异", "Diffs"), diff_count),
+                        format!("{} ({})", i18n.pick("差异", "Diffs"), diff_count),
                     ))
                     .child(filter_pill(
                         "status-orphan",
                         StatusFilter::OrphansOnly,
-                        format!("{} ({})", i18n.pick("仅孤立", "Orphans"), orphan_count),
+                        format!("{} ({})", i18n.pick("孤立", "Orphans"), orphan_count),
                     ))
                     .child(filter_pill(
                         "status-equal",
                         StatusFilter::EqualOnly,
-                        format!("{} ({})", i18n.pick("仅相同", "Same"), counts.same),
+                        format!("{} ({})", i18n.pick("相同", "Same"), counts.same),
                     )),
             )
             .child(div().flex_1().min_w_0())
@@ -1182,7 +1182,7 @@ impl FolderView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::FolderSync)
-                            .label(i18n.pick("同步面板", "Sync"))
+                            .label(i18n.pick("同步", "Sync"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_sync_bar = !this.show_sync_bar;
                                 cx.notify();
