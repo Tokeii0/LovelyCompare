@@ -16,6 +16,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -437,6 +438,50 @@ impl TextDiffView {
         } else {
             cx.notify();
         }
+    }
+
+    /// Update either the Left (`is_right = false`) or Right (`is_right = true`) file path in place
+    /// and reload/re-compare immediately.
+    pub fn set_side_path(
+        &mut self,
+        is_right: bool,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let uri = VfsUri::from_local_path(&path);
+        let display = uri.to_string();
+        if is_right {
+            self.profile.right = Some(uri);
+            self.right_path_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+        } else {
+            self.profile.left = Some(uri);
+            self.left_path_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+        }
+        self.load_from_inputs(window, cx);
+    }
+
+    /// Replace both Left and Right file paths in place and reload/re-compare once.
+    pub fn set_both_paths(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left_uri = VfsUri::from_local_path(&left);
+        let right_uri = VfsUri::from_local_path(&right);
+        let left_display = left_uri.to_string();
+        let right_display = right_uri.to_string();
+        self.profile.left = Some(left_uri);
+        self.profile.right = Some(right_uri);
+        self.left_path_input
+            .update(cx, |s, cx| s.set_value(left_display, window, cx));
+        self.right_path_input
+            .update(cx, |s, cx| s.set_value(right_display, window, cx));
+        self.load_from_inputs(window, cx);
     }
 
     /// Jump viewport and selection to a 1-based line number (called by Left Dock AST Outline click).

@@ -11,7 +11,8 @@
 //! - Floating `Ctrl+K` Command Palette, Tabbed Settings Modal, and subtle Toast banner.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable as _;
@@ -31,8 +32,10 @@ use uuid::Uuid;
 
 use crate::i18n::I18n;
 use crate::state::{
-    BottomDockTab, FocusedLineDetail, LeftDockTab, LogLevel, SessionTab, ShellCommand, TabKind,
-    WorkspaceState,
+    BottomDockTab, DropSide, ExternalDropAction, FocusedLineDetail, LeftDockTab, LogLevel,
+    SessionTab, ShellCommand, TabKind, WorkspaceState, concise_path_name,
+    format_active_view_side_drop_toast, format_home_single_drop_toast, format_pair_drop_toast,
+    plan_external_drop,
 };
 use crate::theme::{DiffThemeColors, apply_theme};
 use crate::ui::apk_view::ApkView;
@@ -152,6 +155,57 @@ impl SessionViewEntity {
             Self::Audio(e) => e.clone().into_any_element(),
         }
     }
+
+    /// Update either Left (`is_right = false`) or Right (`is_right = true`) path in place and
+    /// trigger load/re-compare inside the active view entity.
+    pub fn set_side_path(
+        &self,
+        is_right: bool,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self {
+            Self::TextDiff(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Merge(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Folder(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Table(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Hex(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Image(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Plagiarism(e) => {
+                e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx))
+            }
+            Self::Apk(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Sqlite(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Binary(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Doc(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+            Self::Audio(e) => e.update(cx, |v, cx| v.set_side_path(is_right, path, window, cx)),
+        }
+    }
+
+    /// Replace both Left and Right paths in place inside the active view entity with a single load.
+    pub fn set_both_paths(
+        &self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self {
+            Self::TextDiff(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Merge(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Folder(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Table(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Hex(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Image(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Plagiarism(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Apk(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Sqlite(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Binary(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Doc(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+            Self::Audio(e) => e.update(cx, |v, cx| v.set_both_paths(left, right, window, cx)),
+        }
+    }
 }
 
 /// Root desktop shell entity rendered inside GPUI Kit's `Root`.
@@ -164,6 +218,8 @@ pub struct LovelyCompareShell {
     pub settings_dialog: SettingsDialogState,
     pub git_panel: Entity<GitPanelView>,
     pub view_entities: HashMap<Uuid, SessionViewEntity>,
+    external_drag_active: bool,
+    external_drag_paths: Vec<PathBuf>,
     view_subscriptions: HashMap<Uuid, Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -242,6 +298,8 @@ impl LovelyCompareShell {
             settings_dialog,
             git_panel,
             view_entities: HashMap::new(),
+            external_drag_active: false,
+            external_drag_paths: Vec::new(),
             view_subscriptions: HashMap::new(),
             _subscriptions: vec![palette_sub, git_sub],
         };
@@ -573,10 +631,35 @@ impl LovelyCompareShell {
                 } else {
                     LogLevel::Info
                 };
-                self.workspace.show_toast(level, message);
+                self.show_toast(level, message, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Show a non-blocking bottom-right toast with a generation-guarded 5-second auto-dismiss timer.
+    fn show_toast(&mut self, level: LogLevel, text: impl Into<String>, cx: &mut Context<Self>) {
+        let toast_id = self.workspace.show_toast(level, text);
+        cx.spawn(async move |this, cx| {
+            let _ = cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell
+                    .workspace
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.id == toast_id)
+                {
+                    shell.workspace.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_external_drag(&mut self) {
+        self.external_drag_active = false;
+        self.external_drag_paths.clear();
     }
 
     fn trigger_manual_ai_merge_advice(
@@ -591,7 +674,7 @@ impl LovelyCompareShell {
         let i18n = self.i18n();
         let ai_cfg = self.workspace.config.ai.clone();
         if let Err(err) = resolve_credential(&ai_cfg) {
-            self.workspace.show_toast(LogLevel::Warning, err.to_string());
+            self.show_toast(LogLevel::Warning, err.to_string(), cx);
             return;
         }
 
@@ -621,17 +704,18 @@ impl LovelyCompareShell {
                             let merged = advice.merged_code.clone();
                             mv.update(cx, |v, cx| v.apply_ai_suggestion(conflict_id, merged, cx));
                         }
-                        shell.workspace.show_toast(
+                        shell.show_toast(
                             LogLevel::Success,
                             format!(
                                 "{} (#{conflict_id}): {}",
                                 i18n.pick("AI 已生成合并建议", "AI merge suggestion ready"),
                                 advice.explanation
                             ),
+                            cx,
                         );
                     }
                     Err(err) => {
-                        shell.workspace.show_toast(LogLevel::Error, err.to_string());
+                        shell.show_toast(LogLevel::Error, err.to_string(), cx);
                     }
                 }
                 cx.notify();
@@ -670,7 +754,7 @@ impl LovelyCompareShell {
                 explicit_kind,
             } => match self.workspace.open_quick_compare(&left, &right, explicit_kind) {
                 Ok(_) => self.ensure_view_entity_for_active_tab(window, cx),
-                Err(err) => self.workspace.show_toast(LogLevel::Warning, err),
+                Err(err) => self.show_toast(LogLevel::Warning, err, cx),
             },
             ShellCommand::OpenSavedSession(id) => {
                 if let Some(saved) = self
@@ -687,9 +771,10 @@ impl LovelyCompareShell {
             }
             ShellCommand::DeleteSavedSession(id) => {
                 self.workspace.delete_saved_session(id);
-                self.workspace.show_toast(
+                self.show_toast(
                     LogLevel::Info,
                     i18n.pick("已删除已保存会话", "Saved session deleted"),
+                    cx,
                 );
             }
             ShellCommand::OpenRecent(id) => {
@@ -714,11 +799,12 @@ impl LovelyCompareShell {
                 }
             }
             ShellCommand::SaveActiveSession => match self.workspace.save_active_session() {
-                Ok(saved) => self.workspace.show_toast(
+                Ok(saved) => self.show_toast(
                     LogLevel::Success,
                     format!("{}: {}", i18n.t("session.save_session"), saved.name),
+                    cx,
                 ),
-                Err(err) => self.workspace.show_toast(LogLevel::Warning, err),
+                Err(err) => self.show_toast(LogLevel::Warning, err, cx),
             },
             ShellCommand::SelectTab(ix) => {
                 self.workspace.select_tab_index(ix);
@@ -818,7 +904,12 @@ impl LovelyCompareShell {
                 self.handle_compare_clipboard(window, cx);
             }
             ShellCommand::HandleExternalDrop(paths) => {
-                self.handle_external_drop(&paths, window, cx);
+                self.clear_external_drag();
+                self.handle_external_drop_fallback(&paths, window, cx);
+            }
+            ShellCommand::DropPathsOnSide { side, paths } => {
+                self.clear_external_drag();
+                self.handle_external_drop_side(side, &paths, window, cx);
             }
             ShellCommand::PopulateHomePath { is_left, path } => {
                 if is_left {
@@ -839,7 +930,7 @@ impl LovelyCompareShell {
             ShellCommand::PreviewAiPayload => {
                 self.workspace.bottom_dock_open = true;
                 self.workspace.bottom_dock_tab = BottomDockTab::AiAssistant;
-                self.build_local_ai_preview();
+                self.build_local_ai_preview(cx);
             }
             ShellCommand::ClearAiPanel => {
                 let ai = &mut self.workspace.active_tab_mut().ai;
@@ -869,8 +960,7 @@ impl LovelyCompareShell {
         }
 
         if self.workspace.clipboard_history.is_empty() {
-            self.workspace
-                .show_toast(LogLevel::Warning, i18n.t("clipboard.empty"));
+            self.show_toast(LogLevel::Warning, i18n.t("clipboard.empty"), cx);
             return;
         }
 
@@ -911,15 +1001,12 @@ impl LovelyCompareShell {
                 view.load_inline_texts(left_text, right_text, left_label, right_label, window, cx);
             });
         }
-        self.workspace.show_toast(toast_level, toast_msg);
+        self.show_toast(toast_level, toast_msg, cx);
     }
 
-    /// Handle OS file/folder drops onto the window (`ExternalPaths`):
-    /// - 1 dropped path: populates Home Quick Compare left/right when on Home, or opens an
-    ///   auto-detected single-side session tab.
-    /// - 2+ dropped paths: immediately launches the auto-detected comparison tab via
-    ///   `SessionKind::infer_from_uris` and displays a crisp status toast.
-    fn handle_external_drop(
+    /// Fallback drop handler when external files are dropped on non-canvas window chrome
+    /// (title bar, left dock, status bar) outside the split L/R zones.
+    fn handle_external_drop_fallback(
         &mut self,
         paths: &[PathBuf],
         window: &mut Window,
@@ -928,93 +1015,147 @@ impl LovelyCompareShell {
         if paths.is_empty() {
             return;
         }
-        let i18n = self.i18n();
-        if paths.len() == 1 {
-            let path = &paths[0];
-            let display = path.to_string_lossy().into_owned();
-            if self.workspace.active_tab().kind == TabKind::Home {
-                let left_empty = self.home_inputs.left.read(cx).value().trim().is_empty();
-                let right_empty = self.home_inputs.right.read(cx).value().trim().is_empty();
-                let side_label = if left_empty {
-                    self.home_inputs
-                        .left
-                        .update(cx, |s, cx| s.set_value(display.clone(), window, cx));
-                    i18n.pick("左侧", "Left")
-                } else if right_empty {
-                    self.home_inputs
-                        .right
-                        .update(cx, |s, cx| s.set_value(display.clone(), window, cx));
-                    i18n.pick("右侧", "Right")
-                } else {
-                    self.home_inputs
-                        .left
-                        .update(cx, |s, cx| s.set_value(display.clone(), window, cx));
-                    self.home_inputs
-                        .right
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    i18n.pick("左侧", "Left")
-                };
-                let short_name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or(display);
-                self.workspace.show_toast(
+        let side = smart_fallback_drop_side(
+            self.workspace.active_tab().kind,
+            self.home_inputs.left.read(cx).value().as_ref(),
+            self.home_inputs.right.read(cx).value().as_ref(),
+            self.workspace.active_tab().profile.left.is_some(),
+            self.workspace.active_tab().profile.right.is_some(),
+        );
+        self.handle_external_drop_side(side, paths, window, cx);
+    }
+
+    /// Route OS file/folder drops targeted at a specific comparison side (`DropSide::Left` or
+    /// `DropSide::Right`):
+    /// - Home + 1 path: sets L or R input; auto-launches comparison if the opposite side is filled,
+    ///   otherwise shows a concise basename toast prompting for the other side.
+    /// - Active view + 1 path: updates that exact side in place (`set_side_path`) and reloads.
+    /// - 2+ paths: loads both L & R in place if active tab matches inferred `SessionKind`,
+    ///   otherwise launches a new auto-detected comparison tab cleanly.
+    fn handle_external_drop_side(
+        &mut self,
+        side: DropSide,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.workspace.locale();
+        let active_kind = self.workspace.active_tab().kind;
+        let home_left = self.home_inputs.left.read(cx).value().to_string();
+        let home_right = self.home_inputs.right.read(cx).value().to_string();
+
+        match plan_external_drop(active_kind, &home_left, &home_right, side, paths) {
+            ExternalDropAction::Noop => {}
+            ExternalDropAction::PopulateHomeSingle { side, path } => {
+                let display = path.to_string_lossy().into_owned();
+                match side {
+                    DropSide::Left => {
+                        self.home_inputs
+                            .left
+                            .update(cx, |s, cx| s.set_value(display, window, cx));
+                    }
+                    DropSide::Right => {
+                        self.home_inputs
+                            .right
+                            .update(cx, |s, cx| s.set_value(display, window, cx));
+                    }
+                }
+                self.show_toast(
                     LogLevel::Info,
-                    format!("{} ({side_label}): {short_name}", i18n.t("drop.single_loaded")),
+                    format_home_single_drop_toast(locale, side, &path),
+                    cx,
                 );
-            } else {
-                let left_uri = VfsUri::from_local_path(path);
-                let inferred = SessionKind::infer_from_uris(&left_uri, None);
+            }
+            ExternalDropAction::LaunchHomePair { left, right } => {
+                match side {
+                    DropSide::Left => {
+                        self.home_inputs
+                            .left
+                            .update(cx, |s, cx| s.set_value(left.clone(), window, cx));
+                    }
+                    DropSide::Right => {
+                        self.home_inputs
+                            .right
+                            .update(cx, |s, cx| s.set_value(right.clone(), window, cx));
+                    }
+                }
+                match self.workspace.open_quick_compare(&left, &right, None) {
+                    Ok(_) => {
+                        self.ensure_view_entity_for_active_tab(window, cx);
+                        let inferred = self.workspace.active_tab().profile.kind;
+                        self.show_toast(
+                            LogLevel::Success,
+                            format_pair_drop_toast(
+                                locale,
+                                false,
+                                inferred,
+                                Path::new(&left),
+                                Path::new(&right),
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.show_toast(LogLevel::Warning, err, cx);
+                    }
+                }
+            }
+            ExternalDropAction::UpdateActiveViewSide { side, path } => {
+                let tab_uuid = self.workspace.active_tab().uuid;
+                let uri = VfsUri::from_local_path(&path);
+                self.workspace.update_active_tab_side(side, uri);
+                if let Some(view) = self.view_entities.get(&tab_uuid).cloned() {
+                    view.set_side_path(side.is_right(), path.clone(), window, cx);
+                }
+                self.show_toast(
+                    LogLevel::Success,
+                    format_active_view_side_drop_toast(locale, side, &path),
+                    cx,
+                );
+            }
+            ExternalDropAction::UpdateActiveViewBoth {
+                inferred,
+                left,
+                right,
+            } => {
+                let tab_uuid = self.workspace.active_tab().uuid;
+                let left_uri = VfsUri::from_local_path(&left);
+                let right_uri = VfsUri::from_local_path(&right);
+                self.workspace
+                    .update_active_tab_both_sides(left_uri, right_uri);
+                if let Some(view) = self.view_entities.get(&tab_uuid).cloned() {
+                    view.set_both_paths(left.clone(), right.clone(), window, cx);
+                }
+                self.show_toast(
+                    LogLevel::Success,
+                    format_pair_drop_toast(locale, true, inferred, &left, &right),
+                    cx,
+                );
+            }
+            ExternalDropAction::OpenNewPairTab {
+                inferred,
+                left,
+                right,
+            } => {
+                let left_uri = VfsUri::from_local_path(&left);
+                let right_uri = VfsUri::from_local_path(&right);
                 let profile = SessionProfile {
                     kind: inferred,
-                    left: Some(left_uri.clone()),
+                    left: Some(left_uri),
+                    right: Some(right_uri),
                     rules: self.workspace.config.default_rules.clone(),
                     sync: self.workspace.config.default_sync.clone(),
                     ..SessionProfile::default()
                 };
                 self.workspace.open_profile(None, profile);
                 self.ensure_view_entity_for_active_tab(window, cx);
-                self.workspace.show_toast(
+                self.show_toast(
                     LogLevel::Success,
-                    format!(
-                        "{}: {} ({})",
-                        i18n.t("drop.pair_launched"),
-                        i18n.t(inferred.label_key()),
-                        left_uri.display_short()
-                    ),
+                    format_pair_drop_toast(locale, false, inferred, &left, &right),
+                    cx,
                 );
             }
-            cx.notify();
-            return;
         }
-
-        let left_uri = VfsUri::from_local_path(&paths[0]);
-        let right_uri = VfsUri::from_local_path(&paths[1]);
-        let inferred = SessionKind::infer_from_uris(&left_uri, Some(&right_uri));
-        let profile = SessionProfile {
-            kind: inferred,
-            left: Some(left_uri.clone()),
-            right: Some(right_uri.clone()),
-            rules: self.workspace.config.default_rules.clone(),
-            sync: self.workspace.config.default_sync.clone(),
-            ..SessionProfile::default()
-        };
-        self.workspace.open_profile(None, profile);
-        self.ensure_view_entity_for_active_tab(window, cx);
-        let left_name = left_uri
-            .file_name()
-            .unwrap_or_else(|| left_uri.display_short());
-        let right_name = right_uri
-            .file_name()
-            .unwrap_or_else(|| right_uri.display_short());
-        self.workspace.show_toast(
-            LogLevel::Success,
-            format!(
-                "{} [{}]: {left_name} <-> {right_name}",
-                i18n.t("drop.pair_launched"),
-                i18n.t(inferred.label_key()),
-            ),
-        );
         cx.notify();
     }
 
@@ -1043,13 +1184,13 @@ impl LovelyCompareShell {
 
     /// Build a strictly local-only redacted payload preview (`AiClient::preview_diff_summary`).
     /// Never opens a network socket.
-    fn build_local_ai_preview(&mut self) {
+    fn build_local_ai_preview(&mut self, cx: &mut Context<Self>) {
         let i18n = self.i18n();
         let req = match self.build_active_ai_request() {
             Ok(req) => req,
             Err(msg) => {
                 self.workspace.active_tab_mut().ai.error = Some(msg.clone());
-                self.workspace.show_toast(LogLevel::Warning, msg);
+                self.show_toast(LogLevel::Warning, msg, cx);
                 return;
             }
         };
@@ -1074,7 +1215,7 @@ impl LovelyCompareShell {
             Err(err) => {
                 let msg = err.to_string();
                 self.workspace.active_tab_mut().ai.error = Some(msg.clone());
-                self.workspace.show_toast(LogLevel::Warning, msg);
+                self.show_toast(LogLevel::Warning, msg, cx);
             }
         }
     }
@@ -1087,7 +1228,7 @@ impl LovelyCompareShell {
             Ok(req) => req,
             Err(msg) => {
                 self.workspace.active_tab_mut().ai.error = Some(msg.clone());
-                self.workspace.show_toast(LogLevel::Warning, msg);
+                self.show_toast(LogLevel::Warning, msg, cx);
                 return;
             }
         };
@@ -1096,7 +1237,7 @@ impl LovelyCompareShell {
         if let Err(err) = resolve_credential(&ai_cfg) {
             let msg = err.to_string();
             self.workspace.active_tab_mut().ai.error = Some(msg.clone());
-            self.workspace.show_toast(LogLevel::Warning, msg);
+            self.show_toast(LogLevel::Warning, msg, cx);
             return;
         }
 
@@ -1149,7 +1290,7 @@ impl LovelyCompareShell {
                         Err(err) => {
                             let msg = err.to_string();
                             tab.ai.error = Some(msg.clone());
-                            shell.workspace.show_toast(LogLevel::Error, msg);
+                            shell.show_toast(LogLevel::Error, msg, cx);
                         }
                     }
                 }
@@ -1257,13 +1398,14 @@ impl LovelyCompareShell {
                 match self.workspace.persist_config() {
                     Ok(()) => {
                         self.settings_dialog.close();
-                        self.workspace.show_toast(
+                        self.show_toast(
                             LogLevel::Success,
                             i18n.pick("设置已保存到配置文件", "Settings saved"),
+                            cx,
                         );
                     }
                     Err(err) => {
-                        self.workspace.show_toast(LogLevel::Error, err);
+                        self.show_toast(LogLevel::Error, err, cx);
                     }
                 }
                 self.focus_handle.focus(window, cx);
@@ -2476,6 +2618,249 @@ impl LovelyCompareShell {
             )
     }
 
+    fn render_split_drop_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let i18n = self.i18n();
+        let drag_count = self.external_drag_paths.len();
+        let is_pair_drag = drag_count >= 2;
+        let dragged_label = if drag_count == 1 {
+            concise_path_name(&self.external_drag_paths[0])
+        } else if drag_count >= 2 {
+            format!(
+                "{} <-> {}",
+                concise_path_name(&self.external_drag_paths[0]),
+                concise_path_name(&self.external_drag_paths[1])
+            )
+        } else {
+            String::new()
+        };
+
+        let active_is_home = self.workspace.active_tab().kind == TabKind::Home;
+        let left_sub = if is_pair_drag {
+            format!(
+                "{} ({drag_count} {})",
+                i18n.pick("释放即自动双侧对比", "Drop to auto-compare both sides"),
+                i18n.pick("项", "items"),
+            )
+        } else if active_is_home {
+            i18n.pick("填入首页左侧 (L) 路径", "Populate Home Left (L) slot")
+                .to_string()
+        } else {
+            i18n.pick("就地更新当前视图左侧 (L) 并重新对比", "Update active view Left (L) in place")
+                .to_string()
+        };
+        let right_sub = if is_pair_drag {
+            format!(
+                "{} ({drag_count} {})",
+                i18n.pick("释放即自动双侧对比", "Drop to auto-compare both sides"),
+                i18n.pick("项", "items"),
+            )
+        } else if active_is_home {
+            i18n.pick("填入首页右侧 (R) 路径", "Populate Home Right (R) slot")
+                .to_string()
+        } else {
+            i18n.pick("就地更新当前视图右侧 (R) 并重新对比", "Update active view Right (R) in place")
+                .to_string()
+        };
+
+        let left_drag_bg = c.del_bg;
+        let left_drag_border = c.del_gutter;
+        let right_drag_bg = c.add_bg;
+        let right_drag_border = c.add_gutter;
+        let card_bg = c.surface_elevated;
+        let zone_idle_bg = c.surface_panel.opacity(0.92);
+
+        h_flex()
+            .id("split-drop-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .p(px(16.))
+            .gap(px(14.))
+            .bg(c.modal_scrim())
+            // Left Zone (L · 左侧)
+            .child(
+                v_flex()
+                    .id("split-drop-zone-left")
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .rounded(px(10.))
+                    .bg(zone_idle_bg)
+                    .border_2()
+                    .border_color(c.border_strong)
+                    .items_center()
+                    .justify_center()
+                    .p(px(20.))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.bg(left_drag_bg).border_2().border_color(left_drag_border)
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        cx.stop_propagation();
+                        this.clear_external_drag();
+                        this.handle_external_drop_side(DropSide::Left, paths.paths(), window, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .max_w(px(340.))
+                            .px(px(20.))
+                            .py(px(16.))
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(c.del_gutter)
+                            .shadow_md()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(status_dot(c.del_gutter))
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(c.del_bg)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(c.del_fg)
+                                            .child("L"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_secondary)
+                                            .child(i18n.pick("左侧", "Left")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child(i18n.pick("L · 拖放至左侧", "L · Drop into Left")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_secondary)
+                                    .child(left_sub),
+                            )
+                            .when(!dragged_label.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .max_w(px(280.))
+                                        .truncate()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(4.))
+                                        .bg(c.surface_panel)
+                                        .border_1()
+                                        .border_color(c.border_default)
+                                        .text_xs()
+                                        .text_color(c.text_muted)
+                                        .child(dragged_label.clone()),
+                                )
+                            }),
+                    ),
+            )
+            // Right Zone (R · 右侧)
+            .child(
+                v_flex()
+                    .id("split-drop-zone-right")
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .rounded(px(10.))
+                    .bg(zone_idle_bg)
+                    .border_2()
+                    .border_color(c.border_strong)
+                    .items_center()
+                    .justify_center()
+                    .p(px(20.))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style
+                            .bg(right_drag_bg)
+                            .border_2()
+                            .border_color(right_drag_border)
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        cx.stop_propagation();
+                        this.clear_external_drag();
+                        this.handle_external_drop_side(DropSide::Right, paths.paths(), window, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .max_w(px(340.))
+                            .px(px(20.))
+                            .py(px(16.))
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(c.add_gutter)
+                            .shadow_md()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(status_dot(c.add_gutter))
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(c.add_bg)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(c.add_fg)
+                                            .child("R"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_secondary)
+                                            .child(i18n.pick("右侧", "Right")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text_primary)
+                                    .child(i18n.pick("R · 拖放至右侧", "R · Drop into Right")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_secondary)
+                                    .child(right_sub),
+                            )
+                            .when(!dragged_label.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .max_w(px(280.))
+                                        .truncate()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(4.))
+                                        .bg(c.surface_panel)
+                                        .border_1()
+                                        .border_color(c.border_default)
+                                        .text_xs()
+                                        .text_color(c.text_muted)
+                                        .child(dragged_label),
+                                )
+                            }),
+                    ),
+            )
+    }
+
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let toast = self.workspace.toast.as_ref()?;
         let c = self.colors;
@@ -2491,7 +2876,12 @@ impl LovelyCompareShell {
                 .absolute()
                 .right(px(16.))
                 .bottom(px(36.))
-                .max_w(px(420.))
+                .occlude()
+                .min_w(px(240.))
+                .max_w(px(440.))
+                .w_auto()
+                .overflow_hidden()
+                .shadow_md()
                 .px(px(12.))
                 .py(px(8.))
                 .gap(px(8.))
@@ -2500,22 +2890,27 @@ impl LovelyCompareShell {
                 .border_1()
                 .border_color(c.border_strong)
                 .items_center()
-                .child(status_dot(dot))
+                .child(div().flex_shrink_0().child(status_dot(dot)))
                 .child(
                     div()
-                        .flex_1()
+                        .flex_auto()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .truncate()
                         .text_xs()
                         .text_color(c.text_primary)
                         .child(toast.text.clone()),
                 )
                 .child(
-                    Button::new("toast-dismiss")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::X)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dispatch_command(ShellCommand::DismissToast, window, cx);
-                        })),
+                    div().flex_shrink_0().child(
+                        Button::new("toast-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dispatch_command(ShellCommand::DismissToast, window, cx);
+                            })),
+                    ),
                 )
                 .into_any_element(),
         )
@@ -2595,6 +2990,11 @@ impl Focusable for LovelyCompareShell {
 
 impl Render for LovelyCompareShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.external_drag_active && !cx.has_active_drag() {
+            self.clear_external_drag();
+        }
+        let show_split_drop_overlay = self.external_drag_active && cx.has_active_drag();
+
         let c = self.colors;
         let i18n = self.i18n();
         let active_tab = self.workspace.active_tab();
@@ -2629,11 +3029,26 @@ impl Render for LovelyCompareShell {
             .text_color(c.text_primary)
             .key_context(key_ctx)
             .track_focus(&self.focus_handle)
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border_2().border_color(c.accent)
-            })
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let dragged = event.drag(cx).paths();
+                    if !this.external_drag_active || this.external_drag_paths.as_slice() != dragged
+                    {
+                        this.external_drag_active = true;
+                        this.external_drag_paths = dragged.to_vec();
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                if this.external_drag_active {
+                    this.clear_external_drag();
+                    cx.notify();
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.handle_external_drop(paths.paths(), window, cx);
+                this.clear_external_drag();
+                this.handle_external_drop_fallback(paths.paths(), window, cx);
             }))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
@@ -2722,11 +3137,15 @@ impl Render for LovelyCompareShell {
                             .overflow_hidden()
                             .child(
                                 div()
+                                    .relative()
                                     .flex_1()
                                     .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .child(active_canvas),
+                                    .child(active_canvas)
+                                    .when(show_split_drop_overlay, |canvas| {
+                                        canvas.child(self.render_split_drop_overlay(cx))
+                                    }),
                             )
                             .when(self.workspace.bottom_dock_open, |col| {
                                 col.child(self.render_bottom_dock(cx))
@@ -2762,6 +3181,32 @@ impl Render for LovelyCompareShell {
                     cx,
                 ))
             })
+    }
+}
+
+/// Determine the default target side when external paths are dropped on non-canvas window chrome
+/// (titlebar, left dock, or status bar) outside the split L / R drop zones.
+pub fn smart_fallback_drop_side(
+    active_tab_kind: TabKind,
+    home_left: &str,
+    home_right: &str,
+    active_has_left: bool,
+    active_has_right: bool,
+) -> DropSide {
+    if active_tab_kind == TabKind::Home {
+        if home_left.trim().is_empty() {
+            DropSide::Left
+        } else if home_right.trim().is_empty() {
+            DropSide::Right
+        } else {
+            DropSide::Left
+        }
+    } else if !active_has_left {
+        DropSide::Left
+    } else if !active_has_right {
+        DropSide::Right
+    } else {
+        DropSide::Left
     }
 }
 
@@ -2819,8 +3264,38 @@ pub fn parse_initial_locale(raw: &str) -> Option<Locale> {
 mod tests {
     use lc_core::{Locale, ThemeId};
 
-    use super::{parse_initial_locale, parse_initial_tab, parse_initial_theme};
-    use crate::state::TabKind;
+    use super::{
+        parse_initial_locale, parse_initial_tab, parse_initial_theme, smart_fallback_drop_side,
+    };
+    use crate::state::{DropSide, TabKind};
+
+    #[test]
+    fn smart_fallback_drop_side_fills_empty_slots_before_replacing_left() {
+        assert_eq!(
+            smart_fallback_drop_side(TabKind::Home, "", "", false, false),
+            DropSide::Left
+        );
+        assert_eq!(
+            smart_fallback_drop_side(TabKind::Home, "E:/a.rs", "", false, false),
+            DropSide::Right
+        );
+        assert_eq!(
+            smart_fallback_drop_side(TabKind::Home, "E:/a.rs", "E:/b.rs", false, false),
+            DropSide::Left
+        );
+        assert_eq!(
+            smart_fallback_drop_side(TabKind::TextCompare, "", "", false, false),
+            DropSide::Left
+        );
+        assert_eq!(
+            smart_fallback_drop_side(TabKind::TextCompare, "", "", true, false),
+            DropSide::Right
+        );
+        assert_eq!(
+            smart_fallback_drop_side(TabKind::TextCompare, "", "", true, true),
+            DropSide::Left
+        );
+    }
 
     #[test]
     fn startup_env_parsers_cover_all_tabs_themes_and_locales() {

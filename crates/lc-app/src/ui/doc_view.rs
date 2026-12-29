@@ -253,6 +253,53 @@ impl DocView {
         cx.notify();
     }
 
+    /// Update either the Left (`is_right = false`) or Right (`is_right = true`) document path in
+    /// place and reload/re-compare when both sides are populated.
+    pub fn set_side_path(
+        &mut self,
+        is_right: bool,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display = path.to_string_lossy().into_owned();
+        if is_right {
+            self.profile.right = Some(VfsUri::from_local_path(&path));
+            self.right_path_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+        } else {
+            self.profile.left = Some(VfsUri::from_local_path(&path));
+            self.left_path_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+        }
+        let both_ready = !self.left_path_input.read(cx).value().trim().is_empty()
+            && !self.right_path_input.read(cx).value().trim().is_empty();
+        if both_ready {
+            self.load_from_inputs(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Replace both Left and Right document paths in place and reload once.
+    pub fn set_both_paths(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let l_display = left.to_string_lossy().into_owned();
+        let r_display = right.to_string_lossy().into_owned();
+        self.profile.left = Some(VfsUri::from_local_path(&left));
+        self.profile.right = Some(VfsUri::from_local_path(&right));
+        self.left_path_input
+            .update(cx, |s, cx| s.set_value(l_display, window, cx));
+        self.right_path_input
+            .update(cx, |s, cx| s.set_value(r_display, window, cx));
+        self.load_from_inputs(cx);
+    }
+
     // ========================================================================
     // Loading, File Picker, Swap, Demo, Export & Plagiarism Handoff
     // ========================================================================

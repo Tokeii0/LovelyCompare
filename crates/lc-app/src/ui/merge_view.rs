@@ -11,6 +11,7 @@
 //!   `Textarea`, and unresolved-conflict guard before saving (`git mergetool` ready).
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -221,6 +222,50 @@ impl MergeView {
     pub fn sync_runtime(&mut self, rt: ViewRuntimeContext, cx: &mut Context<Self>) {
         self.rt = rt;
         cx.notify();
+    }
+
+    /// Update either the Left (`is_right = false`) or Right (`is_right = true`) merge path in place
+    /// and re-run 3-way merge immediately.
+    pub fn set_side_path(
+        &mut self,
+        is_right: bool,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let uri = VfsUri::from_local_path(&path);
+        let display = uri.to_string();
+        if is_right {
+            self.profile.right = Some(uri);
+            self.right_path_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+        } else {
+            self.profile.left = Some(uri);
+            self.left_path_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+        }
+        self.load_from_inputs(window, cx);
+    }
+
+    /// Replace both Left and Right merge paths in place and re-run 3-way merge once.
+    pub fn set_both_paths(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left_uri = VfsUri::from_local_path(&left);
+        let right_uri = VfsUri::from_local_path(&right);
+        let left_display = left_uri.to_string();
+        let right_display = right_uri.to_string();
+        self.profile.left = Some(left_uri);
+        self.profile.right = Some(right_uri);
+        self.left_path_input
+            .update(cx, |s, cx| s.set_value(left_display, window, cx));
+        self.right_path_input
+            .update(cx, |s, cx| s.set_value(right_display, window, cx));
+        self.load_from_inputs(window, cx);
     }
 
     /// Receive a manual AI conflict resolution suggestion from the shell and apply it cleanly.

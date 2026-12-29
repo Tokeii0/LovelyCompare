@@ -4,7 +4,7 @@
 //! `FocusedLineDetail`) so Wave 3B comparison views plug straight into the shell without
 //! rewriting chrome, tabs, docks, palette, or settings.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::Local;
 use gpui_kit::assets::IconName;
@@ -371,6 +371,242 @@ impl SessionTab {
     }
 }
 
+/// Target comparison side for split `L` / `R` drag-and-drop routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DropSide {
+    Left,
+    Right,
+}
+
+impl DropSide {
+    #[inline]
+    pub const fn is_right(self) -> bool {
+        matches!(self, Self::Right)
+    }
+
+    #[inline]
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::Left => "L",
+            Self::Right => "R",
+        }
+    }
+
+    #[inline]
+    pub const fn label(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Left, Locale::ZhCn) => "左侧",
+            (Self::Left, Locale::EnUs) => "Left",
+            (Self::Right, Locale::ZhCn) => "右侧",
+            (Self::Right, Locale::EnUs) => "Right",
+        }
+    }
+
+    #[inline]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// Format a dropped local path concisely for toast notifications using its filename basename
+/// (falling back to the raw string only for root paths like `E:\` or `/`).
+pub fn concise_path_name(path: &Path) -> String {
+    if let Some(name) = path.file_name().map(|n| n.to_string_lossy()) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if let Some(last) = trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
+        last.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+/// Format a [`VfsUri`] concisely for toast notifications using its filename basename when present.
+pub fn concise_uri_name(uri: &VfsUri) -> String {
+    uri.file_name()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uri.display_short())
+}
+
+/// Check whether an active comparison tab can accept a 2-file drop in place for `inferred`.
+pub fn active_tab_matches_inferred_kind(active: TabKind, inferred: SessionKind) -> bool {
+    if active == TabKind::Home {
+        return false;
+    }
+    let active_sk = active.to_session_kind();
+    active_sk == inferred
+        || (active == TabKind::FolderSync && inferred == SessionKind::FolderCompare)
+}
+
+/// Pure routing decision for external OS file drops onto a specific `DropSide`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalDropAction {
+    Noop,
+    /// Populate one side of Home Quick Compare without launching yet (opposite side is empty).
+    PopulateHomeSingle { side: DropSide, path: PathBuf },
+    /// Populate one side of Home Quick Compare and immediately launch auto-detected comparison
+    /// because the opposite side is already filled.
+    LaunchHomePair { left: String, right: String },
+    /// Update one side (`L` or `R`) of the active comparison view in place.
+    UpdateActiveViewSide { side: DropSide, path: PathBuf },
+    /// Load both `L` and `R` into the active comparison view in place (matching `SessionKind`).
+    UpdateActiveViewBoth {
+        inferred: SessionKind,
+        left: PathBuf,
+        right: PathBuf,
+    },
+    /// Open a new auto-detected comparison tab with `left` and `right`.
+    OpenNewPairTab {
+        inferred: SessionKind,
+        left: PathBuf,
+        right: PathBuf,
+    },
+}
+
+/// Compute the deterministic routing plan for dropping `paths` onto `side`.
+pub fn plan_external_drop(
+    active_tab_kind: TabKind,
+    home_left: &str,
+    home_right: &str,
+    side: DropSide,
+    paths: &[PathBuf],
+) -> ExternalDropAction {
+    if paths.is_empty() {
+        return ExternalDropAction::Noop;
+    }
+
+    if paths.len() >= 2 {
+        let left = paths[0].clone();
+        let right = paths[1].clone();
+        let left_uri = VfsUri::from_local_path(&left);
+        let right_uri = VfsUri::from_local_path(&right);
+        let inferred = SessionKind::infer_from_uris(&left_uri, Some(&right_uri));
+        if active_tab_matches_inferred_kind(active_tab_kind, inferred) {
+            return ExternalDropAction::UpdateActiveViewBoth {
+                inferred,
+                left,
+                right,
+            };
+        }
+        return ExternalDropAction::OpenNewPairTab {
+            inferred,
+            left,
+            right,
+        };
+    }
+
+    let single = paths[0].clone();
+    if active_tab_kind == TabKind::Home {
+        let display = single.to_string_lossy().into_owned();
+        let left_trim = home_left.trim();
+        let right_trim = home_right.trim();
+        match side {
+            DropSide::Left => {
+                if !right_trim.is_empty() {
+                    ExternalDropAction::LaunchHomePair {
+                        left: display,
+                        right: right_trim.to_string(),
+                    }
+                } else {
+                    ExternalDropAction::PopulateHomeSingle { side, path: single }
+                }
+            }
+            DropSide::Right => {
+                if !left_trim.is_empty() {
+                    ExternalDropAction::LaunchHomePair {
+                        left: left_trim.to_string(),
+                        right: display,
+                    }
+                } else {
+                    ExternalDropAction::PopulateHomeSingle { side, path: single }
+                }
+            }
+        }
+    } else {
+        ExternalDropAction::UpdateActiveViewSide { side, path: single }
+    }
+}
+
+/// Format a concise user-facing toast for single-side Home drop.
+pub fn format_home_single_drop_toast(locale: Locale, side: DropSide, path: &Path) -> String {
+    let name = concise_path_name(path);
+    match (side, locale) {
+        (DropSide::Left, Locale::ZhCn) => format!("已填入左侧 (L): {name}，请再拖入右侧 (R)"),
+        (DropSide::Left, Locale::EnUs) => {
+            format!("Loaded into Left (L): {name} — drop Right (R) to compare")
+        }
+        (DropSide::Right, Locale::ZhCn) => format!("已填入右侧 (R): {name}，请再拖入左侧 (L)"),
+        (DropSide::Right, Locale::EnUs) => {
+            format!("Loaded into Right (R): {name} — drop Left (L) to compare")
+        }
+    }
+}
+
+/// Format a concise user-facing toast for in-place active-view single-side drop.
+pub fn format_active_view_side_drop_toast(locale: Locale, side: DropSide, path: &Path) -> String {
+    let name = concise_path_name(path);
+    match (side, locale) {
+        (DropSide::Left, Locale::ZhCn) => format!("已更新左侧 (L): {name}"),
+        (DropSide::Left, Locale::EnUs) => format!("Updated Left (L): {name}"),
+        (DropSide::Right, Locale::ZhCn) => format!("已更新右侧 (R): {name}"),
+        (DropSide::Right, Locale::EnUs) => format!("Updated Right (R): {name}"),
+    }
+}
+
+/// Format a concise user-facing toast for 2-file pair drops (in-place or new tab).
+pub fn format_pair_drop_toast(
+    locale: Locale,
+    in_place: bool,
+    inferred: SessionKind,
+    left: &Path,
+    right: &Path,
+) -> String {
+    let left_name = concise_path_name(left);
+    let right_name = concise_path_name(right);
+    if in_place {
+        match locale {
+            Locale::ZhCn => format!("已更新双侧对比: {left_name} <-> {right_name}"),
+            Locale::EnUs => format!("Updated both sides: {left_name} <-> {right_name}"),
+        }
+    } else {
+        let mode_label = lc_core::tr(locale, inferred.label_key());
+        match locale {
+            Locale::ZhCn => format!("已打开 [{mode_label}]: {left_name} <-> {right_name}"),
+            Locale::EnUs => format!("Opened [{mode_label}]: {left_name} <-> {right_name}"),
+        }
+    }
+}
+
+/// Returns true when a view path input currently displays a built-in demo/sample placeholder
+/// (such as `"build_v1.elf (sample)"` or `"demo_reference_master.wav (demo)"`) rather than a
+/// real user path.
+pub fn is_demo_placeholder_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.ends_with("(sample)") || trimmed.ends_with("(demo)")
+}
+
+/// Pure helper capturing the `set_side_path` transition for dual-side views that pre-populate
+/// demo/sample placeholders: updating one side clears any demo placeholder on the opposite side
+/// and returns `(cleared_opposite, ready_to_auto_load)`.
+pub fn plan_side_path_update(opposite_current_value: &str) -> (bool, bool) {
+    let opposite_trim = opposite_current_value.trim();
+    if opposite_trim.is_empty() {
+        (false, false)
+    } else if is_demo_placeholder_path(opposite_trim) {
+        (true, false)
+    } else {
+        (false, true)
+    }
+}
+
 /// Commands dispatched by the Command Palette, toolbar, menus, and Wave 3B views.
 #[derive(Debug, Clone)]
 pub enum ShellCommand {
@@ -414,6 +650,10 @@ pub enum ShellCommand {
     OpenGitQuickCompare,
     CompareClipboard,
     HandleExternalDrop(Vec<PathBuf>),
+    DropPathsOnSide {
+        side: DropSide,
+        paths: Vec<PathBuf>,
+    },
     PopulateHomePath {
         is_left: bool,
         path: String,
@@ -795,12 +1035,54 @@ impl WorkspaceState {
         }
     }
 
-    pub fn show_toast(&mut self, level: LogLevel, text: impl Into<String>) {
+    pub fn show_toast(&mut self, level: LogLevel, text: impl Into<String>) -> u64 {
         let text = text.into();
         let id = self.next_toast_seq;
         self.next_toast_seq += 1;
         self.push_log(level, text.clone());
         self.toast = Some(ToastMessage { id, level, text });
+        id
+    }
+
+    /// Update one side (`L` or `R`) of the active non-Home tab's profile and derived tab title.
+    pub fn update_active_tab_side(&mut self, side: DropSide, uri: VfsUri) {
+        let locale = self.config.locale;
+        let profile_snapshot = {
+            let tab = self.active_tab_mut();
+            if tab.kind == TabKind::Home {
+                return;
+            }
+            match side {
+                DropSide::Left => tab.profile.left = Some(uri),
+                DropSide::Right => tab.profile.right = Some(uri),
+            }
+            tab.title = derive_tab_title(tab.kind, &tab.profile, locale);
+            tab.profile.clone()
+        };
+        if let Some(left) = profile_snapshot.left {
+            self.record_recent(RecentEntry::new(
+                profile_snapshot.kind,
+                left,
+                profile_snapshot.right,
+                profile_snapshot.base,
+            ));
+        }
+    }
+
+    /// Update both sides (`L` and `R`) of the active non-Home tab's profile and derived tab title.
+    pub fn update_active_tab_both_sides(&mut self, left: VfsUri, right: VfsUri) {
+        let locale = self.config.locale;
+        let (kind, base) = {
+            let tab = self.active_tab_mut();
+            if tab.kind == TabKind::Home {
+                return;
+            }
+            tab.profile.left = Some(left.clone());
+            tab.profile.right = Some(right.clone());
+            tab.title = derive_tab_title(tab.kind, &tab.profile, locale);
+            (tab.profile.kind, tab.profile.base.clone())
+        };
+        self.record_recent(RecentEntry::new(kind, left, Some(right), base));
     }
 
     /// Record a non-empty clipboard text snapshot into the rolling 2-item comparison buffer.
@@ -834,7 +1116,7 @@ impl WorkspaceState {
     }
 }
 
-fn derive_tab_title(kind: TabKind, profile: &SessionProfile, locale: Locale) -> String {
+pub fn derive_tab_title(kind: TabKind, profile: &SessionProfile, locale: Locale) -> String {
     match (&profile.left, &profile.right) {
         (Some(l), Some(r)) => {
             let ln = l.file_name().unwrap_or_else(|| l.display_short());
@@ -963,5 +1245,251 @@ mod tests {
             assert!(!lc_core::tr(Locale::ZhCn, kind.label_key()).is_empty());
             assert!(!lc_core::tr(Locale::EnUs, kind.label_key()).is_empty());
         }
+    }
+
+    #[test]
+    fn concise_path_name_extracts_basename_and_handles_roots() {
+        let long_path = PathBuf::from(
+            r"C:\Users\Administrator\Documents\Enterprise\VeryLongFolderName\SubDirectory\audit_report_v2.rs",
+        );
+        assert_eq!(concise_path_name(&long_path), "audit_report_v2.rs");
+
+        let unix_path = PathBuf::from("/var/backups/2026/release_candidate/app_signed.apk");
+        assert_eq!(concise_path_name(&unix_path), "app_signed.apk");
+
+        let root_path = PathBuf::from(r"E:\");
+        assert!(!concise_path_name(&root_path).is_empty());
+    }
+
+    #[test]
+    fn drop_side_routing_home_populates_and_auto_launches_when_opposite_filled() {
+        let left_file = PathBuf::from("E:/very/deep/path/left_v1.rs");
+        let right_file = PathBuf::from("E:/very/deep/path/right_v2.rs");
+
+        assert_eq!(
+            plan_external_drop(TabKind::Home, "", "", DropSide::Left, &[]),
+            ExternalDropAction::Noop
+        );
+
+        assert_eq!(
+            plan_external_drop(
+                TabKind::Home,
+                "",
+                "",
+                DropSide::Left,
+                std::slice::from_ref(&left_file),
+            ),
+            ExternalDropAction::PopulateHomeSingle {
+                side: DropSide::Left,
+                path: left_file.clone(),
+            }
+        );
+
+        assert_eq!(
+            plan_external_drop(
+                TabKind::Home,
+                "",
+                "",
+                DropSide::Right,
+                std::slice::from_ref(&right_file),
+            ),
+            ExternalDropAction::PopulateHomeSingle {
+                side: DropSide::Right,
+                path: right_file.clone(),
+            }
+        );
+
+        // Dropping onto L when R is already filled immediately launches auto-detected pair.
+        assert_eq!(
+            plan_external_drop(
+                TabKind::Home,
+                "",
+                "E:/existing_right.rs",
+                DropSide::Left,
+                std::slice::from_ref(&left_file),
+            ),
+            ExternalDropAction::LaunchHomePair {
+                left: left_file.to_string_lossy().into_owned(),
+                right: "E:/existing_right.rs".into(),
+            }
+        );
+
+        // Dropping onto R when L is already filled immediately launches auto-detected pair.
+        assert_eq!(
+            plan_external_drop(
+                TabKind::Home,
+                "E:/existing_left.rs",
+                "",
+                DropSide::Right,
+                std::slice::from_ref(&right_file),
+            ),
+            ExternalDropAction::LaunchHomePair {
+                left: "E:/existing_left.rs".into(),
+                right: right_file.to_string_lossy().into_owned(),
+            }
+        );
+
+        // Dropping 2+ files on Home opens an auto-detected pair tab directly.
+        assert_eq!(
+            plan_external_drop(
+                TabKind::Home,
+                "",
+                "",
+                DropSide::Left,
+                &[left_file.clone(), right_file.clone()],
+            ),
+            ExternalDropAction::OpenNewPairTab {
+                inferred: SessionKind::TextCompare,
+                left: left_file,
+                right: right_file,
+            }
+        );
+    }
+
+    #[test]
+    fn drop_side_routing_active_views_update_in_place_or_open_mismatched_pairs() {
+        let rs_a = PathBuf::from("E:/src/a.rs");
+        let rs_b = PathBuf::from("E:/src/b.rs");
+        let apk_a = PathBuf::from("E:/builds/v1.apk");
+        let apk_b = PathBuf::from("E:/builds/v2.apk");
+
+        // Single drop onto L or R of any active view always updates in place (zero duplicate tabs).
+        for kind in TabKind::ALL_SESSION_CARDS {
+            assert_eq!(
+                plan_external_drop(kind, "", "", DropSide::Left, std::slice::from_ref(&rs_a)),
+                ExternalDropAction::UpdateActiveViewSide {
+                    side: DropSide::Left,
+                    path: rs_a.clone(),
+                }
+            );
+            assert_eq!(
+                plan_external_drop(kind, "", "", DropSide::Right, std::slice::from_ref(&rs_b)),
+                ExternalDropAction::UpdateActiveViewSide {
+                    side: DropSide::Right,
+                    path: rs_b.clone(),
+                }
+            );
+        }
+
+        // 2-file drop matching active tab kind updates both sides in place.
+        assert_eq!(
+            plan_external_drop(
+                TabKind::TextCompare,
+                "",
+                "",
+                DropSide::Right,
+                &[rs_a.clone(), rs_b.clone()],
+            ),
+            ExternalDropAction::UpdateActiveViewBoth {
+                inferred: SessionKind::TextCompare,
+                left: rs_a,
+                right: rs_b,
+            }
+        );
+
+        // 2-file drop whose inferred SessionKind differs from active tab opens a new tab cleanly.
+        assert_eq!(
+            plan_external_drop(
+                TabKind::TextCompare,
+                "",
+                "",
+                DropSide::Left,
+                &[apk_a.clone(), apk_b.clone()],
+            ),
+            ExternalDropAction::OpenNewPairTab {
+                inferred: SessionKind::ApkCompare,
+                left: apk_a,
+                right: apk_b,
+            }
+        );
+    }
+
+    #[test]
+    fn basename_toast_formatting_never_leaks_long_parent_paths() {
+        let deep_left = PathBuf::from(
+            r"C:\Users\Administrator\Documents\ExtremelyLongDirectoryHierarchy\ProjectAlpha\SubmoduleBeta\left_config.toml",
+        );
+        let deep_right = PathBuf::from(
+            r"C:\Users\Administrator\Documents\ExtremelyLongDirectoryHierarchy\ProjectAlpha\SubmoduleBeta\right_config.toml",
+        );
+
+        let zh_l = format_home_single_drop_toast(Locale::ZhCn, DropSide::Left, &deep_left);
+        assert_eq!(zh_l, "已填入左侧 (L): left_config.toml，请再拖入右侧 (R)");
+        assert!(!zh_l.contains("ExtremelyLongDirectoryHierarchy"));
+
+        let zh_r = format_home_single_drop_toast(Locale::ZhCn, DropSide::Right, &deep_right);
+        assert_eq!(zh_r, "已填入右侧 (R): right_config.toml，请再拖入左侧 (L)");
+
+        let en_side = format_active_view_side_drop_toast(Locale::EnUs, DropSide::Right, &deep_right);
+        assert_eq!(en_side, "Updated Right (R): right_config.toml");
+
+        let zh_pair = format_pair_drop_toast(
+            Locale::ZhCn,
+            true,
+            SessionKind::StructuredCompare,
+            &deep_left,
+            &deep_right,
+        );
+        assert_eq!(zh_pair, "已更新双侧对比: left_config.toml <-> right_config.toml");
+        assert!(!zh_pair.contains("SubmoduleBeta"));
+    }
+
+    #[test]
+    fn workspace_side_updates_modify_profile_title_and_toast_generations() {
+        let mut ws = WorkspaceState::in_memory(AppConfig::default());
+        ws.open_new_session(TabKind::TextCompare);
+        let tab_count_before = ws.tabs.len();
+
+        ws.update_active_tab_side(
+            DropSide::Left,
+            VfsUri::from_local_path(Path::new("E:/workspace/alpha.rs")),
+        );
+        assert_eq!(ws.tabs.len(), tab_count_before);
+        assert!(ws.active_tab().profile.left.is_some());
+        assert!(ws.active_tab().profile.right.is_none());
+        assert_eq!(ws.active_tab().title, "alpha.rs");
+
+        ws.update_active_tab_side(
+            DropSide::Right,
+            VfsUri::from_local_path(Path::new("E:/workspace/beta.rs")),
+        );
+        assert_eq!(ws.tabs.len(), tab_count_before);
+        assert!(ws.active_tab().profile.left.is_some());
+        assert!(ws.active_tab().profile.right.is_some());
+        assert_eq!(ws.active_tab().title, "alpha.rs <-> beta.rs");
+
+        ws.update_active_tab_both_sides(
+            VfsUri::from_local_path(Path::new("E:/workspace/gamma.rs")),
+            VfsUri::from_local_path(Path::new("E:/workspace/delta.rs")),
+        );
+        assert_eq!(ws.tabs.len(), tab_count_before);
+        assert_eq!(ws.active_tab().title, "gamma.rs <-> delta.rs");
+
+        let t1 = ws.show_toast(LogLevel::Info, "first");
+        let t2 = ws.show_toast(LogLevel::Success, "second");
+        assert!(t2 > t1);
+        assert_eq!(ws.toast.as_ref().unwrap().id, t2);
+    }
+
+    #[test]
+    fn set_side_path_logic_clears_demo_placeholders_and_auto_loads_when_ready() {
+        assert!(is_demo_placeholder_path("sales_q1.csv (sample)"));
+        assert!(is_demo_placeholder_path("demo_reference_master.wav (demo)"));
+        assert!(!is_demo_placeholder_path("E:/real/audio.wav"));
+        assert!(!is_demo_placeholder_path(""));
+
+        // Empty opposite side: wait for second drop, nothing to clear.
+        assert_eq!(plan_side_path_update(""), (false, false));
+        assert_eq!(plan_side_path_update("   "), (false, false));
+
+        // Demo/sample opposite side: clear placeholder and wait for real opposite file.
+        assert_eq!(plan_side_path_update("build_v2.elf (sample)"), (true, false));
+        assert_eq!(
+            plan_side_path_update("demo_edited_cut.wav (demo)"),
+            (true, false)
+        );
+
+        // Real opposite side already filled: keep opposite and immediately auto-load/compare!
+        assert_eq!(plan_side_path_update("E:/builds/release_v2.elf"), (false, true));
     }
 }

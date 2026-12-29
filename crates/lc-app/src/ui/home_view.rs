@@ -9,10 +9,10 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::i18n::I18n;
-use crate::state::{ShellCommand, TabKind, WorkspaceState};
+use crate::state::{DropSide, ShellCommand, TabKind, WorkspaceState};
 use crate::theme::DiffThemeColors;
 use crate::ui::file_picker::pick_file_async;
-use crate::ui::{brand_mark_sized, hairline_h, icon_14, icon_16, keycap, section_heading};
+use crate::ui::{brand_mark_sized, hairline_h, icon_14, icon_16, keycap, section_heading, status_dot};
 
 /// Persistent input handles for the Home Launcher Quick Compare bar.
 pub struct HomeInputs {
@@ -226,58 +226,165 @@ pub fn render_home_view<V: 'static>(
                                 ),
                         ),
                 )
-                // Quick Compare path launcher card + Drag-and-Drop cue
-                .child(
-                    v_flex()
+                // Quick Compare dedicated L / R Drop Zones card
+                .child({
+                    let left_drag_bg = colors.del_bg;
+                    let left_drag_border = colors.del_gutter;
+                    let right_drag_bg = colors.add_bg;
+                    let right_drag_border = colors.add_gutter;
+                    let drop_left_cmd = on_command.clone();
+                    let drop_right_cmd = on_command.clone();
+
+                    h_flex()
                         .w_full()
-                        .gap(px(6.))
+                        .min_w_0()
+                        .p(px(10.))
+                        .gap(px(8.))
+                        .items_stretch()
+                        .rounded(px(8.))
+                        .bg(colors.surface_panel)
+                        .border_1()
+                        .border_color(colors.border_default)
+                        // Dedicated Left (L) Drop Target
                         .child(
-                            h_flex()
-                                .w_full()
-                                .p(px(12.))
+                            v_flex()
+                                .id("home-drop-zone-left")
+                                .flex_1()
+                                .w_0()
+                                .min_w_0()
+                                .px(px(10.))
+                                .py(px(7.))
                                 .gap(px(6.))
-                                .items_center()
-                                .rounded(px(8.))
-                                .bg(colors.surface_panel)
+                                .rounded(px(6.))
+                                .bg(colors.surface_editor)
                                 .border_1()
                                 .border_color(colors.border_default)
+                                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                    style.bg(left_drag_bg).border_2().border_color(left_drag_border)
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, paths: &ExternalPaths, window, cx| {
+                                        cx.stop_propagation();
+                                        drop_left_cmd(
+                                            ShellCommand::DropPathsOnSide {
+                                                side: DropSide::Left,
+                                                paths: paths.paths().to_vec(),
+                                            },
+                                            this,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
                                 .child(
-                                    div()
-                                        .flex_1()
+                                    h_flex()
+                                        .w_full()
                                         .min_w_0()
-                                        .child(Input::new(&home_inputs.left).small().cleanable(true)),
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            h_flex()
+                                                .gap(px(6.))
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .child(status_dot(colors.del_gutter))
+                                                .child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(3.))
+                                                        .bg(colors.del_bg)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(colors.del_fg)
+                                                        .child("L"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.text_secondary)
+                                                        .child(i18n.pick("左侧", "Left")),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .gap(px(4.))
+                                                .items_center()
+                                                .child(icon_14(IconName::Upload, colors.text_muted))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(colors.text_muted)
+                                                        .child(i18n.pick(
+                                                            "拖入左侧文件/目录",
+                                                            "Drop left file / folder",
+                                                        )),
+                                                ),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("home-browse-left")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::FolderOpen)
-                                        .tooltip(i18n.t("file.browse"))
-                                        .on_click({
-                                            let dispatch = on_command.clone();
-                                            let title = i18n.t("toolbar.open_left").to_string();
-                                            cx.listener(move |_, _, window, cx| {
-                                                let dispatch = dispatch.clone();
-                                                pick_file_async(
-                                                    title.clone(),
-                                                    &[],
-                                                    window,
-                                                    cx,
-                                                    move |this, path, window, cx| {
-                                                        dispatch(
-                                                            ShellCommand::PopulateHomePath {
-                                                                is_left: true,
-                                                                path: path.to_string_lossy().into_owned(),
-                                                            },
-                                                            this,
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    Input::new(&home_inputs.left)
+                                                        .small()
+                                                        .cleanable(true),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("home-browse-left")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::FolderOpen)
+                                                .tooltip(i18n.t("file.browse"))
+                                                .on_click({
+                                                    let dispatch = on_command.clone();
+                                                    let title =
+                                                        i18n.t("toolbar.open_left").to_string();
+                                                    cx.listener(move |_, _, window, cx| {
+                                                        let dispatch = dispatch.clone();
+                                                        pick_file_async(
+                                                            title.clone(),
+                                                            &[],
                                                             window,
                                                             cx,
+                                                            move |this, path, window, cx| {
+                                                                dispatch(
+                                                                    ShellCommand::PopulateHomePath {
+                                                                        is_left: true,
+                                                                        path: path
+                                                                            .to_string_lossy()
+                                                                            .into_owned(),
+                                                                    },
+                                                                    this,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
                                                         );
-                                                    },
-                                                );
-                                            })
-                                        }),
-                                )
+                                                    })
+                                                }),
+                                        ),
+                                ),
+                        )
+                        // Center swap sides control
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
                                 .child(
                                     Button::new("home-swap-paths")
                                         .ghost()
@@ -290,44 +397,151 @@ pub fn render_home_view<V: 'static>(
                                             swap_left.update(cx, |s, cx| s.set_value(r, window, cx));
                                             swap_right.update(cx, |s, cx| s.set_value(l, window, cx));
                                         })),
-                                )
+                                ),
+                        )
+                        // Dedicated Right (R) Drop Target
+                        .child(
+                            v_flex()
+                                .id("home-drop-zone-right")
+                                .flex_1()
+                                .w_0()
+                                .min_w_0()
+                                .px(px(10.))
+                                .py(px(7.))
+                                .gap(px(6.))
+                                .rounded(px(6.))
+                                .bg(colors.surface_editor)
+                                .border_1()
+                                .border_color(colors.border_default)
+                                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                    style
+                                        .bg(right_drag_bg)
+                                        .border_2()
+                                        .border_color(right_drag_border)
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, paths: &ExternalPaths, window, cx| {
+                                        cx.stop_propagation();
+                                        drop_right_cmd(
+                                            ShellCommand::DropPathsOnSide {
+                                                side: DropSide::Right,
+                                                paths: paths.paths().to_vec(),
+                                            },
+                                            this,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
                                 .child(
-                                    div()
-                                        .flex_1()
+                                    h_flex()
+                                        .w_full()
                                         .min_w_0()
-                                        .child(Input::new(&home_inputs.right).small().cleanable(true)),
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            h_flex()
+                                                .gap(px(6.))
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .child(status_dot(colors.add_gutter))
+                                                .child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(3.))
+                                                        .bg(colors.add_bg)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(colors.add_fg)
+                                                        .child("R"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.text_secondary)
+                                                        .child(i18n.pick("右侧", "Right")),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .gap(px(4.))
+                                                .items_center()
+                                                .child(icon_14(IconName::Upload, colors.text_muted))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(colors.text_muted)
+                                                        .child(i18n.pick(
+                                                            "拖入右侧文件/目录",
+                                                            "Drop right file / folder",
+                                                        )),
+                                                ),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("home-browse-right")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::FolderOpen)
-                                        .tooltip(i18n.t("file.browse"))
-                                        .on_click({
-                                            let dispatch = on_command.clone();
-                                            let title = i18n.t("toolbar.open_right").to_string();
-                                            cx.listener(move |_, _, window, cx| {
-                                                let dispatch = dispatch.clone();
-                                                pick_file_async(
-                                                    title.clone(),
-                                                    &[],
-                                                    window,
-                                                    cx,
-                                                    move |this, path, window, cx| {
-                                                        dispatch(
-                                                            ShellCommand::PopulateHomePath {
-                                                                is_left: false,
-                                                                path: path.to_string_lossy().into_owned(),
-                                                            },
-                                                            this,
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    Input::new(&home_inputs.right)
+                                                        .small()
+                                                        .cleanable(true),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("home-browse-right")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::FolderOpen)
+                                                .tooltip(i18n.t("file.browse"))
+                                                .on_click({
+                                                    let dispatch = on_command.clone();
+                                                    let title =
+                                                        i18n.t("toolbar.open_right").to_string();
+                                                    cx.listener(move |_, _, window, cx| {
+                                                        let dispatch = dispatch.clone();
+                                                        pick_file_async(
+                                                            title.clone(),
+                                                            &[],
                                                             window,
                                                             cx,
+                                                            move |this, path, window, cx| {
+                                                                dispatch(
+                                                                    ShellCommand::PopulateHomePath {
+                                                                        is_left: false,
+                                                                        path: path
+                                                                            .to_string_lossy()
+                                                                            .into_owned(),
+                                                                    },
+                                                                    this,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
                                                         );
-                                                    },
-                                                );
-                                            })
-                                        }),
-                                )
+                                                    })
+                                                }),
+                                        ),
+                                ),
+                        )
+                        // Quick Compare launch CTA
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
                                 .child(
                                     Button::new("home-quick-launch")
                                         .primary()
@@ -349,20 +563,7 @@ pub fn render_home_view<V: 'static>(
                                         })),
                                 ),
                         )
-                        .child(
-                            h_flex()
-                                .px(px(4.))
-                                .gap(px(6.))
-                                .items_center()
-                                .child(icon_14(IconName::Upload, colors.text_muted))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.text_muted)
-                                        .child(i18n.t("drop.hint")),
-                                ),
-                        ),
-                ),
+                }),
         )
         // Section 1: Core & Data Compare (8 cards in a uniform 4x2 grid)
         .child(render_session_card_section(

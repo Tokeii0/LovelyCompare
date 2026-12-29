@@ -223,6 +223,67 @@ impl AudioView {
         cx.notify();
     }
 
+    /// Update either the Left (`is_right = false`) or Right (`is_right = true`) audio path in
+    /// place and reload/re-compare when both real sides are populated.
+    pub fn set_side_path(
+        &mut self,
+        is_right: bool,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display = path.to_string_lossy().into_owned();
+        let opposite_raw = if is_right {
+            self.profile.right = Some(VfsUri::from_local_path(&path));
+            self.right_path_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+            self.left_path_input.read(cx).value().to_string()
+        } else {
+            self.profile.left = Some(VfsUri::from_local_path(&path));
+            self.left_path_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+            self.right_path_input.read(cx).value().to_string()
+        };
+        self.is_demo_active = false;
+        let (clear_opposite, ready) = crate::state::plan_side_path_update(&opposite_raw);
+        if clear_opposite {
+            if is_right {
+                self.left_path_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.profile.left = None;
+            } else {
+                self.right_path_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.profile.right = None;
+            }
+        }
+        if ready {
+            self.load_from_inputs(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Replace both Left and Right audio paths in place and reload once.
+    pub fn set_both_paths(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let l_display = left.to_string_lossy().into_owned();
+        let r_display = right.to_string_lossy().into_owned();
+        self.profile.left = Some(VfsUri::from_local_path(&left));
+        self.profile.right = Some(VfsUri::from_local_path(&right));
+        self.left_path_input
+            .update(cx, |s, cx| s.set_value(l_display, window, cx));
+        self.right_path_input
+            .update(cx, |s, cx| s.set_value(r_display, window, cx));
+        self.is_demo_active = false;
+        self.load_from_inputs(cx);
+    }
+
     // ========================================================================
     // Loading, Browse, Swap, Demo & Report Export
     // ========================================================================

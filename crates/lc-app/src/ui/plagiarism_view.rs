@@ -299,6 +299,55 @@ impl PlagiarismView {
         cx.notify();
     }
 
+    /// Update either the Left (`is_right = false`) or Right (`is_right = true`) batch corpus path
+    /// in place and trigger a forensic scan when both sides are ready.
+    pub fn set_side_path(
+        &mut self,
+        is_right: bool,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display = path.to_string_lossy().into_owned();
+        self.scan_mode = PlagiarismScanMode::BatchDirectories;
+        if is_right {
+            self.profile.right = Some(VfsUri::from_local_path(&path));
+            self.right_roots_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+        } else {
+            self.profile.left = Some(VfsUri::from_local_path(&path));
+            self.left_roots_input
+                .update(cx, |s, cx| s.set_value(display, window, cx));
+        }
+        let has_l = !self.left_roots_input.read(cx).value().trim().is_empty();
+        let has_r = !self.right_roots_input.read(cx).value().trim().is_empty();
+        if has_l && has_r {
+            self.run_scan(false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Replace both Left and Right batch corpus paths in place and run a single forensic scan.
+    pub fn set_both_paths(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let l_display = left.to_string_lossy().into_owned();
+        let r_display = right.to_string_lossy().into_owned();
+        self.scan_mode = PlagiarismScanMode::BatchDirectories;
+        self.profile.left = Some(VfsUri::from_local_path(&left));
+        self.profile.right = Some(VfsUri::from_local_path(&right));
+        self.left_roots_input
+            .update(cx, |s, cx| s.set_value(l_display, window, cx));
+        self.right_roots_input
+            .update(cx, |s, cx| s.set_value(r_display, window, cx));
+        self.run_scan(false, cx);
+    }
+
     fn current_config(&self) -> SimilarityConfig {
         SimilarityConfig {
             threshold: self.threshold,
