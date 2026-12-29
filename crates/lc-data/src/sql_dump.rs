@@ -86,9 +86,10 @@ pub fn parse_sql_dump(content: &str) -> DataResult<SqlDumpParseResult> {
         statements_parsed += 1;
 
         let upper_prefix: String = stmt
-            .chars()
-            .take(40)
-            .collect::<String>()
+            .split_whitespace()
+            .take(4)
+            .collect::<Vec<_>>()
+            .join(" ")
             .to_ascii_uppercase();
 
         if upper_prefix.starts_with("CREATE TABLE")
@@ -260,6 +261,11 @@ fn split_sql_statements(input: &str) -> Vec<String> {
         }
 
         if in_double {
+            if b == b'\\' && i + 1 < len {
+                push_char_at(input, &mut i, &mut cur);
+                push_char_at(input, &mut i, &mut cur);
+                continue;
+            }
             if b == b'"' {
                 cur.push('"');
                 if i + 1 < len && bytes[i + 1] == b'"' {
@@ -278,6 +284,11 @@ fn split_sql_statements(input: &str) -> Vec<String> {
         if in_backtick {
             if b == b'`' {
                 cur.push('`');
+                if i + 1 < len && bytes[i + 1] == b'`' {
+                    cur.push('`');
+                    i += 2;
+                    continue;
+                }
                 in_backtick = false;
                 i += 1;
             } else {
@@ -439,9 +450,10 @@ fn parse_create_table(stmt: &str) -> DataResult<Option<SqlTableSchema>> {
         }
         let rest_trimmed = rest.trim();
         let data_type = extract_column_type(rest_trimmed);
-        let rest_upper = rest_trimmed.to_ascii_uppercase();
-        let not_null = rest_upper.contains("NOT NULL") || rest_upper.contains("PRIMARY KEY");
-        if rest_upper.contains("PRIMARY KEY") && !primary_keys.contains(&col_ident) {
+        let has_inline_pk = has_keyword_pair_outside_quotes(rest_trimmed, "PRIMARY", "KEY");
+        let not_null =
+            has_inline_pk || has_keyword_pair_outside_quotes(rest_trimmed, "NOT", "NULL");
+        if has_inline_pk && !primary_keys.contains(&col_ident) {
             primary_keys.push(col_ident.clone());
         }
 
@@ -554,12 +566,10 @@ fn parse_sql_literal(raw: &str) -> String {
         return "false".to_string();
     }
 
-    // Handle PostgreSQL E'...' or MySQL _utf8'...' / N'...' prefixed strings.
-    let literal = if (raw.starts_with("E'") || raw.starts_with("e'") || raw.starts_with("N'") || raw.starts_with("n'"))
-        && raw.ends_with('\'')
-        && raw.len() >= 3
-    {
-        &raw[1..]
+    // Handle PostgreSQL E'...' or MySQL N'...' / charset introducers (`_utf8mb4'...'`,
+    // `_binary '...'`, etc.) prefixed string literals.
+    let literal = if let Some(stripped) = strip_string_literal_prefix(raw) {
+        stripped
     } else {
         raw
     };
@@ -570,6 +580,58 @@ fn parse_sql_literal(raw: &str) -> String {
     }
 
     raw.to_string()
+}
+
+fn strip_string_literal_prefix(raw: &str) -> Option<&str> {
+    if !raw.ends_with('\'') {
+        return None;
+    }
+    if (raw.starts_with("E'")
+        || raw.starts_with("e'")
+        || raw.starts_with("N'")
+        || raw.starts_with("n'"))
+        && raw.len() >= 3
+    {
+        return Some(&raw[1..]);
+    }
+    // MySQL charset introducer: `_utf8mb4'...'`, `_utf8'...'`, `_binary '...'`
+    if raw.starts_with('_')
+        && let Some(quote_pos) = raw.find('\'')
+    {
+        let prefix = raw[1..quote_pos].trim_end();
+        if !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && quote_pos + 1 < raw.len()
+        {
+            return Some(&raw[quote_pos..]);
+        }
+    }
+    None
+}
+
+fn has_keyword_pair_outside_quotes(s: &str, first: &str, second: &str) -> bool {
+    let mut offset = 0usize;
+    while offset < s.len() {
+        let Some(rel) = find_keyword_outside_quotes(&s[offset..], first) else {
+            return false;
+        };
+        let after_first = offset + rel + first.len();
+        let tail = s[after_first..].trim_start();
+        let sec_len = second.len();
+        if tail.len() >= sec_len
+            && tail.as_bytes()[..sec_len]
+                .iter()
+                .zip(second.as_bytes().iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            && (tail.len() == sec_len || !is_ident_byte(tail.as_bytes()[sec_len]))
+        {
+            return true;
+        }
+        offset = after_first;
+    }
+    false
 }
 
 fn unescape_sql_string(inner: &str) -> String {
@@ -607,6 +669,14 @@ fn unescape_sql_string(inner: &str) -> String {
                 }
                 Some('0') => {
                     out.push('\0');
+                    chars.next();
+                }
+                Some('b') => {
+                    out.push('\x08');
+                    chars.next();
+                }
+                Some('Z') => {
+                    out.push('\x1A');
                     chars.next();
                 }
                 _ => out.push('\\'),

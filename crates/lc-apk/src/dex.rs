@@ -773,9 +773,18 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                             });
                         }
                         Some(lm) => {
-                            let bytecode_changed = lm.bytecode_hash != rm.bytecode_hash
-                                || lm.insns_size != rm.insns_size
-                                || lm.smali != rm.smali;
+                            let bytecode_changed = match (&lm.smali, &rm.smali) {
+                                // When both methods have resolved Smali (with DEX pool indices
+                                // resolved to symbolic strings/types/fields/methods), compare the
+                                // resolved Smali so routine DEX pool index renumbering across
+                                // builds does not flag unchanged library methods as modified.
+                                (Some(ls), Some(rs)) => ls != rs || lm.insns_size != rm.insns_size,
+                                _ => {
+                                    lm.bytecode_hash != rm.bytecode_hash
+                                        || lm.insns_size != rm.insns_size
+                                        || lm.smali != rm.smali
+                                }
+                            };
                             let opcode_changed = lm.opcode_hash != rm.opcode_hash;
                             let access_flags_changed = lm.access_flags != rm.access_flags;
                             if bytecode_changed || opcode_changed || access_flags_changed {

@@ -50,13 +50,21 @@ const MATCH_ROW_HEIGHT_PX: f32 = 84.0;
 
 const PLAG_FILE_FILTERS: &[FileFilter] = &[
     FileFilter::new(
-        "Archives, Office Docs & Source",
+        "Archives (ZIP/TAR/7z/RAR/OCI), Office Docs & Source",
         &[
-            "zip", "docx", "pptx", "pdf", "rs", "py", "ts", "tsx", "js", "java", "kt", "go", "c",
-            "cpp", "cs", "php", "swift", "smali", "sql", "md", "txt",
+            "zip", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz", "zst", "tzst", "7z",
+            "rar", "jar", "war", "ear", "aar", "apk", "dex", "docx", "pptx", "pdf", "rs", "py",
+            "ts", "tsx", "js", "java", "kt", "go", "c", "cpp", "cs", "php", "swift", "smali",
+            "sql", "md", "txt",
         ],
     ),
-    FileFilter::new("ZIP Archives", &["zip"]),
+    FileFilter::new(
+        "Archives (ZIP / TAR / TAR.GZ / BZ2 / XZ / ZST / 7z / RAR / JAR / APK / DEX)",
+        &[
+            "zip", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz", "zst", "tzst", "7z",
+            "rar", "jar", "war", "ear", "aar", "apk", "dex",
+        ],
+    ),
     FileFilter::new("Office & PDF Documents", &["docx", "pptx", "pdf"]),
 ];
 
@@ -216,13 +224,15 @@ impl PlagiarismView {
         });
 
         let corpus_roots_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("E:/target_repo; E:/submissions.zip (empty = built-in demo corpus)")
+            InputState::new(window, cx).placeholder(
+                "ZIP / TAR / TAR.GZ / BZ2 / XZ / ZST / 7z / RAR / Docker OCI or folder (empty = demo)",
+            )
         });
 
         let left_roots_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("E:/project_left; E:/left_archive.zip");
+            let mut s = InputState::new(window, cx).placeholder(
+                "E:/left_repo; ZIP / TAR / TAR.GZ / BZ2 / XZ / ZST / 7z / RAR / Docker OCI",
+            );
             if initial_mode == PlagiarismScanMode::BatchDirectories && !left_init.is_empty() {
                 s.set_value(left_init.clone(), window, cx);
             }
@@ -230,8 +240,9 @@ impl PlagiarismView {
         });
 
         let right_roots_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("E:/project_right; E:/right_archive.zip");
+            let mut s = InputState::new(window, cx).placeholder(
+                "E:/right_repo; ZIP / TAR / TAR.GZ / BZ2 / XZ / ZST / 7z / RAR / Docker OCI",
+            );
             if initial_mode == PlagiarismScanMode::BatchDirectories && !right_init.is_empty() {
                 s.set_value(right_init.clone(), window, cx);
             }
@@ -239,8 +250,9 @@ impl PlagiarismView {
         });
 
         let peer_roots_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("E:/submissions_folder; E:/class_pack.zip");
+            let mut s = InputState::new(window, cx).placeholder(
+                "E:/submissions; ZIP / TAR / TAR.GZ / BZ2 / XZ / ZST / 7z / RAR / Docker OCI",
+            );
             if initial_mode == PlagiarismScanMode::PeerMatrix && !left_init.is_empty() {
                 s.set_value(left_init.clone(), window, cx);
             }
@@ -1244,18 +1256,22 @@ impl PlagiarismView {
             });
         } else {
             let title = match target {
-                PlagRootTarget::Corpus => {
-                    i18n.pick("选择目标文件 / ZIP / 文档", "Select Target File / ZIP / Document")
-                }
-                PlagRootTarget::Left => {
-                    i18n.pick("选择左侧文件 / ZIP / 文档", "Select Left File / ZIP / Document")
-                }
-                PlagRootTarget::Right => {
-                    i18n.pick("选择右侧文件 / ZIP / 文档", "Select Right File / ZIP / Document")
-                }
-                PlagRootTarget::Peer => {
-                    i18n.pick("选择语料库文件 / ZIP / 文档", "Select Corpus File / ZIP / Document")
-                }
+                PlagRootTarget::Corpus => i18n.pick(
+                    "选择目标文件 / 归档 (ZIP/TAR/7z/RAR/OCI) / 文档",
+                    "Select Target File / Archive (ZIP/TAR/7z/RAR/OCI) / Doc",
+                ),
+                PlagRootTarget::Left => i18n.pick(
+                    "选择左侧文件 / 归档 (ZIP/TAR/7z/RAR/OCI) / 文档",
+                    "Select Left File / Archive (ZIP/TAR/7z/RAR/OCI) / Doc",
+                ),
+                PlagRootTarget::Right => i18n.pick(
+                    "选择右侧文件 / 归档 (ZIP/TAR/7z/RAR/OCI) / 文档",
+                    "Select Right File / Archive (ZIP/TAR/7z/RAR/OCI) / Doc",
+                ),
+                PlagRootTarget::Peer => i18n.pick(
+                    "选择语料库文件 / 归档 (ZIP/TAR/7z/RAR/OCI) / 文档",
+                    "Select Corpus File / Archive (ZIP/TAR/7z/RAR/OCI) / Doc",
+                ),
             };
             pick_file_async(
                 title,
@@ -1354,7 +1370,10 @@ impl PlagiarismView {
                                     .ghost()
                                     .lc_icon()
                                     .icon(IconName::FileArchive)
-                                    .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
+                                    .tooltip(i18n.pick(
+                                        "浏览文件 / 归档 (ZIP/TAR/7z/RAR/OCI) / 文档...",
+                                        "Browse File / Archive (ZIP/TAR/7z/RAR/OCI) / Doc...",
+                                    ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.browse_plagiarism_root(
                                             PlagRootTarget::Corpus,
@@ -1458,7 +1477,10 @@ impl PlagiarismView {
                                 .ghost()
                                 .lc_icon()
                                 .icon(IconName::FileArchive)
-                                .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
+                                .tooltip(i18n.pick(
+                                        "浏览文件 / 归档 (ZIP/TAR/7z/RAR/OCI) / 文档...",
+                                        "Browse File / Archive (ZIP/TAR/7z/RAR/OCI) / Doc...",
+                                    ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_plagiarism_root(
                                         PlagRootTarget::Left,
@@ -1512,7 +1534,10 @@ impl PlagiarismView {
                                 .ghost()
                                 .lc_icon()
                                 .icon(IconName::FileArchive)
-                                .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
+                                .tooltip(i18n.pick(
+                                        "浏览文件 / 归档 (ZIP/TAR/7z/RAR/OCI) / 文档...",
+                                        "Browse File / Archive (ZIP/TAR/7z/RAR/OCI) / Doc...",
+                                    ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_plagiarism_root(
                                         PlagRootTarget::Right,
@@ -1538,7 +1563,10 @@ impl PlagiarismView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c.text_secondary)
                         .flex_shrink_0()
-                        .child(i18n.pick("语料库目录 / ZIP (; 分隔)", "Corpus Roots / ZIP (; sep)")),
+                        .child(i18n.pick(
+                            "语料库目录 / 归档 (; 分隔)",
+                            "Corpus Roots / Archives (; sep)",
+                        )),
                 )
                 .child(
                     div()
@@ -1561,7 +1589,10 @@ impl PlagiarismView {
                         .ghost()
                         .lc_icon()
                         .icon(IconName::FileArchive)
-                        .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
+                        .tooltip(i18n.pick(
+                                        "浏览文件 / 归档 (ZIP/TAR/7z/RAR/OCI) / 文档...",
+                                        "Browse File / Archive (ZIP/TAR/7z/RAR/OCI) / Doc...",
+                                    ))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.browse_plagiarism_root(PlagRootTarget::Peer, false, window, cx);
                         })),
@@ -2837,6 +2868,8 @@ fn parse_code_sources(raw: &str, locale: Locale) -> Result<Vec<CodeSource>, Stri
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         if is_zip {
             sources.push(CodeSource::ZipFile(path));
+        } else if VfsUri::is_archive_file_path(&path) {
+            sources.push(CodeSource::ArchiveFile(path));
         } else {
             sources.push(CodeSource::Path(path));
         }
@@ -2844,19 +2877,25 @@ fn parse_code_sources(raw: &str, locale: Locale) -> Result<Vec<CodeSource>, Stri
 
     if sources.is_empty() {
         return Err(match locale {
-            Locale::ZhCn => "请输入至少一个有效的目录、文件或 ZIP 路径".into(),
-            Locale::EnUs => "Enter at least one valid directory, file, or ZIP path".into(),
+            Locale::ZhCn => "请输入至少一个有效的目录、文件或归档路径 (ZIP/TAR/7z/RAR/OCI)".into(),
+            Locale::EnUs => {
+                "Enter at least one valid directory, file, or archive path (ZIP/TAR/7z/RAR/OCI)"
+                    .into()
+            }
         });
     }
     Ok(sources)
 }
 
 /// Return a local disk [`PathBuf`] suitable for opening in `TextDiffView`, excluding virtual
-/// `snippet://`, `memory://`, and `zip://` origins.
+/// `snippet://`, `memory://`, `zip://`, `tar://`, `7z://`, and `rar://` origins.
 fn extract_local_path_for_diff(origin: &str) -> Option<PathBuf> {
     if origin.starts_with("memory://")
         || origin.starts_with("snippet://")
         || origin.starts_with("zip://")
+        || origin.starts_with("tar://")
+        || origin.starts_with("7z://")
+        || origin.starts_with("rar://")
     {
         return None;
     }

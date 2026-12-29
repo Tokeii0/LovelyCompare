@@ -1255,3 +1255,425 @@ fn demo_apk_pair_produces_authentic_smali_diffs_for_api_client_and_ad_injector()
     assert!(md.contains("Lcom/lovelycompare/demo/ApiClient;-&gt;") || md.contains("Lcom/lovelycompare/demo/ApiClient;->mirrorHost"));
     assert!(md.contains("Ljava/lang/StringBuilder;"));
 }
+
+#[test]
+fn standalone_dex_unpacked_folder_and_gbk_zip_bundle_support() {
+    let dex_v1 = build_dex_bytes(
+        &[DexBuildClass {
+            descriptor: "Lcom/forensic/Demo;".into(),
+            superclass_descriptor: Some("Ljava/lang/Object;".into()),
+            source_file: Some("Demo.java".into()),
+            access_flags: 0x0001,
+            fields: vec![DexBuildField {
+                name: "version".into(),
+                type_descriptor: "I".into(),
+                access_flags: 0x0002,
+                is_static: false,
+            }],
+            methods: vec![DexBuildMethod {
+                name: "check".into(),
+                return_descriptor: "I".into(),
+                param_descriptors: vec![],
+                access_flags: 0x0001,
+                is_direct: false,
+                registers_size: 2,
+                insns: vec![0x1012, 0x000f], // const/4 v0, 0x1; return v0
+            }],
+        }],
+        &[],
+    );
+
+    let dex_v2 = build_dex_bytes(
+        &[DexBuildClass {
+            descriptor: "Lcom/forensic/Demo;".into(),
+            superclass_descriptor: Some("Ljava/lang/Object;".into()),
+            source_file: Some("Demo.java".into()),
+            access_flags: 0x0001,
+            fields: vec![DexBuildField {
+                name: "version".into(),
+                type_descriptor: "I".into(),
+                access_flags: 0x0002,
+                is_static: false,
+            }],
+            methods: vec![DexBuildMethod {
+                name: "check".into(),
+                return_descriptor: "I".into(),
+                param_descriptors: vec![],
+                access_flags: 0x0001,
+                is_direct: false,
+                registers_size: 2,
+                insns: vec![0x2012, 0x000f], // const/4 v0, 0x2; return v0
+            }],
+        }],
+        &[],
+    );
+
+    let dex_extra = build_dex_bytes(
+        &[DexBuildClass {
+            descriptor: "Lcom/forensic/Helper;".into(),
+            superclass_descriptor: Some("Ljava/lang/Object;".into()),
+            source_file: Some("Helper.java".into()),
+            access_flags: 0x0001,
+            fields: vec![],
+            methods: vec![DexBuildMethod {
+                name: "ping".into(),
+                return_descriptor: "V".into(),
+                param_descriptors: vec![],
+                access_flags: 0x0009,
+                is_direct: true,
+                registers_size: 1,
+                insns: vec![0x000e], // return-void
+            }],
+        }],
+        &[],
+    );
+
+    // 1. Standalone .dex byte & file comparison
+    assert!(lc_apk::is_dex_magic(&dex_v1));
+    let standalone_rep =
+        compare_apk_bytes("left.dex", &dex_v1, "right.dex", &dex_v2).expect("standalone dex diff");
+    assert!(standalone_rep.left.manifest.is_none());
+    assert!(standalone_rep.left.manifest_error.is_none());
+    assert!(!standalone_rep.left.signature.is_signed());
+    assert_eq!(standalone_rep.left.dex.dex_count, 1);
+    assert_eq!(standalone_rep.left.entry_count, 1);
+    assert_eq!(standalone_rep.dex_diff.modified_classes.len(), 1);
+    let smali_diff = standalone_rep
+        .find_method_smali_diff("com.forensic.Demo", "check")
+        .expect("standalone DEX must produce Smali diff");
+    assert!(smali_diff.left_smali.as_deref().unwrap().contains("0x1"));
+    assert!(smali_diff.right_smali.as_deref().unwrap().contains("0x2"));
+
+    // 2. Unpacked DEX folder comparison (no AndroidManifest.xml) + invalid empty folder error
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let left_dir = tmp.path().join("sample_unpacked");
+    let right_dir = tmp.path().join("evidence_unpacked");
+    let empty_dir = tmp.path().join("empty_dir");
+    std::fs::create_dir_all(&left_dir).unwrap();
+    std::fs::create_dir_all(&right_dir).unwrap();
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    std::fs::write(left_dir.join("classes.dex"), &dex_v1).unwrap();
+    std::fs::write(left_dir.join("classes2.dex"), &dex_extra).unwrap();
+    std::fs::write(left_dir.join("说明.txt"), "样本脱壳说明").unwrap();
+
+    std::fs::write(right_dir.join("classes.dex"), &dex_v2).unwrap();
+    std::fs::write(right_dir.join("classes2.dex"), &dex_extra).unwrap();
+    std::fs::write(right_dir.join("说明.txt"), "检材脱壳说明").unwrap();
+
+    let dir_rep = compare_apk_files(&left_dir, &right_dir).expect("unpacked DEX folder compare");
+    assert_eq!(dir_rep.left.dex.dex_count, 2);
+    assert_eq!(dir_rep.right.dex.dex_count, 2);
+    assert_eq!(dir_rep.left.dex.total_classes, 2);
+    assert!(dir_rep.left.entries.contains_key("说明.txt"));
+    assert!(dir_rep.left.manifest.is_none());
+    assert!(dir_rep.left.manifest_error.is_none());
+    assert_eq!(dir_rep.dex_diff.modified_classes.len(), 1);
+    assert_eq!(dir_rep.dex_diff.unchanged_class_count, 1);
+
+    // Unrelated empty folder fails cleanly
+    assert!(lc_apk::analyze_apk_file(&empty_dir).is_err());
+
+    // 3. Unpacked DEX ZIP bundle with GBK-encoded `说明.txt` filename bytes (0xCB 0xB5 0xC3 0xF7)
+    let build_gbk_dex_zip = |dex_bytes: &[u8]| -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("classes.dex", opts).unwrap();
+            zw.write_all(dex_bytes).unwrap();
+            zw.start_file("classes2.dex", opts).unwrap();
+            zw.write_all(&dex_extra).unwrap();
+            // Write placeholder 8-byte ASCII name then patch both LFH & CDH with raw GBK `说明.txt`
+            zw.start_file("GBK_NAME", opts).unwrap();
+            zw.write_all("脱壳信息".as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut zip_bytes = cursor.into_inner();
+        let gbk_name: [u8; 8] = [0xCB, 0xB5, 0xC3, 0xF7, b'.', b't', b'x', b't'];
+        let needle = b"GBK_NAME";
+        let mut patched = 0usize;
+        for i in 0..=zip_bytes.len().saturating_sub(needle.len()) {
+            if &zip_bytes[i..i + needle.len()] == needle {
+                zip_bytes[i..i + needle.len()].copy_from_slice(&gbk_name);
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 2, "must patch both LFH and CDH filename bytes");
+        zip_bytes
+    };
+
+    let zip_l = build_gbk_dex_zip(&dex_v1);
+    let zip_r = build_gbk_dex_zip(&dex_v2);
+    let zip_rep = compare_apk_bytes("样本脱壳.zip", &zip_l, "检材脱壳.zip", &zip_r)
+        .expect("unpacked DEX GBK zip compare");
+    assert!(
+        zip_rep.left.entries.contains_key("说明.txt"),
+        "GBK filename must decode cleanly to 说明.txt, got keys: {:?}",
+        zip_rep.left.entries.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(zip_rep.left.dex.dex_count, 2);
+    assert!(zip_rep.left.manifest.is_none());
+    assert!(zip_rep.left.manifest_error.is_none());
+    assert_eq!(zip_rep.dex_diff.modified_classes.len(), 1);
+
+    // 4. DEX constant-pool index shift regression test:
+    // Adding an unrelated string that shifts string_id indices of an identical method must NOT
+    // falsely flag that unchanged class/method as Modified!
+    let shift_a = build_dex_bytes(
+        &[DexBuildClass {
+            descriptor: "Lcom/lib/Stable;".into(),
+            superclass_descriptor: Some("Ljava/lang/Object;".into()),
+            source_file: None,
+            access_flags: 1,
+            fields: vec![],
+            methods: vec![DexBuildMethod {
+                name: "tag".into(),
+                return_descriptor: "Ljava/lang/String;".into(),
+                param_descriptors: vec![],
+                access_flags: 1,
+                is_direct: false,
+                registers_size: 2,
+                // const-string v0, string@idx("zzz_stable_tag"); return-object v0
+                insns: vec![0x001a, 0x0000, 0x0011],
+            }],
+        }],
+        &["zzz_stable_tag"],
+    );
+    // Find actual string index of "zzz_stable_tag" in shift_a and shift_b via parse_dex_file
+    let parsed_a = parse_dex_file("a.dex", &shift_a).unwrap();
+    let idx_a = parsed_a
+        .strings
+        .iter()
+        .position(|s| s == "zzz_stable_tag")
+        .unwrap() as u16;
+    let shift_a = build_dex_bytes(
+        &[DexBuildClass {
+            descriptor: "Lcom/lib/Stable;".into(),
+            superclass_descriptor: Some("Ljava/lang/Object;".into()),
+            source_file: None,
+            access_flags: 1,
+            fields: vec![],
+            methods: vec![DexBuildMethod {
+                name: "tag".into(),
+                return_descriptor: "Ljava/lang/String;".into(),
+                param_descriptors: vec![],
+                access_flags: 1,
+                is_direct: false,
+                registers_size: 2,
+                insns: vec![0x001a, idx_a, 0x0011],
+            }],
+        }],
+        &["zzz_stable_tag"],
+    );
+    let probe_b = build_dex_bytes(
+        &[DexBuildClass {
+            descriptor: "Lcom/lib/Stable;".into(),
+            superclass_descriptor: Some("Ljava/lang/Object;".into()),
+            source_file: None,
+            access_flags: 1,
+            fields: vec![],
+            methods: vec![DexBuildMethod {
+                name: "tag".into(),
+                return_descriptor: "Ljava/lang/String;".into(),
+                param_descriptors: vec![],
+                access_flags: 1,
+                is_direct: false,
+                registers_size: 2,
+                insns: vec![0x001a, 0x0000, 0x0011],
+            }],
+        }],
+        &["000_inserted_prefix_string", "zzz_stable_tag"],
+    );
+    let idx_b = parse_dex_file("b.dex", &probe_b)
+        .unwrap()
+        .strings
+        .iter()
+        .position(|s| s == "zzz_stable_tag")
+        .unwrap() as u16;
+    assert_ne!(idx_a, idx_b, "string_id index must have shifted");
+    let shift_b = build_dex_bytes(
+        &[DexBuildClass {
+            descriptor: "Lcom/lib/Stable;".into(),
+            superclass_descriptor: Some("Ljava/lang/Object;".into()),
+            source_file: None,
+            access_flags: 1,
+            fields: vec![],
+            methods: vec![DexBuildMethod {
+                name: "tag".into(),
+                return_descriptor: "Ljava/lang/String;".into(),
+                param_descriptors: vec![],
+                access_flags: 1,
+                is_direct: false,
+                registers_size: 2,
+                insns: vec![0x001a, idx_b, 0x0011],
+            }],
+        }],
+        &["000_inserted_prefix_string", "zzz_stable_tag"],
+    );
+    let shift_rep = compare_apk_bytes("a.dex", &shift_a, "b.dex", &shift_b).unwrap();
+    assert!(
+        shift_rep.dex_diff.modified_classes.is_empty(),
+        "constant-pool index renumbering alone must not flag unchanged class as modified"
+    );
+    assert_eq!(shift_rep.dex_diff.unchanged_class_count, 1);
+}
+
+#[test]
+fn real_world_forensics_apk_and_unpacked_dex_smoke() {
+    use std::path::Path;
+    use std::time::Instant;
+
+    let sample_apk = Path::new(r"E:\相似性\样本\样本.apk");
+    let evidence_apk = Path::new(r"E:\相似性\检材\检材.apk");
+    if sample_apk.exists() && evidence_apk.exists() {
+        let t0 = Instant::now();
+        let rep = compare_apk_files(sample_apk, evidence_apk)
+            .expect("real APK pair compare_apk_files must succeed");
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "[REAL APK] {:?} | L: pkg={:?} entries={} dex={} classes={} methods={} warns={:?} | R: pkg={:?} entries={} dex={} classes={} methods={} warns={:?} | diff: +{}c -{}c ~{}c ={}c sim={:.3} sig={:?}",
+            elapsed,
+            rep.left.manifest.as_ref().map(|m| &m.package),
+            rep.left.entry_count,
+            rep.left.dex.dex_count,
+            rep.left.dex.total_classes,
+            rep.left.dex.total_methods,
+            rep.left.warnings,
+            rep.right.manifest.as_ref().map(|m| &m.package),
+            rep.right.entry_count,
+            rep.right.dex.dex_count,
+            rep.right.dex.total_classes,
+            rep.right.dex.total_methods,
+            rep.right.warnings,
+            rep.dex_diff.added_classes.len(),
+            rep.dex_diff.removed_classes.len(),
+            rep.dex_diff.modified_classes.len(),
+            rep.dex_diff.unchanged_class_count,
+            rep.dex_diff.dex_similarity,
+            rep.signature_diff.status,
+        );
+        assert!(rep.left.manifest.is_some(), "left APK manifest must parse");
+        assert!(rep.right.manifest.is_some(), "right APK manifest must parse");
+        assert!(rep.left.resources.is_some(), "left APK resources.arsc must parse");
+        assert!(rep.right.resources.is_some(), "right APK resources.arsc must parse");
+        assert!(rep.left.signature.is_signed(), "left APK signature must be detected");
+        assert!(rep.right.signature.is_signed(), "right APK signature must be detected");
+        assert!(!rep.left.signature.certificates.is_empty());
+        assert!(!rep.right.signature.certificates.is_empty());
+        assert!(rep.left.dex.dex_count >= 1);
+        assert!(rep.right.dex.dex_count >= 1);
+        eprintln!(
+            "  [REAL APK DETAILS] L: perms={} comps={} schemes={:?} certs={} res_strs={} | R: perms={} comps={} schemes={:?} certs={} res_strs={}",
+            rep.left.manifest.as_ref().unwrap().permissions.len(),
+            rep.left.manifest.as_ref().unwrap().components.len(),
+            rep.left.signature.active_schemes(),
+            rep.left.signature.certificates.len(),
+            rep.left.resources.as_ref().unwrap().string_pool_count,
+            rep.right.manifest.as_ref().unwrap().permissions.len(),
+            rep.right.manifest.as_ref().unwrap().components.len(),
+            rep.right.signature.active_schemes(),
+            rep.right.signature.certificates.len(),
+            rep.right.resources.as_ref().unwrap().string_pool_count,
+        );
+    }
+
+    let sample_zip = Path::new(r"E:\相似性\样本\样本脱壳.zip");
+    let evidence_zip = Path::new(r"E:\相似性\检材\检材脱壳.zip");
+    if sample_zip.exists() && evidence_zip.exists() {
+        let t0 = Instant::now();
+        let rep = compare_apk_files(sample_zip, evidence_zip)
+            .expect("real unpacked DEX zip pair must succeed");
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "[REAL DEX ZIP] {:?} | L entries={:?} dex={} classes={} methods={} warns={:?} | R dex={} classes={} methods={} warns={:?} | diff: +{}c -{}c ~{}c ={}c method_diffs={} sim={:.3}",
+            elapsed,
+            rep.left.entries.keys().collect::<Vec<_>>(),
+            rep.left.dex.dex_count,
+            rep.left.dex.total_classes,
+            rep.left.dex.total_methods,
+            rep.left.warnings,
+            rep.right.dex.dex_count,
+            rep.right.dex.total_classes,
+            rep.right.dex.total_methods,
+            rep.right.warnings,
+            rep.dex_diff.added_classes.len(),
+            rep.dex_diff.removed_classes.len(),
+            rep.dex_diff.modified_classes.len(),
+            rep.dex_diff.unchanged_class_count,
+            rep.dex_diff.method_diffs.len(),
+            rep.dex_diff.dex_similarity,
+        );
+        assert!(rep.left.entries.contains_key("说明.txt"));
+        assert!(rep.right.entries.contains_key("说明.txt"));
+        assert_eq!(rep.left.dex.dex_count, 3);
+        assert_eq!(rep.right.dex.dex_count, 3);
+        assert!(rep.left.warnings.is_empty(), "left warnings: {:?}", rep.left.warnings);
+        assert!(rep.right.warnings.is_empty(), "right warnings: {:?}", rep.right.warnings);
+        assert!(rep.left.dex.total_classes > 100);
+        assert!(!rep.dex_diff.method_diffs.is_empty());
+    }
+
+    let sample_dir = Path::new(r"E:\相似性\样本\样本脱壳");
+    let evidence_dir = Path::new(r"E:\相似性\检材\检材脱壳");
+    if sample_dir.exists() && evidence_dir.exists() {
+        let t0 = Instant::now();
+        let rep = compare_apk_files(sample_dir, evidence_dir)
+            .expect("real unpacked DEX folder pair must succeed");
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "[REAL DEX DIR] {:?} | L dex={} classes={} methods={} | R dex={} classes={} methods={} | diff: +{}c -{}c ~{}c ={}c sim={:.3}",
+            elapsed,
+            rep.left.dex.dex_count,
+            rep.left.dex.total_classes,
+            rep.left.dex.total_methods,
+            rep.right.dex.dex_count,
+            rep.right.dex.total_classes,
+            rep.right.dex.total_methods,
+            rep.dex_diff.added_classes.len(),
+            rep.dex_diff.removed_classes.len(),
+            rep.dex_diff.modified_classes.len(),
+            rep.dex_diff.unchanged_class_count,
+            rep.dex_diff.dex_similarity,
+        );
+        assert_eq!(rep.left.dex.dex_count, 3);
+        assert_eq!(rep.right.dex.dex_count, 3);
+        assert!(rep.left.entries.contains_key("说明.txt"));
+    }
+
+    let unpacked_apk_dir = Path::new(r"E:\相似性\检材\检材");
+    if unpacked_apk_dir.exists() {
+        let t0 = Instant::now();
+        let analysis = lc_apk::analyze_apk_file(unpacked_apk_dir)
+            .expect("real unpacked APK directory must succeed");
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "[REAL UNPACKED APK DIR] {:?} | pkg={:?} entries={} dex={} classes={} resources={} warns={:?}",
+            elapsed,
+            analysis.manifest.as_ref().map(|m| &m.package),
+            analysis.entry_count,
+            analysis.dex.dex_count,
+            analysis.dex.total_classes,
+            analysis.resources.is_some(),
+            analysis.warnings,
+        );
+        assert!(analysis.manifest.is_some());
+        assert!(analysis.resources.is_some());
+        assert!(analysis.dex.dex_count >= 1);
+    }
+
+    let dex_l = Path::new(r"E:\相似性\样本\样本脱壳\classes3.dex");
+    let dex_r = Path::new(r"E:\相似性\检材\检材脱壳\classes3.dex");
+    if dex_l.exists() && dex_r.exists() {
+        let t0 = Instant::now();
+        let rep = compare_apk_files(dex_l, dex_r).expect("real standalone classes3.dex compare");
+        eprintln!(
+            "[REAL STANDALONE DEX] {:?} | classes={} methods={} sim={:.3}",
+            t0.elapsed(),
+            rep.left.dex.total_classes,
+            rep.left.dex.total_methods,
+            rep.dex_diff.dex_similarity,
+        );
+        assert_eq!(rep.left.dex.dex_count, 1);
+    }
+}

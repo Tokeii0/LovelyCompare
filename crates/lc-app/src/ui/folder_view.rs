@@ -8,10 +8,11 @@
 //! - Mandatory Dry-Run Sync Preview modal (`lc_vfs::plan_sync` -> `confirm_preview()` -> `execute_sync`) with Recycle Bin protection
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, Utc};
 use gpui_kit::assets::IconName;
@@ -27,8 +28,8 @@ use lc_core::{
 use lc_vfs::{
     DeletePolicy, FilterPreset, FolderCompareResult, FolderDiffNode, FolderWatchHandle, GitFs,
     ScanFilterConfig, ScanOptions, SyncAction, SyncActionKind, SyncPlan, SyncReport, VfsProvider,
-    VfsRouter, WatchConfig, WatchEvent, compare_folders_with_router, execute_sync, plan_sync,
-    start_folder_watch,
+    VfsRouter, WatchConfig, WatchEvent, compare_folders_with_router, detect_archive_uri_by_magic,
+    execute_sync, plan_sync, promote_archive_uri, start_folder_watch,
 };
 use uuid::Uuid;
 
@@ -135,12 +136,14 @@ impl EventEmitter<ViewEvent> for FolderView {}
 impl FolderView {
     pub fn new(
         tab_id: Uuid,
-        profile: SessionProfile,
+        mut profile: SessionProfile,
         rt: ViewRuntimeContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let is_sync_mode = profile.kind == SessionKind::FolderSync;
+        profile.left = profile.left.as_ref().map(promote_archive_uri);
+        profile.right = profile.right.as_ref().map(promote_archive_uri);
         let initial_left = profile
             .left
             .as_ref()
@@ -154,7 +157,7 @@ impl FolderView {
 
         let left_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("file:///E:/left  |  7z://...  |  s3://...  |  webdav://...  |  ftp://...");
+                .placeholder("file:///E:/left  |  zip:// | tar:// | 7z:// | rar:// | git://");
             if !initial_left.is_empty() {
                 s.set_value(initial_left.clone(), window, cx);
             }
@@ -162,7 +165,7 @@ impl FolderView {
         });
         let right_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("file:///E:/right  |  zip://...  |  tar://...  |  git://...  |  sftp://...");
+                .placeholder("file:///E:/right  |  zip:// | tar:// | 7z:// | rar:// | sftp://");
             if !initial_right.is_empty() {
                 s.set_value(initial_right.clone(), window, cx);
             }
@@ -235,8 +238,8 @@ impl FolderView {
         cx.notify();
     }
 
-    /// Update either the Left (`is_right = false`) or Right (`is_right = true`) folder path in
-    /// place and trigger a rescan when both sides are populated.
+    /// Update either the Left (`is_right = false`) or Right (`is_right = true`) folder or archive
+    /// path in place and trigger a rescan when both sides are populated.
     pub fn set_side_path(
         &mut self,
         is_right: bool,
@@ -244,7 +247,7 @@ impl FolderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let uri = VfsUri::from_local_path(&path);
+        let uri = promote_archive_uri(&VfsUri::from_local_path(&path));
         let display = uri.to_string();
         if is_right {
             self.profile.right = Some(uri);
@@ -267,7 +270,7 @@ impl FolderView {
         }
     }
 
-    /// Replace both Left and Right folder paths in place and trigger a single rescan.
+    /// Replace both Left and Right folder or archive paths in place and trigger a single rescan.
     pub fn set_both_paths(
         &mut self,
         left: PathBuf,
@@ -275,8 +278,8 @@ impl FolderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let left_uri = VfsUri::from_local_path(&left);
-        let right_uri = VfsUri::from_local_path(&right);
+        let left_uri = promote_archive_uri(&VfsUri::from_local_path(&left));
+        let right_uri = promote_archive_uri(&VfsUri::from_local_path(&right));
         let left_display = left_uri.to_string();
         let right_display = right_uri.to_string();
         self.profile.left = Some(left_uri);
@@ -361,8 +364,10 @@ impl FolderView {
                 )
                 .to_string());
         }
-        let left_uri = VfsUri::parse(&left_raw).map_err(|e| format!("Left URI: {e}"))?;
-        let right_uri = VfsUri::parse(&right_raw).map_err(|e| format!("Right URI: {e}"))?;
+        let left_uri =
+            promote_archive_uri(&VfsUri::parse(&left_raw).map_err(|e| format!("Left URI: {e}"))?);
+        let right_uri =
+            promote_archive_uri(&VfsUri::parse(&right_raw).map_err(|e| format!("Right URI: {e}"))?);
         Ok((left_uri, right_uri))
     }
 
@@ -590,6 +595,18 @@ impl FolderView {
             format!("{} {}", c.total_differences(), i18n.pick("差异", "diffs"))
         };
 
+        let is_first_result = self.last_compare.is_none();
+        self.profile.left = Some(compare.left_root.clone());
+        self.profile.right = Some(compare.right_root.clone());
+        if is_first_result
+            && compare
+                .root
+                .children
+                .iter()
+                .any(|c| c.is_dir && c.relative_path == "_oci_rootfs")
+        {
+            self.collapsed_dirs.insert("_oci_rootfs".to_string());
+        }
         self.last_compare = Some(compare);
         self.rebuild_visible_rows();
 
@@ -823,28 +840,50 @@ impl FolderView {
             return;
         }
 
-        // Archive drill-down: `.zip` -> `zip://`, `.tar`/`.tar.gz`/`.tgz` -> `tar://`, `.7z` -> `7z://`
-        if row.is_archive {
-            let wrap_archive = |uri: &VfsUri| -> VfsUri {
-                if let Some(local) = uri.local_path() {
-                    let lower = local.to_string_lossy().to_ascii_lowercase();
-                    if lower.ends_with(".zip") {
-                        return VfsUri::zip(local, "");
-                    }
-                    if lower.ends_with(".7z") {
-                        return VfsUri::seven_z(local, "");
-                    }
-                    if lower.ends_with(".tar")
-                        || lower.ends_with(".tar.gz")
-                        || lower.ends_with(".tgz")
-                    {
-                        return VfsUri::tar(local, "");
-                    }
-                }
-                uri.clone()
-            };
-            let left = row.left_uri.as_ref().map(wrap_archive);
-            let right = row.right_uri.as_ref().map(wrap_archive);
+        let inferred_kind = match (&row.left_uri, &row.right_uri) {
+            (Some(l), r) => TabKind::from_session_kind(SessionKind::infer_from_uris(l, r.as_ref())),
+            (None, Some(r)) => TabKind::from_session_kind(SessionKind::infer_from_uris(r, None)),
+            (None, None) => TabKind::TextCompare,
+        };
+
+        // Single-stream compressed text/code/config files (e.g. `index.html.gz`,
+        // `index-rCuvksPg.js.gz`, `dump.sql.gz`) open directly in TextDiffView, which transparently
+        // decompresses them via `lc_vfs::decompress_single_stream` with syntax highlighting.
+        if is_single_compressed_text_name(&row.name) {
+            cx.emit(ViewEvent::OpenCompare {
+                kind: TabKind::TextCompare,
+                left: row.left_uri.clone(),
+                right: row.right_uri.clone(),
+                base: None,
+                output: None,
+                title: Some(row.name.clone()),
+            });
+            return;
+        }
+
+        let is_specialized_forensic = matches!(
+            inferred_kind,
+            TabKind::BinaryCompare
+                | TabKind::ApkCompare
+                | TabKind::SqliteCompare
+                | TabKind::DocCompare
+                | TabKind::AudioCompare
+                | TabKind::ImageCompare
+        );
+        let is_drilldown_archive = row.is_archive && !is_specialized_forensic;
+        let has_virtual_side = row
+            .left_uri
+            .as_ref()
+            .is_some_and(|u| u.local_path().is_none())
+            || row
+                .right_uri
+                .as_ref()
+                .is_some_and(|u| u.local_path().is_none());
+
+        // Local archive drill-down: promote directly to `tar://` / `zip://` / `7z://` / `rar://`.
+        if is_drilldown_archive && !has_virtual_side {
+            let left = row.left_uri.as_ref().map(promote_archive_uri);
+            let right = row.right_uri.as_ref().map(promote_archive_uri);
             cx.emit(ViewEvent::OpenCompare {
                 kind: TabKind::FolderCompare,
                 left,
@@ -856,11 +895,108 @@ impl FolderView {
             return;
         }
 
-        let inferred_kind = match (&row.left_uri, &row.right_uri) {
-            (Some(l), r) => TabKind::from_session_kind(SessionKind::infer_from_uris(l, r.as_ref())),
-            (None, Some(r)) => TabKind::from_session_kind(SessionKind::infer_from_uris(r, None)),
-            (None, None) => TabKind::TextCompare,
-        };
+        // Virtual archive drill-down OR opening a virtual entry in a local-path session view
+        // (`BinaryCompare`, `ApkCompare`, `SqliteCompare`, `DocCompare`, `AudioCompare`, `ImageCompare`):
+        // stream-materialize on a background thread into deterministic temp cache.
+        if has_virtual_side && (is_drilldown_archive || is_specialized_forensic) {
+            let left_src = row.left_uri.clone();
+            let right_src = row.right_uri.clone();
+            let row_name = row.name.clone();
+            let router = self.build_router();
+            let i18n = self.rt.i18n();
+            cx.emit(ViewEvent::LogOperation(format!(
+                "{}: {row_name}",
+                i18n.pick("正在从虚拟归档提取文件", "Extracting virtual archive entry")
+            )));
+
+            let bg = cx.background_executor().spawn(async move {
+                let left_local = match left_src {
+                    Some(uri) => Some(materialize_vfs_uri_to_cache(&router, &uri)?),
+                    None => None,
+                };
+                let right_local = match right_src {
+                    Some(uri) => Some(materialize_vfs_uri_to_cache(&router, &uri)?),
+                    None => None,
+                };
+                Ok::<(Option<PathBuf>, Option<PathBuf>), lc_vfs::VfsError>((
+                    left_local,
+                    right_local,
+                ))
+            });
+
+            cx.spawn(async move |this, cx| {
+                let outcome = bg.await;
+                let _ = this.update(cx, |view, cx| match outcome {
+                    Ok((left_local, right_local)) => {
+                        if is_drilldown_archive {
+                            let left_promoted = left_local
+                                .as_ref()
+                                .map(|p| promote_archive_uri(&VfsUri::from_local_path(p)));
+                            let right_promoted = right_local
+                                .as_ref()
+                                .map(|p| promote_archive_uri(&VfsUri::from_local_path(p)));
+                            let any_archive = left_promoted
+                                .as_ref()
+                                .is_some_and(|u| u.scheme() != VfsScheme::File)
+                                || right_promoted
+                                    .as_ref()
+                                    .is_some_and(|u| u.scheme() != VfsScheme::File);
+
+                            if any_archive {
+                                cx.emit(ViewEvent::OpenCompare {
+                                    kind: TabKind::FolderCompare,
+                                    left: left_promoted,
+                                    right: right_promoted,
+                                    base: None,
+                                    output: None,
+                                    title: Some(format!("{row_name} (Archive)")),
+                                });
+                            } else {
+                                // Extensionless OCI blob that is plain JSON/text rather than a layer archive.
+                                let fallback_kind = if left_local
+                                    .as_ref()
+                                    .or(right_local.as_ref())
+                                    .is_some_and(|p| looks_like_json_file(p))
+                                {
+                                    TabKind::StructuredCompare
+                                } else {
+                                    TabKind::TextCompare
+                                };
+                                cx.emit(ViewEvent::OpenCompare {
+                                    kind: fallback_kind,
+                                    left: left_local.map(VfsUri::from_local_path),
+                                    right: right_local.map(VfsUri::from_local_path),
+                                    base: None,
+                                    output: None,
+                                    title: Some(row_name),
+                                });
+                            }
+                        } else {
+                            cx.emit(ViewEvent::OpenCompare {
+                                kind: inferred_kind,
+                                left: left_local.map(VfsUri::from_local_path),
+                                right: right_local.map(VfsUri::from_local_path),
+                                base: None,
+                                output: None,
+                                title: Some(row_name),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let i18n = view.rt.i18n();
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: format!(
+                                "{}: {err}",
+                                i18n.pick("提取虚拟文件失败", "Failed to extract virtual entry")
+                            ),
+                        });
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
 
         cx.emit(ViewEvent::OpenCompare {
             kind: inferred_kind,
@@ -1112,12 +1248,17 @@ impl FolderView {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
 
-        let left_scheme = VfsUri::parse(self.left_input.read(cx).value().trim())
-            .map(|u| u.scheme())
-            .unwrap_or(VfsScheme::File);
-        let right_scheme = VfsUri::parse(self.right_input.read(cx).value().trim())
-            .map(|u| u.scheme())
-            .unwrap_or(VfsScheme::File);
+        let resolve_scheme = |raw: &str, profile_uri: Option<&VfsUri>| match VfsUri::parse(raw.trim())
+        {
+            Ok(VfsUri::File { .. }) => profile_uri.map(VfsUri::scheme).unwrap_or(VfsScheme::File),
+            Ok(u) => u.scheme(),
+            Err(_) => profile_uri.map(VfsUri::scheme).unwrap_or(VfsScheme::File),
+        };
+        let left_scheme = resolve_scheme(self.left_input.read(cx).value().as_ref(), self.profile.left.as_ref());
+        let right_scheme = resolve_scheme(
+            self.right_input.read(cx).value().as_ref(),
+            self.profile.right.as_ref(),
+        );
 
         h_flex()
             .h(px(42.))
@@ -1156,18 +1297,36 @@ impl FolderView {
                                     window,
                                     cx,
                                     |view, path, window, cx| {
-                                        let uri_str = VfsUri::from_local_path(path).to_string();
-                                        view.left_input.update(cx, |s, cx| {
-                                            s.set_value(uri_str, window, cx);
-                                        });
-                                        if view.watch_handle.is_some() {
-                                            view.stop_watch(false, cx);
-                                        }
-                                        if !view.right_input.read(cx).value().trim().is_empty() {
-                                            view.start_scan(cx);
-                                        } else {
-                                            cx.notify();
-                                        }
+                                        view.set_side_path(false, path, window, cx);
+                                    },
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("folder-browse-archive-left")
+                            .ghost()
+                            .lc_icon()
+                            .icon(IconName::FileArchive)
+                            .tooltip(i18n.pick(
+                                "选择左侧压缩包 (ZIP/TAR/7z/RAR/OCI)",
+                                "Select Left Archive (ZIP/TAR/7z/RAR/OCI)",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let title = this
+                                    .rt
+                                    .i18n()
+                                    .pick(
+                                        "选择左侧压缩包 (ZIP / TAR / 7z / RAR)",
+                                        "Select Left Archive (ZIP / TAR / 7z / RAR)",
+                                    )
+                                    .to_string();
+                                file_picker::pick_file_async(
+                                    title,
+                                    file_picker::ARCHIVE_PICK_FILTERS,
+                                    window,
+                                    cx,
+                                    |view, path, window, cx| {
+                                        view.set_side_path(false, path, window, cx);
                                     },
                                 );
                             })),
@@ -1214,18 +1373,36 @@ impl FolderView {
                                     window,
                                     cx,
                                     |view, path, window, cx| {
-                                        let uri_str = VfsUri::from_local_path(path).to_string();
-                                        view.right_input.update(cx, |s, cx| {
-                                            s.set_value(uri_str, window, cx);
-                                        });
-                                        if view.watch_handle.is_some() {
-                                            view.stop_watch(false, cx);
-                                        }
-                                        if !view.left_input.read(cx).value().trim().is_empty() {
-                                            view.start_scan(cx);
-                                        } else {
-                                            cx.notify();
-                                        }
+                                        view.set_side_path(true, path, window, cx);
+                                    },
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("folder-browse-archive-right")
+                            .ghost()
+                            .lc_icon()
+                            .icon(IconName::FileArchive)
+                            .tooltip(i18n.pick(
+                                "选择右侧压缩包 (ZIP/TAR/7z/RAR/OCI)",
+                                "Select Right Archive (ZIP/TAR/7z/RAR/OCI)",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let title = this
+                                    .rt
+                                    .i18n()
+                                    .pick(
+                                        "选择右侧压缩包 (ZIP / TAR / 7z / RAR)",
+                                        "Select Right Archive (ZIP / TAR / 7z / RAR)",
+                                    )
+                                    .to_string();
+                                file_picker::pick_file_async(
+                                    title,
+                                    file_picker::ARCHIVE_PICK_FILTERS,
+                                    window,
+                                    cx,
+                                    |view, path, window, cx| {
+                                        view.set_side_path(true, path, window, cx);
                                     },
                                 );
                             })),
@@ -1808,15 +1985,19 @@ impl FolderView {
             )
             .child(
                 div()
-                    .w(px(72.))
+                    .w(px(76.))
+                    .flex_shrink_0()
                     .px(px(6.))
                     .text_right()
+                    .whitespace_nowrap()
                     .child(i18n.pick("大小", "Size")),
             )
             .child(
                 div()
-                    .w(px(112.))
+                    .w(px(126.))
+                    .flex_shrink_0()
                     .px(px(6.))
+                    .whitespace_nowrap()
                     .child(i18n.pick("修改时间", "Modified")),
             )
             .child(hairline_v(&c))
@@ -1845,15 +2026,19 @@ impl FolderView {
             )
             .child(
                 div()
-                    .w(px(72.))
+                    .w(px(76.))
+                    .flex_shrink_0()
                     .px(px(6.))
                     .text_right()
+                    .whitespace_nowrap()
                     .child(i18n.pick("大小", "Size")),
             )
             .child(
                 div()
-                    .w(px(112.))
+                    .w(px(126.))
+                    .flex_shrink_0()
                     .px(px(6.))
+                    .whitespace_nowrap()
                     .child(i18n.pick("修改时间", "Modified")),
             )
             .child(diff_scrollbar_header_cap(&c))
@@ -1907,8 +2092,8 @@ impl FolderView {
                             .text_xs()
                             .text_color(c.text_secondary)
                             .child(i18n.pick(
-                                "在上方路径栏输入本地目录、ZIP/TAR.GZ 压缩包、SFTP 远端路径或 Git 引用，支持跨协议并行 BLAKE3 对比与回收站安全同步。",
-                                "Enter local folders, ZIP/TAR.GZ archives, SFTP paths, or Git refs above for parallel BLAKE3 comparison and Recycle-Bin protected sync.",
+                                "在上方路径栏输入本地目录、ZIP/TAR/TAR.GZ/BZ2/XZ/ZST/7z/RAR/Docker OCI 归档、SFTP 或 Git 引用，支持跨协议并行 BLAKE3 对比与回收站安全同步。",
+                                "Enter local folders, ZIP/TAR/TAR.GZ/BZ2/XZ/ZST/7z/RAR/Docker OCI archives, SFTP paths, or Git refs above for parallel BLAKE3 comparison and Recycle-Bin protected sync.",
                             )),
                     )
                     .when_some(self.last_error.clone(), |el, err| {
@@ -1956,7 +2141,8 @@ impl FolderView {
                             .text_xs()
                             .text_color(c.text_muted)
                             .child("file:///E:/project/left")
-                            .child("zip:///E:/bundle.zip!/   |   tar:///E:/release.tar.gz!/")
+                            .child("zip:///E:/bundle.zip!/   |   tar:///E:/image.tar!/")
+                            .child("7z:///E:/pack.7z!/       |   rar:///E:/backup.rar!/")
                             .child("git:///E:/repo@main!/    |   sftp://user@host:22/srv/app"),
                     ),
             )
@@ -2117,7 +2303,7 @@ impl FolderView {
                                     .child(row.name.clone()),
                             )
                             .when(row.is_archive, |e| {
-                                e.child(archive_pill(&row.name, &c))
+                                e.child(archive_pill(&row.name, &row.relative_path, &c))
                             })
                         })
                         .when(!left_present, |el| {
@@ -2184,7 +2370,7 @@ impl FolderView {
                                     .child(row.name.clone()),
                             )
                             .when(row.is_archive, |e| {
-                                e.child(archive_pill(&row.name, &c))
+                                e.child(archive_pill(&row.name, &row.relative_path, &c))
                             })
                         })
                         .when(!right_present, |el| {
@@ -2311,10 +2497,12 @@ impl FolderView {
                         .child(left_name_cell)
                         .child(
                             div()
-                                .w(px(72.))
+                                .w(px(76.))
+                                .flex_shrink_0()
                                 .px(px(6.))
                                 .text_xs()
                                 .text_right()
+                                .whitespace_nowrap()
                                 .text_color(c.text_muted)
                                 .child(
                                     row.left_size
@@ -2325,9 +2513,11 @@ impl FolderView {
                         )
                         .child(
                             div()
-                                .w(px(112.))
+                                .w(px(126.))
+                                .flex_shrink_0()
                                 .px(px(6.))
                                 .text_xs()
+                                .whitespace_nowrap()
                                 .text_color(c.text_muted)
                                 .child(format_mtime(row.left_modified)),
                         )
@@ -2337,10 +2527,12 @@ impl FolderView {
                         .child(right_name_cell)
                         .child(
                             div()
-                                .w(px(72.))
+                                .w(px(76.))
+                                .flex_shrink_0()
                                 .px(px(6.))
                                 .text_xs()
                                 .text_right()
+                                .whitespace_nowrap()
                                 .text_color(c.text_muted)
                                 .child(
                                     row.right_size
@@ -2351,9 +2543,11 @@ impl FolderView {
                         )
                         .child(
                             div()
-                                .w(px(112.))
+                                .w(px(126.))
+                                .flex_shrink_0()
                                 .px(px(6.))
                                 .text_xs()
+                                .whitespace_nowrap()
                                 .text_color(c.text_muted)
                                 .child(format_mtime(row.right_modified)),
                         );
@@ -2819,7 +3013,13 @@ fn collect_visible_rows(
     }
 
     let is_collapsed = node.is_dir && collapsed.contains(&node.relative_path);
-    let is_archive = !node.is_dir && looks_like_archive(&node.name);
+    let is_archive = !node.is_dir
+        && looks_like_archive(
+            &node.name,
+            &node.relative_path,
+            node.left.as_ref().map(|l| &l.uri),
+            node.right.as_ref().map(|r| &r.uri),
+        );
 
     out.push(VisibleTreeRow {
         depth,
@@ -2882,13 +3082,240 @@ fn collect_all_dir_paths(node: &FolderDiffNode, out: &mut HashSet<String>) {
     }
 }
 
-fn looks_like_archive(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".zip")
-        || lower.ends_with(".tar")
-        || lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".7z")
+fn is_oci_sha256_blob(relative_path: &str, name: &str) -> bool {
+    if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let norm = relative_path.replace('\\', "/");
+    norm.starts_with("blobs/sha256/") || norm.contains("/blobs/sha256/")
+}
+
+fn looks_like_archive(
+    name: &str,
+    relative_path: &str,
+    left_uri: Option<&VfsUri>,
+    right_uri: Option<&VfsUri>,
+) -> bool {
+    let p = Path::new(name);
+    if VfsUri::is_archive_file_path(p) {
+        return true;
+    }
+    if p.extension().is_none() {
+        let local_magic = left_uri
+            .and_then(VfsUri::local_path)
+            .is_some_and(|lp| detect_archive_uri_by_magic(lp).is_some())
+            || right_uri
+                .and_then(VfsUri::local_path)
+                .is_some_and(|rp| detect_archive_uri_by_magic(rp).is_some());
+        if local_magic {
+            return true;
+        }
+        let is_virtual = left_uri.is_some_and(|u| u.local_path().is_none())
+            || right_uri.is_some_and(|u| u.local_path().is_none());
+        if is_virtual && is_oci_sha256_blob(relative_path, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_single_compressed_text_name(name: &str) -> bool {
+    if !VfsUri::is_single_compressed_path(Path::new(name)) {
+        return false;
+    }
+    let stripped = strip_single_compressed_suffix(name);
+    if stripped == name || VfsUri::is_archive_file_path(Path::new(stripped)) {
+        return false;
+    }
+    let Some((_, ext)) = stripped.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "html"
+            | "htm"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "css"
+            | "scss"
+            | "less"
+            | "svg"
+            | "xml"
+            | "json"
+            | "jsonc"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "sql"
+            | "txt"
+            | "md"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "properties"
+            | "sh"
+            | "py"
+            | "rs"
+            | "java"
+            | "kt"
+            | "go"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "php"
+            | "rb"
+            | "vue"
+            | "map"
+    )
+}
+
+fn strip_single_compressed_suffix(name: &str) -> &str {
+    for suffix in [".gz", ".bz2", ".xz", ".zst"] {
+        if name.len() > suffix.len()
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return &name[..name.len() - suffix.len()];
+        }
+    }
+    name
+}
+
+fn looks_like_json_file(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 256];
+    let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
+        return false;
+    };
+    let slice = &buf[..n];
+    let first = slice.iter().copied().find(|b| !b.is_ascii_whitespace());
+    matches!(first, Some(b'{' | b'['))
+}
+
+fn fnv1a_128_hex(input: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in input.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= u64::from(b);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn sanitize_cache_filename(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches([' ', '.']);
+    if trimmed.is_empty() {
+        "entry.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn source_archive_stamp(uri: &VfsUri) -> String {
+    let archive_path = match uri {
+        VfsUri::Zip { archive, .. }
+        | VfsUri::Tar { archive, .. }
+        | VfsUri::SevenZ { archive, .. }
+        | VfsUri::Rar { archive, .. } => Some(archive.as_path()),
+        _ => None,
+    };
+    let Some(path) = archive_path else {
+        return String::new();
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("|{}:{nanos}", meta.len())
+}
+
+/// Stream-materialize a virtual [`VfsUri`] into a deterministic local cache path under
+/// `<temp_dir>/LovelyCompare/vfs-cache/<hash>/<filename>` so nested archive drill-down and
+/// local-path forensic views (`BinaryView`, `ApkView`, `SqliteView`, `DocView`, `AudioView`,
+/// `ImageView`) work seamlessly on entries inside `.tar` / `.zip` / `.7z` / `.rar` containers.
+fn materialize_vfs_uri_to_cache(router: &VfsRouter, uri: &VfsUri) -> lc_vfs::VfsResult<PathBuf> {
+    if let Some(local) = uri.local_path() {
+        return Ok(local.to_path_buf());
+    }
+
+    let expected_size = router.stat(uri).ok().map(|m| m.size);
+    let key = format!("{}{}", uri, source_archive_stamp(uri));
+    let dir_hash = fnv1a_128_hex(&key);
+    let file_name = sanitize_cache_filename(uri.file_name().as_deref().unwrap_or("entry.bin"));
+
+    let cache_dir = std::env::temp_dir()
+        .join("LovelyCompare")
+        .join("vfs-cache")
+        .join(dir_hash);
+    let cache_path = cache_dir.join(&file_name);
+
+    if let Ok(existing) = std::fs::metadata(&cache_path)
+        && existing.is_file()
+        && expected_size.is_none_or(|sz| sz == 0 || existing.len() == sz)
+    {
+        return Ok(cache_path);
+    }
+
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| lc_vfs::VfsError::from_io(cache_dir.display().to_string(), e))?;
+
+    let mut reader = router.open_read(uri)?;
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = cache_dir.join(tmp_name);
+    {
+        let mut out = std::fs::File::create(&tmp_path)
+            .map_err(|e| lc_vfs::VfsError::from_io(tmp_path.display().to_string(), e))?;
+        std::io::copy(&mut reader, &mut out)
+            .map_err(|e| lc_vfs::VfsError::from_io(tmp_path.display().to_string(), e))?;
+        out.flush()
+            .map_err(|e| lc_vfs::VfsError::from_io(tmp_path.display().to_string(), e))?;
+    }
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &cache_path) {
+        if cache_path.is_file() {
+            let _ = std::fs::remove_file(&tmp_path);
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(lc_vfs::VfsError::from_io(
+                cache_path.display().to_string(),
+                rename_err,
+            ));
+        }
+    }
+
+    Ok(cache_path)
 }
 
 fn scheme_tag(scheme: VfsScheme) -> &'static str {
@@ -2897,6 +3324,7 @@ fn scheme_tag(scheme: VfsScheme) -> &'static str {
         VfsScheme::Zip => "ZIP",
         VfsScheme::Tar => "TAR",
         VfsScheme::SevenZ => "7Z",
+        VfsScheme::Rar => "RAR",
         VfsScheme::Sftp => "SFTP",
         VfsScheme::Git => "GIT",
         VfsScheme::S3 => "S3",
@@ -2943,15 +3371,41 @@ fn scheme_badge(scheme: VfsScheme, c: &DiffThemeColors) -> impl IntoElement {
         .child(scheme_tag(scheme))
 }
 
-fn archive_pill(name: &str, c: &DiffThemeColors) -> impl IntoElement {
+fn archive_pill_label(name: &str, relative_path: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
-    let label = if lower.ends_with(".zip") {
-        "ZIP"
+    if lower.ends_with(".apk") || lower.ends_with(".aab") || lower.ends_with(".xapk") {
+        "APK"
+    } else if lower.ends_with(".jar")
+        || lower.ends_with(".war")
+        || lower.ends_with(".ear")
+        || lower.ends_with(".aar")
+    {
+        "JAR"
     } else if lower.ends_with(".7z") {
         "7Z"
+    } else if lower.ends_with(".rar") {
+        "RAR"
+    } else if VfsUri::is_tar_family_path(Path::new(name)) {
+        "TAR"
+    } else if lower.ends_with(".gz") {
+        "GZ"
+    } else if lower.ends_with(".bz2") {
+        "BZ2"
+    } else if lower.ends_with(".xz") {
+        "XZ"
+    } else if lower.ends_with(".zst") {
+        "ZST"
+    } else if is_oci_sha256_blob(relative_path, name) {
+        "OCI"
+    } else if VfsUri::is_zip_family_path(Path::new(name)) {
+        "ZIP"
     } else {
         "TAR"
-    };
+    }
+}
+
+fn archive_pill(name: &str, relative_path: &str, c: &DiffThemeColors) -> impl IntoElement {
+    let label = archive_pill_label(name, relative_path);
     div()
         .px(px(4.))
         .rounded(px(3.))
@@ -3208,4 +3662,91 @@ fn build_ai_folder_summary(res: &FolderCompareResult) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use lc_core::{VfsScheme, VfsUri};
+    use lc_vfs::{VfsProvider as _, VfsRouter};
+    use uuid::Uuid;
+
+    use super::{
+        archive_pill_label, is_oci_sha256_blob, is_single_compressed_text_name, looks_like_archive,
+        materialize_vfs_uri_to_cache, scheme_tag,
+    };
+
+    #[test]
+    fn scheme_tags_and_archive_pills_cover_all_universal_formats() {
+        assert_eq!(scheme_tag(VfsScheme::File), "LOCAL");
+        assert_eq!(scheme_tag(VfsScheme::Zip), "ZIP");
+        assert_eq!(scheme_tag(VfsScheme::Tar), "TAR");
+        assert_eq!(scheme_tag(VfsScheme::SevenZ), "7Z");
+        assert_eq!(scheme_tag(VfsScheme::Rar), "RAR");
+
+        let sha64 = "4f4fb700ef54461cfa02aac71ae042f6eb48660065642f746573743031323334";
+        assert_eq!(archive_pill_label("pack.zip", "pack.zip"), "ZIP");
+        assert_eq!(archive_pill_label("img.tar", "img.tar"), "TAR");
+        assert_eq!(archive_pill_label("img.tar.gz", "img.tar.gz"), "TAR");
+        assert_eq!(archive_pill_label("img.tar.zst", "img.tar.zst"), "TAR");
+        assert_eq!(archive_pill_label("pack.7z", "pack.7z"), "7Z");
+        assert_eq!(archive_pill_label("pack.rar", "pack.rar"), "RAR");
+        assert_eq!(archive_pill_label("index.html.gz", "index.html.gz"), "GZ");
+        assert_eq!(archive_pill_label("dump.sql.bz2", "dump.sql.bz2"), "BZ2");
+        assert_eq!(archive_pill_label("app.log.xz", "app.log.xz"), "XZ");
+        assert_eq!(archive_pill_label("data.json.zst", "data.json.zst"), "ZST");
+        assert_eq!(archive_pill_label("app.jar", "_oci_rootfs/app/app.jar"), "JAR");
+        assert_eq!(archive_pill_label("sample.apk", "sample.apk"), "APK");
+        assert_eq!(
+            archive_pill_label(sha64, &format!("blobs/sha256/{sha64}")),
+            "OCI"
+        );
+    }
+
+    #[test]
+    fn looks_like_archive_recognizes_extensions_oci_blobs_and_compressed_text() {
+        let sha64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let rel_oci = format!("blobs/sha256/{sha64}");
+        assert!(is_oci_sha256_blob(&rel_oci, sha64));
+        assert!(!is_oci_sha256_blob("other/short", "short"));
+
+        let virt_oci = VfsUri::tar("E:/img.tar", &rel_oci);
+        assert!(looks_like_archive(sha64, &rel_oci, Some(&virt_oci), None));
+        assert!(looks_like_archive("backup.tar.zst", "backup.tar.zst", None, None));
+        assert!(looks_like_archive("archive.rar", "archive.rar", None, None));
+        assert!(!looks_like_archive("main.rs", "src/main.rs", None, None));
+
+        assert!(is_single_compressed_text_name("index.html.gz"));
+        assert!(is_single_compressed_text_name("index-rCuvksPg.js.gz"));
+        assert!(is_single_compressed_text_name("dump.sql.zst"));
+        assert!(!is_single_compressed_text_name("release.tar.gz"));
+        assert!(!is_single_compressed_text_name("plain.html"));
+    }
+
+    #[test]
+    fn materialize_vfs_uri_streams_virtual_zip_entry_to_deterministic_cache() {
+        let tmp_dir = std::env::temp_dir().join(format!("lc-folder-mat-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let zip_path = tmp_dir.join("bundle.zip");
+
+        let router = VfsRouter::new();
+        let inner_uri = VfsUri::zip(&zip_path, "nested/hello.txt");
+        router
+            .write_bytes(&inner_uri, b"hello from virtual archive")
+            .unwrap();
+
+        let cached1 = materialize_vfs_uri_to_cache(&router, &inner_uri).unwrap();
+        assert!(cached1.is_file());
+        assert_eq!(
+            std::fs::read(&cached1).unwrap(),
+            b"hello from virtual archive"
+        );
+        // Deterministic cache hit returns identical path.
+        let cached2 = materialize_vfs_uri_to_cache(&router, &inner_uri).unwrap();
+        assert_eq!(cached1, cached2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if let Some(parent) = cached1.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
 }

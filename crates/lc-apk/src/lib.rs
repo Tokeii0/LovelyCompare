@@ -61,7 +61,7 @@ pub type ApkResult<T> = Result<T, ApkError>;
 // Ergonomic crate-root re-exports for CLI & GUI (`ApkView`) consumers.
 pub use analyzer::{
     ApkAnalysis, ApkArchiveEntry, ApkEntryCategory, CategorySizeStats, NativeLibInfo,
-    analyze_apk_bytes, analyze_apk_file, classify_apk_entry, detect_elf_arch,
+    analyze_apk_bytes, analyze_apk_file, classify_apk_entry, detect_elf_arch, is_dex_magic,
 };
 pub use axml::{
     AxmlBuildAttr, AxmlBuildElement, AxmlBuildValue, ComponentKind, ManifestComponent,

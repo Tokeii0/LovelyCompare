@@ -615,3 +615,188 @@ fn big_data_edge_cases_gzip_parquet_timestamps_insert_without_create_and_errors(
     assert_eq!(utf8_sheet.cell(0, 1), Some("张伟"));
     assert_eq!(utf8_sheet.cell(1, 2), Some("测试"));
 }
+
+#[test]
+fn real_world_mysql8_sql_dump_smoke() {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    let sample_sql = Path::new(r"E:\相似性\样本\attendance_db.sql");
+    let evidence_sql = Path::new(r"E:\相似性\检材\init.sql");
+    if !sample_sql.exists() || !evidence_sql.exists() {
+        return;
+    }
+
+    let t0 = Instant::now();
+    let left_text = std::fs::read_to_string(sample_sql).expect("read attendance_db.sql");
+    let right_text = std::fs::read_to_string(evidence_sql).expect("read init.sql");
+    let left_parsed = parse_sql_dump(&left_text).expect("parse attendance_db.sql");
+    let right_parsed = parse_sql_dump(&right_text).expect("parse init.sql");
+
+    let left_wb = lc_data::load_sql_dump_file(sample_sql).expect("load_sql_dump_file left");
+    let right_wb = lc_data::load_sql_dump_file(evidence_sql).expect("load_sql_dump_file right");
+    assert_eq!(left_wb.sheets.len(), left_parsed.workbook.sheets.len());
+    assert_eq!(right_wb.sheets.len(), right_parsed.workbook.sheets.len());
+
+    let left_map: BTreeMap<String, usize> = left_wb
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.to_ascii_lowercase(), i))
+        .collect();
+    let right_map: BTreeMap<String, usize> = right_wb
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.to_ascii_lowercase(), i))
+        .collect();
+
+    let mut total_left_rows = 0usize;
+    let mut total_right_rows = 0usize;
+    let mut equal_rows = 0usize;
+    let mut changed_rows = 0usize;
+    let mut left_only_rows = 0usize;
+    let mut right_only_rows = 0usize;
+    let mut tables_with_diffs = 0usize;
+
+    for (key, &l_idx) in &left_map {
+        let l_sheet = &left_wb.sheets[l_idx];
+        total_left_rows += l_sheet.row_count();
+        if let Some(&r_idx) = right_map.get(key) {
+            let r_sheet = &right_wb.sheets[r_idx];
+            total_right_rows += r_sheet.row_count();
+            let pk_cols: Vec<usize> = left_parsed.schemas[l_idx]
+                .primary_keys
+                .iter()
+                .filter_map(|pk| l_sheet.find_column_by_name(pk))
+                .collect();
+            let opts = TableCompareOptions {
+                key_columns: pk_cols,
+                ..Default::default()
+            };
+            let diff = compare_tables(l_sheet, r_sheet, &opts);
+            equal_rows += diff.stats.equal_rows;
+            changed_rows += diff.stats.changed_rows;
+            left_only_rows += diff.stats.left_only_rows;
+            right_only_rows += diff.stats.right_only_rows;
+            if diff.stats.changed_rows > 0
+                || diff.stats.left_only_rows > 0
+                || diff.stats.right_only_rows > 0
+            {
+                tables_with_diffs += 1;
+                eprintln!(
+                    "  [SQL TABLE DIFF] {} (cols={}): L={} R={} | eq={} chg={} L-only={} R-only={}",
+                    l_sheet.name,
+                    l_sheet.headers.len(),
+                    l_sheet.row_count(),
+                    r_sheet.row_count(),
+                    diff.stats.equal_rows,
+                    diff.stats.changed_rows,
+                    diff.stats.left_only_rows,
+                    diff.stats.right_only_rows,
+                );
+            }
+        } else {
+            eprintln!("  [SQL TABLE LEFT ONLY] {}", l_sheet.name);
+        }
+    }
+    for (key, &r_idx) in &right_map {
+        if !left_map.contains_key(key) {
+            let r_sheet = &right_wb.sheets[r_idx];
+            total_right_rows += r_sheet.row_count();
+            eprintln!("  [SQL TABLE RIGHT ONLY] {}", r_sheet.name);
+        }
+    }
+
+    eprintln!(
+        "[REAL MYSQL8 SQL] {:?} | L tables={} rows={} | R tables={} rows={} | diff_tables={} | eq={} chg={} L-only={} R-only={}",
+        t0.elapsed(),
+        left_wb.sheets.len(),
+        total_left_rows,
+        right_wb.sheets.len(),
+        total_right_rows,
+        tables_with_diffs,
+        equal_rows,
+        changed_rows,
+        left_only_rows,
+        right_only_rows,
+    );
+
+    assert!(left_wb.sheets.len() >= 30, "expected >=30 tables in attendance_db.sql, got {}", left_wb.sheets.len());
+    assert!(right_wb.sheets.len() >= 30, "expected >=30 tables in init.sql, got {}", right_wb.sheets.len());
+    assert_eq!(left_wb.sheets.len(), 50);
+    assert_eq!(right_wb.sheets.len(), 50);
+    assert!(total_left_rows > 100);
+    assert!(total_right_rows > 100);
+
+    // Verify zero fallback `col_N` headers across all 50 tables and valid unescaping on JSON/escaped quotes
+    for sheet in &left_wb.sheets {
+        assert!(!sheet.headers.is_empty(), "table {} must have columns", sheet.name);
+        assert!(
+            !sheet.headers.iter().any(|h| h.starts_with("col_")),
+            "table {} unexpectedly fell back to synthetic headers: {:?}",
+            sheet.name,
+            sheet.headers
+        );
+    }
+
+    let wf_tpl = left_wb
+        .sheets
+        .iter()
+        .find(|s| s.name == "wf_template")
+        .expect("wf_template sheet");
+    assert!(
+        wf_tpl
+            .rows
+            .iter()
+            .any(|r| r.iter().any(|c| c.contains(r#"{"roleId":1,"roleName":"管理员"}"#))),
+        "wf_template escaped JSON quotes must unescape cleanly"
+    );
+
+    let sys_job = left_wb
+        .sheets
+        .iter()
+        .find(|s| s.name == "sys_job")
+        .expect("sys_job sheet");
+    assert!(
+        sys_job
+            .rows
+            .iter()
+            .any(|r| r.iter().any(|c| c == "ryTask.ryParams('ry')")),
+        "sys_job escaped single quotes must unescape cleanly"
+    );
+}
+
+#[test]
+fn mysql8_syntax_edge_cases_conditional_comments_charsets_and_quoted_pk_comments() {
+    let sql = r#"
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!50503 SET NAMES utf8mb4 */;
+LOCK TABLES `edge_tbl` WRITE;
+/*!40000 ALTER TABLE `edge_tbl` DISABLE KEYS */;
+CREATE   TABLE `edge_tbl` (
+  `id` bigint NOT NULL AUTO_INCREMENT COMMENT 'not the primary key comment',
+  `ref_note` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT '' COMMENT 'references primary key of parent',
+  `payload` text,
+  PRIMARY KEY (`id`) USING BTREE
+) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4;
+INSERT INTO `edge_tbl` VALUES (1, _utf8mb4'hello \"world\"', _binary 'line1\nline2'), (2, 'it\'s ok', NULL);
+/*!40000 ALTER TABLE `edge_tbl` ENABLE KEYS */;
+UNLOCK TABLES;
+"#;
+
+    let parsed = parse_sql_dump(sql).expect("MySQL 8 edge-case SQL must parse");
+    assert_eq!(parsed.schemas.len(), 1);
+    assert_eq!(
+        parsed.schemas[0].primary_keys,
+        vec!["id"],
+        "COMMENT text containing 'primary key' must not falsely add column to primary_keys"
+    );
+    let sheet = parsed.workbook.sheet(0).unwrap();
+    assert_eq!(sheet.headers, vec!["id", "ref_note", "payload"]);
+    assert_eq!(sheet.row_count(), 2);
+    assert_eq!(sheet.cell(0, 1), Some("hello \"world\""));
+    assert_eq!(sheet.cell(0, 2), Some("line1\nline2"));
+    assert_eq!(sheet.cell(1, 1), Some("it's ok"));
+    assert_eq!(sheet.cell(1, 2), Some(""));
+}

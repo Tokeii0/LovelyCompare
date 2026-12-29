@@ -278,10 +278,7 @@ pub(crate) fn analyze_ipa_zip(
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| BinaryError::Archive(format!("failed to read IPA entry #{idx}: {e}")))?;
-        let name = entry
-            .name()
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
+        let name = crate::jar::decode_zip_entry_name(entry.name_raw());
 
         if app_bundle_dir.is_none()
             && let Some(dir) = detect_app_bundle_dir(&name)

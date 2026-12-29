@@ -15,6 +15,10 @@ const MAX_EXCERPT_LINES: usize = 80;
 const MAX_EXCERPT_BYTES: usize = 6144;
 /// Maximum seed-pair cross-product expanded per hash to prevent quadratic blowup on repetitive boilerplate.
 const MAX_SEED_PAIRS_PER_HASH: usize = 128;
+/// Maximum total seed pairs examined in `extract_matched_passages` (distinctive/rare hashes prioritized first).
+const MAX_TOTAL_SEEDS: usize = 4096;
+/// Maximum non-subsumed runs retained before merging (prevents O(N^2) blowup on minified JS bundles).
+const MAX_PRUNED_RUNS: usize = 512;
 
 /// Classification of how a matched passage relates between left and right sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,10 +219,19 @@ pub fn extract_matched_passages(
     }
 
     // Seed-and-extend each shared k-gram into maximal matching token runs along its diagonal.
+    // Bounded total extension work prevents quadratic blowup on highly periodic inputs (e.g., 500+
+    // identical-structure SQL `INSERT INTO ... VALUES (...)` rows) while prioritizing unique anchors.
+    let max_extension_work = (left_tokens.len().saturating_add(right_tokens.len()))
+        .saturating_mul(4)
+        .max(32_768);
+    let mut extension_work: usize = 0;
     let mut visited_diags: HashMap<isize, Vec<(usize, usize)>> = HashMap::new();
     let mut runs: Vec<TokenRun> = Vec::new();
 
     for (l_seed, r_seed) in seeds {
+        if extension_work >= max_extension_work {
+            break;
+        }
         if l_seed + eff_k > left_tokens.len() || r_seed + eff_k > right_tokens.len() {
             continue;
         }
@@ -261,6 +274,7 @@ pub fn extract_matched_passages(
         visited_diags.entry(diag).or_default().push((ls, le));
 
         let len = le - ls;
+        extension_work = extension_work.saturating_add(len);
         let exact_raw_tokens = (0..len)
             .filter(|&off| left_tokens[ls + off].raw == right_tokens[rs + off].raw)
             .count();
@@ -283,8 +297,11 @@ pub fn extract_matched_passages(
             .then_with(|| a.r_start.cmp(&b.r_start))
     });
 
-    let mut pruned: Vec<TokenRun> = Vec::with_capacity(runs.len());
+    let mut pruned: Vec<TokenRun> = Vec::with_capacity(runs.len().min(MAX_PRUNED_RUNS));
     for run in runs {
+        if pruned.len() >= MAX_PRUNED_RUNS {
+            break;
+        }
         let subsumed = pruned.iter().any(|kept| {
             let l_ov = overlap_len(run.l_start, run.l_end, kept.l_start, kept.l_end);
             let r_ov = overlap_len(run.r_start, run.r_end, kept.r_start, kept.r_end);
@@ -314,8 +331,8 @@ pub fn extract_matched_passages(
     let right_lines: Vec<&str> = right_source.lines().collect();
 
     let mut passages: Vec<MatchedPassage> = Vec::new();
-    let mut covered_left_tokens: HashSet<usize> = HashSet::new();
-    let mut covered_right_tokens: HashSet<usize> = HashSet::new();
+    let mut covered_left = vec![false; left_tokens.len()];
+    let mut covered_right = vec![false; right_tokens.len()];
     let mut covered_left_lines: HashSet<usize> = HashSet::new();
 
     for run in &merged {
@@ -327,12 +344,8 @@ pub fn extract_matched_passages(
         let denom = l_span.max(r_span);
         let similarity = (run.matched_tokens as f64 / denom as f64).clamp(0.0, 1.0);
 
-        for t in run.l_start..run.l_end {
-            covered_left_tokens.insert(t);
-        }
-        for t in run.r_start..run.r_end {
-            covered_right_tokens.insert(t);
-        }
+        covered_left[run.l_start..run.l_end].fill(true);
+        covered_right[run.r_start..run.r_end].fill(true);
 
         let left_start_line = left_tokens[run.l_start].line;
         let left_end_line = left_tokens[run.l_end - 1].end_line.max(left_start_line);
@@ -367,8 +380,16 @@ pub fn extract_matched_passages(
         });
     }
 
+    let covered_left_count = covered_left.iter().filter(|&&b| b).count();
+    let covered_right_count = covered_right.iter().filter(|&&b| b).count();
+    let token_coverage_left = covered_left_count as f64 / left_tokens.len() as f64;
+    let token_coverage_right = covered_right_count as f64 / right_tokens.len() as f64;
+
     // Supplement with `StructuralAst` passages for matching AST subtrees not already covered by token runs.
-    if let (Some(l_ast), Some(r_ast)) = (left_ast, right_ast) {
+    // Skip when token passages already cover almost the entire document pair.
+    if (token_coverage_left < 0.85 || token_coverage_right < 0.85)
+        && let (Some(l_ast), Some(r_ast)) = (left_ast, right_ast)
+    {
         let ast_matches = find_similar_ast_subtrees(l_ast, r_ast, 0.72);
         for am in ast_matches {
             let already_covered = passages.iter().any(|p| {
@@ -419,9 +440,7 @@ pub fn extract_matched_passages(
             .then_with(|| b.matched_tokens.cmp(&a.matched_tokens))
     });
 
-    let matched_tokens = covered_left_tokens.len().min(covered_right_tokens.len());
-    let token_coverage_left = covered_left_tokens.len() as f64 / left_tokens.len() as f64;
-    let token_coverage_right = covered_right_tokens.len() as f64 / right_tokens.len() as f64;
+    let matched_tokens = covered_left_count.min(covered_right_count);
 
     PassageExtraction {
         passages,
@@ -448,22 +467,41 @@ fn collect_winnow_seeds(
         }
     }
 
-    let mut seeds = Vec::new();
-    for (hash, l_starts) in left_by_hash {
-        if let Some(r_starts) = right_by_hash.get(&hash) {
-            if l_starts.len().saturating_mul(r_starts.len()) <= MAX_SEED_PAIRS_PER_HASH {
-                for &ls in &l_starts {
-                    for &rs in r_starts {
-                        seeds.push((ls, rs));
+    // Prioritize rarest (most distinctive) shared fingerprints first so true alignment anchors
+    // are always extended before repetitive boilerplate (e.g., SQL `INSERT` rows).
+    let mut shared_entries: Vec<(usize, Vec<usize>, &Vec<usize>)> = left_by_hash
+        .into_iter()
+        .filter_map(|(hash, l_starts)| {
+            let r_starts = right_by_hash.get(&hash)?;
+            let product = l_starts.len().saturating_mul(r_starts.len());
+            Some((product, l_starts, r_starts))
+        })
+        .collect();
+    shared_entries.sort_unstable_by_key(|(product, _, _)| *product);
+
+    let mut seeds = Vec::with_capacity(shared_entries.len().min(MAX_TOTAL_SEEDS));
+    for (product, l_starts, r_starts) in shared_entries {
+        if seeds.len() >= MAX_TOTAL_SEEDS {
+            break;
+        }
+        if product <= MAX_SEED_PAIRS_PER_HASH {
+            for &ls in &l_starts {
+                for &rs in r_starts {
+                    seeds.push((ls, rs));
+                    if seeds.len() >= MAX_TOTAL_SEEDS {
+                        return seeds;
                     }
                 }
-            } else {
-                // Subsample evenly to stay fast on pathological repetitive boilerplate.
-                let l_step = (l_starts.len() / 12).max(1);
-                let r_step = (r_starts.len() / 10).max(1);
-                for &ls in l_starts.iter().step_by(l_step).take(12) {
-                    for &rs in r_starts.iter().step_by(r_step).take(10) {
-                        seeds.push((ls, rs));
+            }
+        } else {
+            // Subsample evenly to stay fast on pathological repetitive boilerplate.
+            let l_step = (l_starts.len() / 12).max(1);
+            let r_step = (r_starts.len() / 10).max(1);
+            for &ls in l_starts.iter().step_by(l_step).take(12) {
+                for &rs in r_starts.iter().step_by(r_step).take(10) {
+                    seeds.push((ls, rs));
+                    if seeds.len() >= MAX_TOTAL_SEEDS {
+                        return seeds;
                     }
                 }
             }

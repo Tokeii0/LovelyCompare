@@ -46,6 +46,13 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 directories = "6"
 
+# Universal pure-Rust archive decompression & filename encoding
+bzip2-rs = "0.1"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["xz", "std"] }
+ruzstd = "0.9"
+unrar-rs = { version = "0.16", default-features = false, features = ["crypto-rust"] }
+encoding_rs = "0.8"
+
 # UI foundation: GPUI Kit 1.1 (default backend gpui-pre selected in lc-app; optional gpui-fast feature)
 gpui-kit = { version = "1.1", default-features = false, features = ["component", "assets", "x11", "web-threads"] }
 

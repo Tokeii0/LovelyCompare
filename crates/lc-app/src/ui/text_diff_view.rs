@@ -193,12 +193,12 @@ impl TextDiffView {
 
         let left_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("file:///E:/left.rs  |  git://...  |  zip://...")
+                .placeholder("file:///E:/left.rs  |  zip:// | tar:// | 7z:// | rar:// | git://")
                 .default_value(initial_left_path)
         });
         let right_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("file:///E:/right.rs  |  git://...  |  zip://...")
+                .placeholder("file:///E:/right.rs  |  zip:// | tar:// | 7z:// | rar:// | git://")
                 .default_value(initial_right_path)
         });
         let inline_edit_input = cx.new(|cx| {
@@ -572,7 +572,10 @@ impl TextDiffView {
 
         let left_doc = match &profile.left {
             Some(uri) => match router.read_bytes(uri) {
-                Ok(bytes) => EditableTextDoc::from_bytes(&bytes, None),
+                Ok(bytes) => {
+                    let effective = maybe_decompress_single_stream(uri, bytes);
+                    EditableTextDoc::from_bytes(&effective, None)
+                }
                 Err(err) => {
                     errors.push(format!("Left: {err}"));
                     EditableTextDoc::from_text("")
@@ -583,7 +586,10 @@ impl TextDiffView {
 
         let right_doc = match &profile.right {
             Some(uri) => match router.read_bytes(uri) {
-                Ok(bytes) => EditableTextDoc::from_bytes(&bytes, None),
+                Ok(bytes) => {
+                    let effective = maybe_decompress_single_stream(uri, bytes);
+                    EditableTextDoc::from_bytes(&effective, None)
+                }
                 Err(err) => {
                     errors.push(format!("Right: {err}"));
                     EditableTextDoc::from_text("")
@@ -624,7 +630,8 @@ impl TextDiffView {
 
     fn active_grammar_rules(&self) -> Vec<lc_core::GrammarRule> {
         let fname = self.effective_filename();
-        let ext = fname.rsplit('.').next().unwrap_or("");
+        let effective = strip_single_compression_suffix(&fname);
+        let ext = effective.rsplit('.').next().unwrap_or("");
         let builtin = FileFormatRule::builtin_defaults();
         FileFormatRule::find_for_extension(&builtin, ext)
             .map(|r| r.grammars.clone())
@@ -659,7 +666,8 @@ impl TextDiffView {
         };
 
         let filename = self.effective_filename();
-        let ast_result = ast_diff_for_path(&left_text, &right_text, &filename).ok();
+        let ast_filename = strip_single_compression_suffix(&filename);
+        let ast_result = ast_diff_for_path(&left_text, &right_text, ast_filename).ok();
         let mut noise_hidden = 0usize;
 
         if self.ast_semantic_mode {
@@ -1108,11 +1116,12 @@ impl TextDiffView {
     fn recompute_syntax_internal(&mut self) {
         self.resolved_language = if self.selected_language == "auto" {
             let fname = self.effective_filename();
+            let lang_fname = strip_single_compression_suffix(&fname);
             let first_line = self
                 .left_doc
                 .line(0)
                 .or_else(|| self.right_doc.line(0));
-            detect_language(Some(&fname), first_line)
+            detect_language(Some(lang_fname), first_line)
         } else {
             self.selected_language.clone()
         };
@@ -4506,4 +4515,92 @@ mod tests {
         assert!(md.contains("## Review Annotations"));
         assert!(md.contains("Verify top header change with security team"));
     }
+
+    #[test]
+    fn single_compressed_text_files_decompress_and_strip_suffix_for_syntax() {
+        use super::{maybe_decompress_single_stream, strip_single_compression_suffix};
+        use lc_core::VfsUri;
+
+        assert_eq!(strip_single_compression_suffix("index.html.gz"), "index.html");
+        assert_eq!(
+            strip_single_compression_suffix("index-rCuvksPg.js.gz"),
+            "index-rCuvksPg.js"
+        );
+        assert_eq!(strip_single_compression_suffix("dump.sql.bz2"), "dump.sql");
+        assert_eq!(strip_single_compression_suffix("app.log.xz"), "app.log");
+        assert_eq!(strip_single_compression_suffix("data.json.zst"), "data.json");
+        assert_eq!(strip_single_compression_suffix("archive.tar.gz"), "archive.tar.gz");
+        assert_eq!(strip_single_compression_suffix("main.rs"), "main.rs");
+
+        assert_eq!(
+            lc_diff::detect_language(Some(strip_single_compression_suffix("index.html.gz")), None),
+            "html"
+        );
+        assert_eq!(
+            lc_diff::detect_language(
+                Some(strip_single_compression_suffix("index-rCuvksPg.js.gz")),
+                None
+            ),
+            "javascript"
+        );
+
+        fn gzip_stored(payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+            let len = payload.len() as u16;
+            let nlen = !len;
+            out.push(0x01);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(payload);
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in payload {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            out.extend_from_slice(&(!crc).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out
+        }
+
+        let gz_html = gzip_stored(b"<h1>Hello</h1>\n");
+        let uri = VfsUri::zip("E:/html.zip", "index.html.gz");
+        let decoded = maybe_decompress_single_stream(&uri, gz_html.clone());
+        assert_eq!(String::from_utf8_lossy(&decoded), "<h1>Hello</h1>\n");
+
+        // Non-compressed URI leaves bytes untouched.
+        let plain_uri = VfsUri::zip("E:/html.zip", "index.html");
+        assert_eq!(maybe_decompress_single_stream(&plain_uri, gz_html.clone()), gz_html);
+    }
+}
+
+fn strip_single_compression_suffix(filename: &str) -> &str {
+    if !VfsUri::is_single_compressed_path(std::path::Path::new(filename)) {
+        return filename;
+    }
+    for suffix in [".gz", ".bz2", ".xz", ".zst"] {
+        if filename.len() > suffix.len()
+            && filename[filename.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return &filename[..filename.len() - suffix.len()];
+        }
+    }
+    filename
+}
+
+fn maybe_decompress_single_stream(uri: &VfsUri, bytes: Vec<u8>) -> Vec<u8> {
+    let is_single_compressed = uri
+        .file_name()
+        .is_some_and(|name| VfsUri::is_single_compressed_path(std::path::Path::new(&name)));
+    if is_single_compressed
+        && let Some(decompressed) = lc_vfs::decompress_single_stream(&bytes)
+    {
+        return decompressed;
+    }
+    bytes
 }

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -115,9 +115,13 @@ pub struct ApkAnalysis {
     pub warnings: Vec<String>,
 }
 
-/// Read an APK/AAB file from disk and perform full forensic analysis.
+/// Read an APK/AAB/XAPK archive, standalone `.dex` file, unpacked DEX `.zip` bundle, or
+/// unpacked APK/DEX directory from disk and perform full forensic analysis.
 pub fn analyze_apk_file(path: impl AsRef<Path>) -> ApkResult<ApkAnalysis> {
     let path_ref = path.as_ref();
+    if path_ref.is_dir() {
+        return analyze_apk_dir(path_ref);
+    }
     let bytes = std::fs::read(path_ref)?;
     let name = path_ref
         .file_name()
@@ -129,33 +133,23 @@ pub fn analyze_apk_file(path: impl AsRef<Path>) -> ApkResult<ApkAnalysis> {
     Ok(analysis)
 }
 
-/// Perform full forensic analysis on an in-memory APK/AAB byte buffer.
+/// Perform full forensic analysis on an in-memory APK/AAB/DEX-ZIP archive or standalone `.dex`
+/// byte buffer.
 pub fn analyze_apk_bytes(name: impl Into<String>, bytes: &[u8]) -> ApkResult<ApkAnalysis> {
     let file_name = name.into();
     let file_size = bytes.len() as u64;
     let sha256 = to_lower_hex(sha2::Sha256::digest(bytes).as_slice());
     let blake3 = blake3::hash(bytes).to_hex().to_string();
 
+    if is_dex_magic(bytes) {
+        return analyze_standalone_dex_bytes(file_name, bytes, sha256, blake3);
+    }
+
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| {
         ApkError::InvalidArchive(format!("{file_name}: failed to open ZIP/APK archive: {e}"))
     })?;
 
-    let mut entries: BTreeMap<String, ApkArchiveEntry> = BTreeMap::new();
-    let mut category_sizes: BTreeMap<ApkEntryCategory, CategorySizeStats> = BTreeMap::new();
-    for cat in ApkEntryCategory::ALL {
-        category_sizes.insert(cat, CategorySizeStats::default());
-    }
-
-    let mut native_libs: BTreeMap<String, Vec<NativeLibInfo>> = BTreeMap::new();
-    let mut manifest_bytes: Option<Vec<u8>> = None;
-    let mut dex_blobs: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut resources_bytes: Option<Vec<u8>> = None;
-    let mut v1_sig_files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut has_manifest_mf = false;
-    let mut warnings: Vec<String> = Vec::new();
-
-    let mut total_compressed_size = 0u64;
-    let mut total_uncompressed_size = 0u64;
+    let mut acc = ApkArtifactAccumulator::new();
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| {
@@ -165,10 +159,7 @@ pub fn analyze_apk_bytes(name: impl Into<String>, bytes: &[u8]) -> ApkResult<Apk
             continue;
         }
 
-        let raw_name = entry
-            .name()
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
+        let raw_name = decode_zip_entry_name(entry.name_raw());
         let path = normalize_apk_path(&raw_name);
         if path.is_empty() {
             continue;
@@ -178,29 +169,15 @@ pub fn analyze_apk_bytes(name: impl Into<String>, bytes: &[u8]) -> ApkResult<Apk
         let uncompressed_size = entry.size();
         let crc32 = entry.crc32();
         let compression_method = format!("{:?}", entry.compression());
-        let category = classify_apk_entry(&path);
 
         if uncompressed_size > MAX_ENTRY_DECOMPRESSED_BYTES {
-            warnings.push(format!(
-                "Skipped hashing oversized entry '{path}' ({uncompressed_size} bytes)"
-            ));
-            let rec = ApkArchiveEntry {
-                path: path.clone(),
-                category,
+            acc.record_oversized(
+                path,
                 compressed_size,
                 uncompressed_size,
                 crc32,
                 compression_method,
-                blake3: String::new(),
-            };
-            if let Some(stats) = category_sizes.get_mut(&category) {
-                stats.file_count += 1;
-                stats.compressed_size = stats.compressed_size.saturating_add(compressed_size);
-                stats.uncompressed_size = stats.uncompressed_size.saturating_add(uncompressed_size);
-            }
-            total_compressed_size = total_compressed_size.saturating_add(compressed_size);
-            total_uncompressed_size = total_uncompressed_size.saturating_add(uncompressed_size);
-            entries.insert(path, rec);
+            );
             continue;
         }
 
@@ -210,47 +187,267 @@ pub fn analyze_apk_bytes(name: impl Into<String>, bytes: &[u8]) -> ApkResult<Apk
             .take(MAX_ENTRY_DECOMPRESSED_BYTES)
             .read_to_end(&mut data)
         {
-            warnings.push(format!("Failed to decompress entry '{path}': {e}"));
+            acc.warnings
+                .push(format!("Failed to decompress entry '{path}': {e}"));
             continue;
         }
 
-        let entry_blake3 = blake3::hash(&data).to_hex().to_string();
+        acc.record_entry(
+            path,
+            data,
+            compressed_size,
+            uncompressed_size,
+            crc32,
+            compression_method,
+        );
+    }
 
-        if let Some(stats) = category_sizes.get_mut(&category) {
+    Ok(acc.finalize(file_name, None, file_size, sha256, blake3, Some(bytes)))
+}
+
+/// Analyze a standalone Dalvik `.dex` byte buffer directly as a single-DEX [`ApkAnalysis`].
+fn analyze_standalone_dex_bytes(
+    file_name: String,
+    bytes: &[u8],
+    sha256: String,
+    blake3: String,
+) -> ApkResult<ApkAnalysis> {
+    let file_size = bytes.len() as u64;
+    let parsed_dex = parse_dex_file(&file_name, bytes)?;
+    let dex = aggregate_dex_files(vec![parsed_dex]);
+
+    let entry_path = {
+        let norm = normalize_apk_path(&file_name);
+        if norm.is_empty() {
+            "classes.dex".to_string()
+        } else {
+            norm
+        }
+    };
+
+    let mut category_sizes: BTreeMap<ApkEntryCategory, CategorySizeStats> = BTreeMap::new();
+    for cat in ApkEntryCategory::ALL {
+        category_sizes.insert(cat, CategorySizeStats::default());
+    }
+    if let Some(stats) = category_sizes.get_mut(&ApkEntryCategory::Dex) {
+        stats.file_count = 1;
+        stats.compressed_size = file_size;
+        stats.uncompressed_size = file_size;
+    }
+
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        entry_path.clone(),
+        ApkArchiveEntry {
+            path: entry_path,
+            category: ApkEntryCategory::Dex,
+            compressed_size: file_size,
+            uncompressed_size: file_size,
+            crc32: compute_crc32(bytes),
+            compression_method: "Raw".to_string(),
+            blake3: blake3.clone(),
+        },
+    );
+
+    Ok(ApkAnalysis {
+        file_name,
+        file_path: None,
+        file_size,
+        total_compressed_size: file_size,
+        total_uncompressed_size: file_size,
+        sha256,
+        blake3,
+        entry_count: 1,
+        entries,
+        category_sizes,
+        native_libs: BTreeMap::new(),
+        manifest: None,
+        manifest_error: None,
+        dex,
+        resources: None,
+        signature: ApkSignatureInfo::default(),
+        warnings: Vec::new(),
+    })
+}
+
+/// Walk an unpacked DEX folder or unpacked APK directory and analyze all `.dex` files (plus
+/// `AndroidManifest.xml`, `resources.arsc`, native `.so` libraries, and v1 signatures if present).
+fn analyze_apk_dir(dir: &Path) -> ApkResult<ApkAnalysis> {
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("unpacked_apk")
+        .to_string();
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack: Vec<(String, PathBuf)> = vec![(String::new(), dir.to_path_buf())];
+
+    while let Some((rel_prefix, current_dir)) = stack.pop() {
+        let read_dir = std::fs::read_dir(&current_dir)?;
+        for entry_res in read_dir {
+            let entry = entry_res?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let full_path = entry.path();
+            if ft.is_dir() {
+                stack.push((rel, full_path));
+            } else if ft.is_file() {
+                let norm = normalize_apk_path(&rel);
+                if !norm.is_empty() {
+                    files.push((norm, full_path));
+                }
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut acc = ApkArtifactAccumulator::new();
+    let mut dir_sha256 = sha2::Sha256::new();
+    let mut dir_blake3 = blake3::Hasher::new();
+
+    for (rel_path, full_path) in files {
+        let meta = match std::fs::metadata(&full_path) {
+            Ok(m) => m,
+            Err(e) => {
+                acc.warnings
+                    .push(format!("Failed to stat '{rel_path}': {e}"));
+                continue;
+            }
+        };
+        let file_len = meta.len();
+
+        if file_len > MAX_ENTRY_DECOMPRESSED_BYTES {
+            acc.record_oversized(rel_path.clone(), file_len, file_len, 0, "File".to_string());
+            dir_sha256.update(rel_path.as_bytes());
+            dir_sha256.update(b"\0");
+            dir_sha256.update(file_len.to_le_bytes());
+            dir_blake3.update(rel_path.as_bytes());
+            dir_blake3.update(b"\0");
+            dir_blake3.update(&file_len.to_le_bytes());
+            continue;
+        }
+
+        let data = match std::fs::read(&full_path) {
+            Ok(b) => b,
+            Err(e) => {
+                acc.warnings
+                    .push(format!("Failed to read '{rel_path}': {e}"));
+                continue;
+            }
+        };
+        let crc32 = compute_crc32(&data);
+        let entry_hash = acc.record_entry(
+            rel_path.clone(),
+            data,
+            file_len,
+            file_len,
+            crc32,
+            "File".to_string(),
+        );
+        dir_sha256.update(rel_path.as_bytes());
+        dir_sha256.update(b"\0");
+        dir_sha256.update(file_len.to_le_bytes());
+        dir_sha256.update(b"\0");
+        dir_sha256.update(entry_hash.as_bytes());
+        dir_sha256.update(b"\n");
+
+        dir_blake3.update(rel_path.as_bytes());
+        dir_blake3.update(b"\0");
+        dir_blake3.update(&file_len.to_le_bytes());
+        dir_blake3.update(b"\0");
+        dir_blake3.update(entry_hash.as_bytes());
+        dir_blake3.update(b"\n");
+    }
+
+    if acc.manifest_bytes.is_none() && acc.dex_blobs.is_empty() && acc.extra_dex_blobs.is_empty() {
+        return Err(ApkError::InvalidArchive(format!(
+            "{dir_name}: directory contains neither AndroidManifest.xml nor any .dex files"
+        )));
+    }
+
+    let file_size = acc.total_uncompressed_size;
+    let sha256 = to_lower_hex(dir_sha256.finalize().as_slice());
+    let blake3 = dir_blake3.finalize().to_hex().to_string();
+
+    Ok(acc.finalize(
+        dir_name,
+        Some(dir.to_string_lossy().into_owned()),
+        file_size,
+        sha256,
+        blake3,
+        None,
+    ))
+}
+
+struct ApkArtifactAccumulator {
+    entries: BTreeMap<String, ApkArchiveEntry>,
+    category_sizes: BTreeMap<ApkEntryCategory, CategorySizeStats>,
+    native_libs: BTreeMap<String, Vec<NativeLibInfo>>,
+    manifest_bytes: Option<Vec<u8>>,
+    dex_blobs: Vec<(String, Vec<u8>)>,
+    extra_dex_blobs: Vec<(String, Vec<u8>)>,
+    resources_bytes: Option<Vec<u8>>,
+    v1_sig_files: Vec<(String, Vec<u8>)>,
+    has_manifest_mf: bool,
+    warnings: Vec<String>,
+    total_compressed_size: u64,
+    total_uncompressed_size: u64,
+}
+
+impl ApkArtifactAccumulator {
+    fn new() -> Self {
+        let mut category_sizes = BTreeMap::new();
+        for cat in ApkEntryCategory::ALL {
+            category_sizes.insert(cat, CategorySizeStats::default());
+        }
+        Self {
+            entries: BTreeMap::new(),
+            category_sizes,
+            native_libs: BTreeMap::new(),
+            manifest_bytes: None,
+            dex_blobs: Vec::new(),
+            extra_dex_blobs: Vec::new(),
+            resources_bytes: None,
+            v1_sig_files: Vec::new(),
+            has_manifest_mf: false,
+            warnings: Vec::new(),
+            total_compressed_size: 0,
+            total_uncompressed_size: 0,
+        }
+    }
+
+    fn record_oversized(
+        &mut self,
+        path: String,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        crc32: u32,
+        compression_method: String,
+    ) {
+        let category = classify_apk_entry(&path);
+        self.warnings.push(format!(
+            "Skipped hashing oversized entry '{path}' ({uncompressed_size} bytes)"
+        ));
+        if let Some(stats) = self.category_sizes.get_mut(&category) {
             stats.file_count += 1;
             stats.compressed_size = stats.compressed_size.saturating_add(compressed_size);
             stats.uncompressed_size = stats.uncompressed_size.saturating_add(uncompressed_size);
         }
-        total_compressed_size = total_compressed_size.saturating_add(compressed_size);
-        total_uncompressed_size = total_uncompressed_size.saturating_add(uncompressed_size);
-
-        // Route forensic artifacts for specialized parsers
-        if path == "AndroidManifest.xml"
-            || (manifest_bytes.is_none() && path.ends_with("/AndroidManifest.xml"))
-        {
-            manifest_bytes = Some(data);
-        } else if is_dex_entry(&path) {
-            dex_blobs.push((path.clone(), data));
-        } else if path == "resources.arsc" {
-            resources_bytes = Some(data);
-        } else if let Some((abi, lib_name)) = parse_native_lib_path(&path) {
-            let elf_arch = detect_elf_arch(&data);
-            native_libs.entry(abi.clone()).or_default().push(NativeLibInfo {
-                abi,
-                name: lib_name,
-                path: path.clone(),
-                compressed_size,
-                uncompressed_size,
-                blake3: entry_blake3.clone(),
-                elf_arch,
-            });
-        } else if is_v1_sig_block_entry(&path) {
-            v1_sig_files.push((path.clone(), data));
-        } else if path.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
-            has_manifest_mf = true;
-        }
-
-        entries.insert(
+        self.total_compressed_size = self.total_compressed_size.saturating_add(compressed_size);
+        self.total_uncompressed_size = self
+            .total_uncompressed_size
+            .saturating_add(uncompressed_size);
+        self.entries.insert(
             path.clone(),
             ApkArchiveEntry {
                 path,
@@ -259,79 +456,219 @@ pub fn analyze_apk_bytes(name: impl Into<String>, bytes: &[u8]) -> ApkResult<Apk
                 uncompressed_size,
                 crc32,
                 compression_method,
-                blake3: entry_blake3,
+                blake3: String::new(),
             },
         );
     }
 
-    // Sort native libs deterministically within each ABI
-    for libs in native_libs.values_mut() {
-        libs.sort_by(|a, b| a.name.cmp(&b.name));
+    fn record_entry(
+        &mut self,
+        path: String,
+        data: Vec<u8>,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        crc32: u32,
+        compression_method: String,
+    ) -> String {
+        let category = classify_apk_entry(&path);
+        let entry_blake3 = blake3::hash(&data).to_hex().to_string();
+
+        if let Some(stats) = self.category_sizes.get_mut(&category) {
+            stats.file_count += 1;
+            stats.compressed_size = stats.compressed_size.saturating_add(compressed_size);
+            stats.uncompressed_size = stats.uncompressed_size.saturating_add(uncompressed_size);
+        }
+        self.total_compressed_size = self.total_compressed_size.saturating_add(compressed_size);
+        self.total_uncompressed_size = self
+            .total_uncompressed_size
+            .saturating_add(uncompressed_size);
+
+        // Route forensic artifacts for specialized parsers
+        if path == "AndroidManifest.xml"
+            || (self.manifest_bytes.is_none() && path.ends_with("/AndroidManifest.xml"))
+        {
+            self.manifest_bytes = Some(data);
+        } else if is_dex_entry(&path) {
+            self.dex_blobs.push((path.clone(), data));
+        } else if path.to_ascii_lowercase().ends_with(".dex") && is_dex_magic(&data) {
+            self.extra_dex_blobs.push((path.clone(), data));
+        } else if path == "resources.arsc"
+            || (self.resources_bytes.is_none() && path.ends_with("/resources.arsc"))
+        {
+            self.resources_bytes = Some(data);
+        } else if let Some((abi, lib_name)) = parse_native_lib_path(&path) {
+            let elf_arch = detect_elf_arch(&data);
+            self.native_libs
+                .entry(abi.clone())
+                .or_default()
+                .push(NativeLibInfo {
+                    abi,
+                    name: lib_name,
+                    path: path.clone(),
+                    compressed_size,
+                    uncompressed_size,
+                    blake3: entry_blake3.clone(),
+                    elf_arch,
+                });
+        } else if is_v1_sig_block_entry(&path) {
+            self.v1_sig_files.push((path.clone(), data));
+        } else if path.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
+            self.has_manifest_mf = true;
+        }
+
+        self.entries.insert(
+            path.clone(),
+            ApkArchiveEntry {
+                path,
+                category,
+                compressed_size,
+                uncompressed_size,
+                crc32,
+                compression_method,
+                blake3: entry_blake3.clone(),
+            },
+        );
+        entry_blake3
     }
 
-    // Parse AndroidManifest.xml
-    let (manifest, manifest_error) = match manifest_bytes {
-        Some(ref raw) => match parse_android_manifest(raw) {
-            Ok(m) => (Some(m), None),
-            Err(e) => {
-                let msg = e.to_string();
-                warnings.push(format!("AndroidManifest.xml parse error: {msg}"));
-                (None, Some(msg))
-            }
-        },
-        None => (
-            None,
-            Some("AndroidManifest.xml not found in archive".to_string()),
-        ),
-    };
+    fn finalize(
+        mut self,
+        file_name: String,
+        file_path: Option<String>,
+        file_size: u64,
+        sha256: String,
+        blake3: String,
+        raw_archive_bytes: Option<&[u8]>,
+    ) -> ApkAnalysis {
+        // Sort native libs deterministically within each ABI
+        for libs in self.native_libs.values_mut() {
+            libs.sort_by(|a, b| a.name.cmp(&b.name));
+        }
 
-    // Parse all DEX files in natural order (classes.dex, classes2.dex, ..., classes10.dex)
-    dex_blobs.sort_by_key(|a| dex_sort_key(&a.0));
-    let mut parsed_dex = Vec::with_capacity(dex_blobs.len());
-    for (dex_name, dex_data) in dex_blobs {
-        match parse_dex_file(&dex_name, &dex_data) {
-            Ok(d) => parsed_dex.push(d),
-            Err(e) => warnings.push(format!("DEX parse error ({dex_name}): {e}")),
+        // If no standard root/AAB `classes*.dex` entries were found (e.g. an unpacked DEX ZIP
+        // with a wrapper folder or custom `.dex` filenames), promote all valid DEX blobs found.
+        if self.dex_blobs.is_empty() && !self.extra_dex_blobs.is_empty() {
+            for (dex_path, _) in &self.extra_dex_blobs {
+                if let Some(entry) = self.entries.get_mut(dex_path)
+                    && entry.category != ApkEntryCategory::Dex
+                {
+                    let old_cat = entry.category;
+                    if let Some(old_stats) = self.category_sizes.get_mut(&old_cat) {
+                        old_stats.file_count = old_stats.file_count.saturating_sub(1);
+                        old_stats.compressed_size = old_stats
+                            .compressed_size
+                            .saturating_sub(entry.compressed_size);
+                        old_stats.uncompressed_size = old_stats
+                            .uncompressed_size
+                            .saturating_sub(entry.uncompressed_size);
+                    }
+                    if let Some(dex_stats) = self.category_sizes.get_mut(&ApkEntryCategory::Dex) {
+                        dex_stats.file_count += 1;
+                        dex_stats.compressed_size = dex_stats
+                            .compressed_size
+                            .saturating_add(entry.compressed_size);
+                        dex_stats.uncompressed_size = dex_stats
+                            .uncompressed_size
+                            .saturating_add(entry.uncompressed_size);
+                    }
+                    entry.category = ApkEntryCategory::Dex;
+                }
+            }
+            self.dex_blobs = self.extra_dex_blobs;
+        }
+
+        // Parse AndroidManifest.xml (optional for unpacked DEX bundles/folders)
+        let has_dex_files = !self.dex_blobs.is_empty();
+        let (manifest, manifest_error) = match self.manifest_bytes {
+            Some(ref raw) => match parse_android_manifest(raw) {
+                Ok(m) => (Some(m), None),
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.warnings
+                        .push(format!("AndroidManifest.xml parse error: {msg}"));
+                    (None, Some(msg))
+                }
+            },
+            None if has_dex_files => (None, None),
+            None => (
+                None,
+                Some("AndroidManifest.xml not found in archive".to_string()),
+            ),
+        };
+
+        // Parse all DEX files in natural order (classes.dex, classes2.dex, ..., classes10.dex)
+        self.dex_blobs.sort_by_key(|a| dex_sort_key(&a.0));
+        let mut parsed_dex = Vec::with_capacity(self.dex_blobs.len());
+        for (dex_name, dex_data) in self.dex_blobs {
+            match parse_dex_file(&dex_name, &dex_data) {
+                Ok(d) => parsed_dex.push(d),
+                Err(e) => self.warnings.push(format!("DEX parse error ({dex_name}): {e}")),
+            }
+        }
+        let dex = aggregate_dex_files(parsed_dex);
+
+        // Parse resources.arsc if present
+        let resources = match self.resources_bytes {
+            Some(ref raw) => match parse_resources_arsc(raw) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    self.warnings
+                        .push(format!("resources.arsc parse error: {e}"));
+                    None
+                }
+            },
+            None => None,
+        };
+
+        // Inspect v1 + v2/v3/v3.1 signatures
+        self.v1_sig_files.sort_by(|a, b| a.0.cmp(&b.0));
+        let signature = inspect_apk_signatures(
+            raw_archive_bytes.unwrap_or(&[]),
+            &self.v1_sig_files,
+            self.has_manifest_mf,
+        );
+
+        let entry_count = self.entries.len();
+        ApkAnalysis {
+            file_name,
+            file_path,
+            file_size,
+            total_compressed_size: self.total_compressed_size,
+            total_uncompressed_size: self.total_uncompressed_size,
+            sha256,
+            blake3,
+            entry_count,
+            entries: self.entries,
+            category_sizes: self.category_sizes,
+            native_libs: self.native_libs,
+            manifest,
+            manifest_error,
+            dex,
+            resources,
+            signature,
+            warnings: self.warnings,
         }
     }
-    let dex = aggregate_dex_files(parsed_dex);
+}
 
-    // Parse resources.arsc if present
-    let resources = match resources_bytes {
-        Some(ref raw) => match parse_resources_arsc(raw) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                warnings.push(format!("resources.arsc parse error: {e}"));
-                None
-            }
-        },
-        None => None,
-    };
+/// Returns `true` if `bytes` start with the Dalvik DEX magic prefix (`b"dex\n"`).
+pub fn is_dex_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[0..4] == b"dex\n"
+}
 
-    // Inspect v1 + v2/v3/v3.1 signatures
-    v1_sig_files.sort_by(|a, b| a.0.cmp(&b.0));
-    let signature = inspect_apk_signatures(bytes, &v1_sig_files, has_manifest_mf);
+/// Decode raw ZIP entry filename bytes, preferring strict UTF-8 and falling back to GB18030
+/// (superset of GBK/CP936 used by Windows Chinese ZIP utilities).
+pub(crate) fn decode_zip_entry_name(raw: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return utf8.to_string();
+    }
+    encoding_rs::GB18030.decode(raw).0.into_owned()
+}
 
-    let entry_count = entries.len();
-    Ok(ApkAnalysis {
-        file_name,
-        file_path: None,
-        file_size,
-        total_compressed_size,
-        total_uncompressed_size,
-        sha256,
-        blake3,
-        entry_count,
-        entries,
-        category_sizes,
-        native_libs,
-        manifest,
-        manifest_error,
-        dex,
-        resources,
-        signature,
-        warnings,
-    })
+fn compute_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
 }
 
 /// Classify a normalized APK archive path into its [`ApkEntryCategory`].
@@ -377,12 +714,16 @@ fn is_dex_entry(path: &str) -> bool {
 
 fn dex_sort_key(path: &str) -> (usize, String) {
     let fname = path.rsplit('/').next().unwrap_or(path);
-    let stem = fname.strip_suffix(".dex").unwrap_or(fname);
-    let num_str = stem.strip_prefix("classes").unwrap_or("");
-    let idx = if num_str.is_empty() {
-        1usize
+    let lower = fname.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".dex").unwrap_or(&lower);
+    let idx = if let Some(num_str) = stem.strip_prefix("classes") {
+        if num_str.is_empty() {
+            1usize
+        } else {
+            num_str.parse::<usize>().unwrap_or(usize::MAX)
+        }
     } else {
-        num_str.parse::<usize>().unwrap_or(usize::MAX)
+        usize::MAX
     };
     (idx, path.to_string())
 }

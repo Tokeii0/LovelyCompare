@@ -6,8 +6,8 @@ use tree_sitter::Parser;
 use crate::ast_sim::{AstProfile, build_ast_profile_with_parser, compare_ast_profiles};
 use crate::hash::{EvidenceDigest, compute_digest_str};
 use crate::passages::{
-    LineSignatureProfile, MatchedPassage, build_line_signature_profile, compare_line_profiles,
-    extract_matched_passages,
+    LineSignatureProfile, MatchKind, MatchedPassage, build_line_signature_profile,
+    compare_line_profiles, extract_excerpt, extract_matched_passages,
 };
 use crate::tokenizer::{SourceLanguage, SourceToken, TokenizerOptions, tokenize};
 use crate::winnow::{WinnowProfile, compare_winnow_profiles, winnow_tokens};
@@ -265,7 +265,78 @@ pub fn compare_prepared(
     config: &SimilarityConfig,
     mode: ScoringMode,
 ) -> PairSimilarityMatch {
+    compare_prepared_with_threshold(left, right, config, mode, None)
+        .expect("unfiltered compare_prepared always returns a result")
+}
+
+/// Internal batch comparison path with an optional `min_threshold` early-exit that skips expensive
+/// seed-and-extend passage extraction on pairs that provably fall below `min_threshold`.
+pub(crate) fn compare_prepared_with_threshold(
+    left: &PreparedDocument,
+    right: &PreparedDocument,
+    config: &SimilarityConfig,
+    mode: ScoringMode,
+    min_threshold: Option<f64>,
+) -> Option<PairSimilarityMatch> {
     let cfg = config.sanitized();
+
+    // Exact byte-for-byte identity on non-empty code guarantees 1.00 score without O(N) seed-and-extend.
+    let exact_identical = !left.tokens.is_empty()
+        && left.digest.blake3 == right.digest.blake3
+        && left.digest.byte_len == right.digest.byte_len;
+
+    if exact_identical {
+        if let Some(th) = min_threshold
+            && 1.0 < th
+        {
+            return None;
+        }
+        let used_tree_sitter_ast = match (&left.ast, &right.ast) {
+            (Some(l), Some(r)) => l.used_tree_sitter && r.used_tree_sitter && l.ast_language == r.ast_language,
+            _ => false,
+        };
+        let left_lines: Vec<&str> = left.content.lines().collect();
+        let right_lines: Vec<&str> = right.content.lines().collect();
+        let l_start = left.tokens.first().map_or(1, |t| t.line);
+        let l_end = left.tokens.last().map_or(left_lines.len().max(1), |t| t.end_line.max(l_start));
+        let r_start = right.tokens.first().map_or(1, |t| t.line);
+        let r_end = right.tokens.last().map_or(right_lines.len().max(1), |t| t.end_line.max(r_start));
+        let passage = MatchedPassage {
+            left_start_line: l_start,
+            left_end_line: l_end,
+            right_start_line: r_start,
+            right_end_line: r_end,
+            matched_tokens: left.tokens.len(),
+            similarity: 1.0,
+            match_kind: MatchKind::Exact,
+            left_excerpt: extract_excerpt(&left_lines, l_start, l_end),
+            right_excerpt: extract_excerpt(&right_lines, r_start, r_end),
+        };
+        let breakdown = SimilarityBreakdown {
+            overall: 1.0,
+            token_winnow: 1.0,
+            ast_structural: if cfg.enable_ast { 1.0 } else { 0.0 },
+            line_similarity: 1.0,
+            containment_left_in_right: 1.0,
+            containment_right_in_left: 1.0,
+            matched_tokens: left.tokens.len(),
+            matched_lines: left.digest.line_count,
+        };
+        return Some(PairSimilarityMatch {
+            left_id: left.id.clone(),
+            right_id: right.id.clone(),
+            left_origin: left.origin.clone(),
+            right_origin: right.origin.clone(),
+            left_language: left.language,
+            right_language: right.language,
+            left_digest: left.digest.clone(),
+            right_digest: right.digest.clone(),
+            breakdown,
+            risk: PlagiarismRisk::Critical,
+            used_tree_sitter_ast,
+            passages: vec![passage],
+        });
+    }
 
     let winnow_sim = compare_winnow_profiles(&left.winnow, &right.winnow);
     let line_sim = compare_line_profiles(&left.line_profile, &right.line_profile);
@@ -273,6 +344,74 @@ pub fn compare_prepared(
         (Some(l_ast), Some(r_ast)) => Some(compare_ast_profiles(l_ast, r_ast)),
         _ => None,
     };
+
+    let ast_jaccard = ast_sim.map_or(0.0, |a| a.jaccard);
+    let ast_l_in_r = ast_sim.map_or(0.0, |a| a.containment_left_in_right);
+    let ast_r_in_l = ast_sim.map_or(0.0, |a| a.containment_right_in_left);
+    let used_tree_sitter_ast = ast_sim.is_some_and(|a| a.used_tree_sitter);
+
+    // Sound fast pre-filter in batch mode before running expensive seed-and-extend passage extraction.
+    if let Some(threshold) = min_threshold {
+        if (left.tokens.is_empty() || right.tokens.is_empty()) && threshold > 0.0 {
+            return None;
+        }
+        match mode {
+            ScoringMode::Pairwise => {
+                let symmetric = if cfg.enable_ast && ast_sim.is_some() {
+                    0.50 * winnow_sim.jaccard + 0.35 * ast_jaccard + 0.15 * line_sim.jaccard
+                } else {
+                    0.75 * winnow_sim.jaccard + 0.25 * line_sim.jaccard
+                };
+                if symmetric < threshold {
+                    let max_ast_cont = ast_l_in_r.max(ast_r_in_l);
+                    let max_line_cont = line_sim
+                        .containment_left_in_right
+                        .max(line_sim.containment_right_in_left);
+                    let max_winnow_cont = winnow_sim
+                        .containment_left_in_right
+                        .max(winnow_sim.containment_right_in_left);
+                    let min_toks = left.tokens.len().min(right.tokens.len());
+                    let boost_possible = (!cfg.enable_ast || max_ast_cont >= 0.55)
+                        && (min_toks < 32 || max_winnow_cont >= 0.20)
+                        && {
+                            let upper = if cfg.enable_ast && ast_sim.is_some() {
+                                0.55 + 0.30 * max_ast_cont + 0.15 * max_line_cont
+                            } else {
+                                0.80 + 0.20 * max_line_cont
+                            };
+                            upper >= threshold
+                        };
+                    if !boost_possible {
+                        return None;
+                    }
+                }
+            }
+            ScoringMode::SnippetContainment => {
+                let upper = if cfg.enable_ast && ast_sim.is_some() {
+                    0.55 + 0.30 * ast_l_in_r + 0.15 * line_sim.containment_left_in_right
+                } else {
+                    0.80 + 0.20 * line_sim.containment_left_in_right
+                };
+                if upper < threshold {
+                    return None;
+                }
+                if left.tokens.len() >= 64
+                    && winnow_sim.containment_left_in_right < 0.08
+                    && ast_l_in_r < 0.15
+                    && line_sim.containment_left_in_right < 0.15
+                {
+                    let conservative = if cfg.enable_ast && ast_sim.is_some() {
+                        0.55 * 0.25 + 0.30 * ast_l_in_r + 0.15 * line_sim.containment_left_in_right
+                    } else {
+                        0.80 * 0.25 + 0.20 * line_sim.containment_left_in_right
+                    };
+                    if conservative < threshold {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
 
     let extraction = extract_matched_passages(
         &left.content,
@@ -307,19 +446,7 @@ pub fn compare_prepared(
         winnow_sim.containment_right_in_left.clamp(0.0, 1.0)
     };
 
-    let ast_jaccard = ast_sim.map_or(0.0, |a| a.jaccard);
-    let ast_l_in_r = ast_sim.map_or(0.0, |a| a.containment_left_in_right);
-    let ast_r_in_l = ast_sim.map_or(0.0, |a| a.containment_right_in_left);
-    let used_tree_sitter_ast = ast_sim.is_some_and(|a| a.used_tree_sitter);
-
-    // Exact byte-for-byte identity on non-empty code guarantees ~1.00 score regardless of length.
-    let exact_identical = !left.tokens.is_empty()
-        && left.digest.blake3 == right.digest.blake3
-        && left.digest.byte_len == right.digest.byte_len;
-
-    let mut overall = if exact_identical {
-        1.0
-    } else if left.tokens.is_empty() || right.tokens.is_empty() {
+    let mut overall = if left.tokens.is_empty() || right.tokens.is_empty() {
         0.0
     } else {
         match mode {
@@ -378,6 +505,11 @@ pub fn compare_prepared(
     };
 
     overall = overall.clamp(0.0, 1.0);
+    if let Some(th) = min_threshold
+        && overall < th
+    {
+        return None;
+    }
 
     // Report ast_structural using the mode-appropriate view so snippet containment reports reflect AST containment cleanly.
     let reported_ast = match mode {
@@ -391,46 +523,18 @@ pub fn compare_prepared(
 
     let breakdown = SimilarityBreakdown {
         overall,
-        token_winnow: if exact_identical {
-            1.0
-        } else {
-            winnow_sim.jaccard.clamp(0.0, 1.0)
-        },
-        ast_structural: if exact_identical && cfg.enable_ast {
-            1.0
-        } else {
-            reported_ast
-        },
-        line_similarity: if exact_identical {
-            1.0
-        } else {
-            reported_line
-        },
-        containment_left_in_right: if exact_identical {
-            1.0
-        } else {
-            containment_left_in_right
-        },
-        containment_right_in_left: if exact_identical {
-            1.0
-        } else {
-            containment_right_in_left
-        },
-        matched_tokens: if exact_identical {
-            left.tokens.len()
-        } else {
-            extraction.matched_tokens
-        },
-        matched_lines: if exact_identical {
-            left.digest.line_count
-        } else {
-            extraction.matched_lines
-        },
+        token_winnow: winnow_sim.jaccard.clamp(0.0, 1.0),
+        ast_structural: reported_ast,
+        line_similarity: reported_line,
+        containment_left_in_right,
+        containment_right_in_left,
+        matched_tokens: extraction.matched_tokens,
+        matched_lines: extraction.matched_lines,
     };
 
     let risk = PlagiarismRisk::from_score(breakdown.overall);
 
-    PairSimilarityMatch {
+    Some(PairSimilarityMatch {
         left_id: left.id.clone(),
         right_id: right.id.clone(),
         left_origin: left.origin.clone(),
@@ -443,7 +547,7 @@ pub fn compare_prepared(
         risk,
         used_tree_sitter_ast,
         passages: extraction.passages,
-    }
+    })
 }
 
 /// Convenience helper: directly compare two in-memory source code strings symmetrically.

@@ -24,4 +24,7 @@ pub use report::{
     export_json_report, export_markdown_report, export_unified_patch,
 };
 pub use theme::{RgbaColor, SyntaxPalette, ThemeId, ThemePalette};
-pub use vfs_uri::{VfsScheme, VfsUri};
+pub use vfs_uri::{
+    VfsScheme, VfsUri, is_archive_file_path, is_single_compressed_path, is_tar_family_path,
+    is_zip_family_path,
+};

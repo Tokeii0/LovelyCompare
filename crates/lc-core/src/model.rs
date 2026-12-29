@@ -48,10 +48,11 @@ impl SessionKind {
         Self::AudioCompare,
     ];
 
-    /// Returns `true` if the extension represents an Android package archive (`.apk`, `.aab`, `.xapk`).
+    /// Returns `true` if the extension represents an Android package archive or DEX bytecode
+    /// (`.apk`, `.aab`, `.xapk`, `.dex`).
     pub fn is_apk_extension(ext: &str) -> bool {
         let lower = ext.trim_start_matches('.').to_ascii_lowercase();
-        matches!(lower.as_str(), "apk" | "aab" | "xapk")
+        matches!(lower.as_str(), "apk" | "aab" | "xapk" | "dex")
     }
 
     /// Localization key for this session kind's label.
@@ -83,18 +84,26 @@ impl SessionKind {
             return Self::FolderCompare;
         }
 
-        if matches!(left, VfsUri::SevenZ { inner, .. } if inner.is_empty())
-            || matches!(right, Some(VfsUri::SevenZ { inner, .. }) if inner.is_empty())
-        {
-            return Self::FolderCompare;
-        }
-
         let ext = left
             .extension()
             .or_else(|| right.and_then(|r| r.extension()));
 
         if ext.as_deref().is_some_and(Self::is_apk_extension) {
             return Self::ApkCompare;
+        }
+
+        let is_archive_root = |u: &VfsUri| {
+            matches!(
+                u,
+                VfsUri::Zip { inner, .. }
+                    | VfsUri::Tar { inner, .. }
+                    | VfsUri::SevenZ { inner, .. }
+                    | VfsUri::Rar { inner, .. }
+                    if inner.is_empty()
+            )
+        };
+        if is_archive_root(left) || right.is_some_and(is_archive_root) {
+            return Self::FolderCompare;
         }
 
         match ext.as_deref() {
@@ -112,7 +121,11 @@ impl SessionKind {
             }
             Some("json" | "jsonc" | "yaml" | "yml" | "toml" | "xml") => Self::StructuredCompare,
             Some("bin" | "wasm" | "obj" | "dat") => Self::HexCompare,
-            Some("zip" | "tar" | "gz" | "tgz" | "7z") => Self::FolderCompare,
+            Some(
+                "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "tbz" | "xz" | "txz" | "zst"
+                | "tzst" | "lzma" | "tlz" | "7z" | "rar" | "whl" | "nupkg" | "ear" | "aar"
+                | "cbz" | "xpi" | "crx",
+            ) => Self::FolderCompare,
             _ => Self::TextCompare,
         }
     }
@@ -906,6 +919,71 @@ mod tests {
 
         let xapk = VfsUri::zip("E:/builds/game.xapk", "");
         assert_eq!(SessionKind::infer_from_uris(&xapk, None), SessionKind::ApkCompare);
+
+        let dex = VfsUri::from_local_path("E:/unpacked/classes.dex");
+        assert_eq!(SessionKind::infer_from_uris(&dex, None), SessionKind::ApkCompare);
+
+        let war = VfsUri::from_local_path("E:/lib/web.war");
+        assert_eq!(SessionKind::infer_from_uris(&war, None), SessionKind::BinaryCompare);
+
+        let pptx = VfsUri::from_local_path("E:/docs/deck.pptx");
+        assert_eq!(SessionKind::infer_from_uris(&pptx, None), SessionKind::DocCompare);
+
+        // Empty-inner archive URIs route to FolderCompare (except Android packages handled above)
+        for uri in [
+            VfsUri::zip("E:/archives/bundle.zip", ""),
+            VfsUri::tar("E:/archives/backup.tar.zst", ""),
+            VfsUri::seven_z("E:/archives/release.7z", ""),
+            VfsUri::rar("E:/archives/pack.rar", ""),
+        ] {
+            assert_eq!(
+                SessionKind::infer_from_uris(&uri, None),
+                SessionKind::FolderCompare,
+                "expected FolderCompare for archive root {uri}"
+            );
+        }
+
+        // Inner file inside archive routes by inner file extension
+        let rar_inner = VfsUri::rar("E:/archives/pack.rar", "src/main.rs");
+        assert_eq!(SessionKind::infer_from_uris(&rar_inner, None), SessionKind::TextCompare);
+
+        // Universal archive extensions route to FolderCompare
+        for path in [
+            "E:/a/data.zip",
+            "E:/a/data.tar",
+            "E:/a/data.gz",
+            "E:/a/data.tar.gz",
+            "E:/a/data.tgz",
+            "E:/a/data.bz2",
+            "E:/a/data.tar.bz2",
+            "E:/a/data.tbz2",
+            "E:/a/data.tbz",
+            "E:/a/data.xz",
+            "E:/a/data.tar.xz",
+            "E:/a/data.txz",
+            "E:/a/data.zst",
+            "E:/a/data.tar.zst",
+            "E:/a/data.tzst",
+            "E:/a/data.lzma",
+            "E:/a/data.tar.lzma",
+            "E:/a/data.tlz",
+            "E:/a/data.7z",
+            "E:/a/data.rar",
+            "E:/a/pkg.whl",
+            "E:/a/pkg.nupkg",
+            "E:/a/app.ear",
+            "E:/a/lib.aar",
+            "E:/a/comic.cbz",
+            "E:/a/ext.xpi",
+            "E:/a/ext.crx",
+        ] {
+            let uri = VfsUri::from_local_path(path);
+            assert_eq!(
+                SessionKind::infer_from_uris(&uri, None),
+                SessionKind::FolderCompare,
+                "expected FolderCompare for {path}"
+            );
+        }
     }
 
     #[test]

@@ -308,9 +308,17 @@ fn auto_detects_session_kind_for_all_supported_types() {
         ("a.png", "b.png", SessionKind::ImageCompare),
         ("a.bin", "b.bin", SessionKind::HexCompare),
         ("a.zip", "b.zip", SessionKind::FolderCompare),
+        ("a.tar.zst", "b.tar.zst", SessionKind::FolderCompare),
+        ("a.tar.xz", "b.tar.xz", SessionKind::FolderCompare),
+        ("a.tar.bz2", "b.tar.bz2", SessionKind::FolderCompare),
+        ("a.rar", "b.rar", SessionKind::FolderCompare),
+        ("a.7z", "b.7z", SessionKind::FolderCompare),
+        ("a.whl", "b.whl", SessionKind::FolderCompare),
+        ("rar:///E:/left.rar", "rar:///E:/right.rar", SessionKind::FolderCompare),
         ("v1.apk", "v2.apk", SessionKind::ApkCompare),
         ("v1.aab", "v2.aab", SessionKind::ApkCompare),
         ("v1.xapk", "v2.xapk", SessionKind::ApkCompare),
+        ("classes_v1.dex", "classes_v2.dex", SessionKind::ApkCompare),
     ];
 
     for (left, right, expected) in cases {

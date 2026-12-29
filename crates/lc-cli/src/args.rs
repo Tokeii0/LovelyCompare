@@ -1064,10 +1064,11 @@ fn resolve_plagiarism_request(raw: RawPlagiarismArgs) -> CliResult<PlagiarismReq
 }
 
 /// Infer the best [`SessionKind`] for two URIs (enhancing `SessionKind::infer_from_uris`
-/// with `.xlsb` and archive-root `zip://`/`tar://` handling).
+/// with `.xlsb` and archive-root `zip://`/`tar://`/`7z://`/`rar://` handling).
 #[must_use]
 pub fn infer_session_kind(left: &VfsUri, right: &VfsUri) -> SessionKind {
-    // Android packages (.apk / .aab / .xapk) always route to APK Compare even if passed via zip://.
+    // Android packages & DEX bytecode (.apk / .aab / .xapk / .dex) always route to APK Compare
+    // even if passed via zip://.
     let ext = left.extension().or_else(|| right.extension());
     if ext.as_deref().is_some_and(SessionKind::is_apk_extension) {
         return SessionKind::ApkCompare;
@@ -1075,9 +1076,10 @@ pub fn infer_session_kind(left: &VfsUri, right: &VfsUri) -> SessionKind {
 
     // Archive root URIs (empty inner path) or local directories always open Folder Compare.
     let is_archive_root = |u: &VfsUri| match u {
-        VfsUri::Zip { inner, .. } | VfsUri::Tar { inner, .. } | VfsUri::SevenZ { inner, .. } => {
-            inner.is_empty()
-        }
+        VfsUri::Zip { inner, .. }
+        | VfsUri::Tar { inner, .. }
+        | VfsUri::SevenZ { inner, .. }
+        | VfsUri::Rar { inner, .. } => inner.is_empty(),
         _ => false,
     };
     if is_archive_root(left) || is_archive_root(right) {

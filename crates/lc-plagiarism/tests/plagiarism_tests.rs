@@ -1776,3 +1776,953 @@ fn batch_plagiarism_ingests_pptx_and_pdf_from_directories_and_zip_archives() {
     );
 }
 
+// =============================================================================
+// 12. Universal Archive Ingestion (TAR*, 7z, RAR5, .gz/.xz/.zst, GBK ZIP, OCI)
+// =============================================================================
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for &(name, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, data)
+            .expect("append tar entry");
+    }
+    builder.into_inner().expect("finish tar")
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).expect("gzip write");
+    enc.finish().expect("gzip finish")
+}
+
+fn xz_bytes(data: &[u8]) -> Vec<u8> {
+    let mut writer =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).expect("xz init");
+    writer.write_all(data).expect("xz write");
+    writer.finish().expect("xz finish")
+}
+
+fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+/// Build a minimal valid ZIP (stored, UTF-8 bit 11 CLEARED) with arbitrary raw filename bytes
+/// (e.g., GBK/GB18030 Chinese Windows ZIP filenames).
+fn build_raw_name_zip_bytes(raw_filename: &[u8], payload: &[u8]) -> Vec<u8> {
+    let crc = crc32_ieee(payload);
+    let len = payload.len() as u32;
+    let name_len = raw_filename.len() as u16;
+
+    let mut out = Vec::new();
+    // Local file header
+    out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags = 0 (UTF-8 flag NOT set!)
+    out.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(raw_filename);
+    out.extend_from_slice(payload);
+
+    let cd_offset = out.len() as u32;
+    // Central directory header
+    out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags = 0 (UTF-8 flag NOT set!)
+    out.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+    out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+    out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    out.extend_from_slice(raw_filename);
+
+    let cd_size = out.len() as u32 - cd_offset;
+    // End of central directory
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk num
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+    out.extend_from_slice(&1u16.to_le_bytes()); // total entries
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+fn rar5_vint(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn rar5_block(header_type: u64, common_flags: u64, data_size: Option<u64>, type_body: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&rar5_vint(header_type));
+    body.extend_from_slice(&rar5_vint(common_flags));
+    if let Some(ds) = data_size {
+        body.extend_from_slice(&rar5_vint(ds));
+    }
+    body.extend_from_slice(type_body);
+    let size_bytes = rar5_vint(body.len() as u64);
+    let mut crc_input = Vec::with_capacity(size_bytes.len() + body.len());
+    crc_input.extend_from_slice(&size_bytes);
+    crc_input.extend_from_slice(&body);
+    let crc = crc32_ieee(&crc_input);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size_bytes);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn build_stored_rar5_bytes(filename: &str, content: &[u8]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    archive.extend_from_slice(&[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00]); // RAR5 sig
+    archive.extend_from_slice(&rar5_block(1, 0, None, &rar5_vint(0))); // Main header
+
+    let data_crc = crc32_ieee(content);
+    let mut file_body = Vec::new();
+    file_body.extend_from_slice(&rar5_vint(0x0004)); // CRC32_PRESENT
+    file_body.extend_from_slice(&rar5_vint(content.len() as u64)); // unpacked_size
+    file_body.extend_from_slice(&rar5_vint(0o644)); // attributes
+    file_body.extend_from_slice(&data_crc.to_le_bytes()); // data CRC32
+    file_body.extend_from_slice(&rar5_vint(0)); // compression info: store
+    file_body.extend_from_slice(&rar5_vint(1)); // host_os: Unix
+    file_body.extend_from_slice(&rar5_vint(filename.len() as u64));
+    file_body.extend_from_slice(filename.as_bytes());
+
+    archive.extend_from_slice(&rar5_block(2, 0x0002, Some(content.len() as u64), &file_body));
+    archive.extend_from_slice(content);
+    archive.extend_from_slice(&rar5_block(5, 0, None, &rar5_vint(0))); // End header
+    archive
+}
+
+/// Deterministic real `.tar.bz2` fixture containing `src/checksum.rs` (328 bytes, generated with bzip2).
+const SAMPLE_TAR_BZ2: &[u8] = &[
+    0x42, 0x5A, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0x20, 0x56, 0x6C, 0x58, 0x00, 0x01,
+    0x07, 0x5F, 0x88, 0xCC, 0x90, 0x41, 0x67, 0xFF, 0x9B, 0x20, 0x00, 0x20, 0x0B, 0xFF, 0xEF, 0xDF,
+    0xCA, 0x02, 0x00, 0x08, 0x08, 0x30, 0x01, 0x1B, 0x66, 0xC8, 0x69, 0x02, 0x41, 0x93, 0xD3, 0x6A,
+    0x99, 0x01, 0xA6, 0x40, 0x69, 0xEA, 0x1E, 0xA0, 0x01, 0xA0, 0x1A, 0x29, 0xA3, 0x13, 0x20, 0x35,
+    0x19, 0x06, 0x80, 0x01, 0xA0, 0x00, 0x69, 0x90, 0x4A, 0x25, 0x32, 0x3D, 0x20, 0xD1, 0x91, 0xE9,
+    0x1A, 0x00, 0x34, 0x00, 0x0D, 0x34, 0x34, 0xD3, 0xC4, 0x35, 0x2A, 0xA2, 0x01, 0x61, 0xE0, 0x04,
+    0x24, 0xF2, 0xE6, 0x8E, 0xB5, 0x05, 0x82, 0xD8, 0x8A, 0x22, 0x03, 0x11, 0x88, 0xB4, 0xE3, 0x5A,
+    0x55, 0x83, 0x01, 0xBA, 0x02, 0x20, 0x51, 0x90, 0x15, 0x5F, 0x93, 0x52, 0x5B, 0x95, 0x19, 0xB8,
+    0x56, 0x40, 0xD3, 0xFA, 0xB7, 0x95, 0xF1, 0x67, 0xE9, 0x07, 0x12, 0x3A, 0x3E, 0xD9, 0x2A, 0x56,
+    0xB6, 0x53, 0x78, 0x3A, 0xF9, 0xF7, 0x6A, 0x58, 0x3C, 0x3E, 0xEB, 0xD5, 0xAC, 0x3C, 0x2F, 0x14,
+    0x2D, 0xCA, 0x72, 0xDC, 0x91, 0x69, 0xE9, 0x11, 0x82, 0x46, 0x54, 0x82, 0x10, 0x49, 0x0D, 0x8D,
+    0x66, 0xA7, 0x5A, 0x52, 0x80, 0x35, 0xFB, 0x02, 0xB9, 0xD4, 0xB7, 0xF3, 0xE4, 0x51, 0xDE, 0x90,
+    0x4F, 0x33, 0x11, 0x30, 0xA9, 0xC0, 0x55, 0x04, 0xE4, 0x69, 0x47, 0x0A, 0x18, 0x4B, 0xEC, 0x54,
+    0x22, 0x23, 0x16, 0x1A, 0x53, 0x43, 0x55, 0x06, 0x29, 0x2B, 0x1F, 0xEF, 0x00, 0x46, 0x2A, 0x4E,
+    0x50, 0x34, 0x0A, 0x08, 0x9F, 0x45, 0xC2, 0x93, 0x3E, 0x4E, 0xB3, 0x42, 0x3C, 0x43, 0x66, 0x59,
+    0xDB, 0xB8, 0x0D, 0xA3, 0x40, 0x7E, 0x0B, 0x04, 0x27, 0x89, 0x12, 0x46, 0x16, 0x23, 0xA3, 0x4B,
+    0x19, 0x65, 0x01, 0x32, 0x99, 0x9B, 0x42, 0xCF, 0x8B, 0x9C, 0x41, 0x2F, 0x20, 0xE6, 0x25, 0x95,
+    0xC6, 0xC4, 0xDA, 0x47, 0x4C, 0xB1, 0xC4, 0xE0, 0xD8, 0x54, 0x1F, 0x2B, 0x92, 0xF2, 0x8E, 0x87,
+    0x3D, 0x70, 0x50, 0x4C, 0xD1, 0x11, 0x48, 0xD0, 0x04, 0xE4, 0x95, 0x95, 0xB1, 0xE0, 0x24, 0x80,
+    0xC5, 0x2D, 0x4F, 0x36, 0x27, 0x26, 0x63, 0x84, 0x23, 0xE9, 0x43, 0x80, 0x43, 0xF8, 0xBB, 0x92,
+    0x29, 0xC2, 0x84, 0x81, 0x02, 0xB3, 0x62, 0xC0,
+];
+
+#[test]
+fn default_extension_filter_accepts_all_forensic_code_web_config_and_doc_types() {
+    let required_text_exts = [
+        "sql", "js", "jsx", "mjs", "cjs", "ts", "tsx", "vue", "html", "htm", "css", "scss",
+        "less", "java", "kt", "kts", "xml", "yml", "yaml", "json", "properties", "conf", "sh",
+        "py", "go", "rs", "c", "h", "cpp", "cs", "php", "rb", "swift", "dart", "md", "txt",
+    ];
+    for ext in required_text_exts {
+        assert!(
+            SourceLanguage::is_default_scannable_extension(ext),
+            "expected .{ext} to be accepted by default"
+        );
+    }
+
+    // Verify all of them plus .docx/.pptx/.pdf are actually collected in a default directory scan.
+    let dir = tempdir().expect("tempdir");
+    let body = "function verifyRule(a, b) { const total = a + b * 7; return total > 42 ? total : 0; }\n";
+    for ext in required_text_exts {
+        fs::write(dir.path().join(format!("sample.{ext}")), body).expect("write sample");
+    }
+    let (docx, _) = lc_docs::build_demo_docx_pair().expect("demo docx");
+    let (pptx, _) = lc_docs::build_demo_pptx_pair().expect("demo pptx");
+    let (pdf, _) = lc_docs::build_demo_pdf_pair().expect("demo pdf");
+    fs::write(dir.path().join("doc.docx"), docx).expect("write docx");
+    fs::write(dir.path().join("deck.pptx"), pptx).expect("write pptx");
+    fs::write(dir.path().join("report.pdf"), pdf).expect("write pdf");
+
+    let report = compare_corpus_all_pairs(
+        &[CodeSource::path(dir.path())],
+        &SimilarityConfig::default(),
+        None,
+        None,
+    )
+    .expect("scan all default extensions");
+
+    assert_eq!(
+        report.left_file_count,
+        required_text_exts.len() + 3,
+        "all 36 text/code/config extensions + 3 Office/PDF extensions must be collected; skipped={:?}",
+        report.skipped_files
+    );
+}
+
+#[test]
+fn tar_family_archives_plagiarism_detection() {
+    let orig_code = "\
+pub fn rolling_checksum(values: &[u32], seed: u32) -> u32 {
+    let mut state = seed ^ 0xA5A5_5A5A;
+    for (idx, &item) in values.iter().enumerate() {
+        let mixed = item.wrapping_mul(31).wrapping_add(idx as u32);
+        state = state.rotate_left(5) ^ mixed;
+    }
+    if state == 0 {
+        return seed.wrapping_add(1);
+    }
+    state ^ (state >> 16)
+}
+";
+    let renamed_copy = "\
+// Renamed clone for archive plagiarism test
+pub fn compute_digest_v2(items: &[u32], init: u32) -> u32 {
+    let mut acc = init ^ 0xA5A5_5A5A;
+    for (pos, &val) in items.iter().enumerate() {
+        let term = val.wrapping_mul(31).wrapping_add(pos as u32);
+        acc = acc.rotate_left(5) ^ term;
+    }
+    if acc == 0 {
+        return init.wrapping_add(1);
+    }
+    acc ^ (acc >> 16)
+}
+";
+
+    let raw_tar = build_tar_bytes(&[("src/checksum.rs", orig_code.as_bytes())]);
+    let dir = tempdir().expect("tempdir");
+
+    let tar_path = dir.path().join("pkg.tar");
+    let tgz_path = dir.path().join("pkg.tar.gz");
+    let tbz2_path = dir.path().join("pkg.tar.bz2");
+    let txz_path = dir.path().join("pkg.tar.xz");
+    let tzst_path = dir.path().join("pkg.tar.zst");
+
+    fs::write(&tar_path, &raw_tar).expect("write .tar");
+    fs::write(&tgz_path, gzip_bytes(&raw_tar)).expect("write .tar.gz");
+    fs::write(&tbz2_path, SAMPLE_TAR_BZ2).expect("write .tar.bz2");
+    fs::write(&txz_path, xz_bytes(&raw_tar)).expect("write .tar.xz");
+    fs::write(&tzst_path, zstd_bytes(&raw_tar)).expect("write .tar.zst");
+
+    let cfg = SimilarityConfig::default();
+
+    for archive_path in [&tar_path, &tgz_path, &tbz2_path, &txz_path, &tzst_path] {
+        // Test BOTH `CodeSource::ArchiveFile` AND auto-dispatch via `CodeSource::Path`!
+        for source in [
+            CodeSource::archive_file(archive_path),
+            CodeSource::path(archive_path),
+        ] {
+            let report = compare_batch_directories(
+                &[CodeSource::memory("clone.rs", renamed_copy, Some("rs"))],
+                &[source],
+                &cfg,
+                None,
+                None,
+            )
+            .expect("tar family batch scan");
+
+            assert_eq!(
+                report.right_file_count,
+                1,
+                "expected 1 extracted source file from {}, skipped={:?}",
+                archive_path.display(),
+                report.skipped_files
+            );
+            assert_eq!(
+                report.matches.len(),
+                1,
+                "expected match for {}",
+                archive_path.display()
+            );
+            assert!(
+                report.matches[0].breakdown.overall >= 0.80,
+                "expected Critical similarity for {}, got {:.3}",
+                archive_path.display(),
+                report.matches[0].breakdown.overall
+            );
+        }
+    }
+}
+
+#[test]
+fn seven_z_and_rar5_archives_plagiarism_detection() {
+    let orig_py = r#"
+def rebalance_portfolio(holdings, target_weights, cash_reserve):
+    total_value = cash_reserve
+    for sym, shares, price in holdings:
+        total_value += shares * price
+    orders = []
+    for sym, shares, price in holdings:
+        desired = total_value * target_weights.get(sym, 0.0)
+        delta = desired - shares * price
+        if abs(delta) >= price * 0.5:
+            orders.append((sym, round(delta / price, 2)))
+    return orders
+"#;
+    let renamed_py = r#"
+def adjust_positions(assets, ratios, liquidity):
+    equity = liquidity
+    for ticker, qty, quote in assets:
+        equity += qty * quote
+    trades = []
+    for ticker, qty, quote in assets:
+        goal = equity * ratios.get(ticker, 0.0)
+        diff = goal - qty * quote
+        if abs(diff) >= quote * 0.5:
+            trades.append((ticker, round(diff / quote, 2)))
+    return trades
+"#;
+
+    let dir = tempdir().expect("tempdir");
+
+    // 1. Build a real .7z archive via sevenz-rust2
+    let sevenz_path = dir.path().join("portfolio.7z");
+    {
+        let mut writer =
+            sevenz_rust2::ArchiveWriter::create(&sevenz_path).expect("create 7z writer");
+        let entry = sevenz_rust2::ArchiveEntry::new_file("quant/rebalance.py");
+        writer
+            .push_archive_entry(entry, Some(orig_py.as_bytes()))
+            .expect("push 7z entry");
+        writer.finish().expect("finish 7z");
+    }
+
+    // 2. Build a real RAR5 archive
+    let rar_path = dir.path().join("portfolio.rar");
+    fs::write(
+        &rar_path,
+        build_stored_rar5_bytes("quant/rebalance.py", orig_py.as_bytes()),
+    )
+    .expect("write rar5");
+
+    let cfg = SimilarityConfig::default();
+    for archive_path in [&sevenz_path, &rar_path] {
+        let report = compare_batch_directories(
+            &[CodeSource::memory("adjust.py", renamed_py, Some("py"))],
+            &[CodeSource::path(archive_path)],
+            &cfg,
+            None,
+            None,
+        )
+        .expect("7z/rar batch scan");
+
+        assert_eq!(
+            report.right_file_count,
+            1,
+            "expected 1 file from {}, skipped={:?}",
+            archive_path.display(),
+            report.skipped_files
+        );
+        assert_eq!(report.matches.len(), 1);
+        assert!(
+            report.matches[0].breakdown.overall >= 0.75,
+            "expected high similarity for {}, got {:.3}",
+            archive_path.display(),
+            report.matches[0].breakdown.overall
+        );
+        assert_eq!(report.matches[0].right_language, SourceLanguage::Python);
+    }
+}
+
+#[test]
+fn nested_gzip_web_bundles_inside_zip_and_single_compressed_files() {
+    let orig_js = r#"
+export function buildAttendanceGrid(records, monthDays, holidaySet) {
+    const matrix = [];
+    for (const emp of records) {
+        const row = { id: emp.uid, name: emp.fullName, cells: [] };
+        for (let day = 1; day <= monthDays; day++) {
+            const key = `${emp.uid}-${day}`;
+            if (holidaySet.has(day)) {
+                row.cells.push("HOLIDAY");
+            } else if (emp.punches && emp.punches[key]) {
+                row.cells.push(emp.punches[key].status);
+            } else {
+                row.cells.push("ABSENT");
+            }
+        }
+        matrix.push(row);
+    }
+    return matrix;
+}
+"#;
+    let renamed_js = r#"
+export function renderCheckinTable(staffList, totalDays, offDays) {
+    const grid = [];
+    for (const member of staffList) {
+        const item = { id: member.code, name: member.label, cells: [] };
+        for (let d = 1; d <= totalDays; d++) {
+            const k = `${member.code}-${d}`;
+            if (offDays.has(d)) {
+                item.cells.push("OFF");
+            } else if (member.logs && member.logs[k]) {
+                item.cells.push(member.logs[k].state);
+            } else {
+                item.cells.push("MISS");
+            }
+        }
+        grid.push(item);
+    }
+    return grid;
+}
+"#;
+    let html_doc = r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Attendance Portal</title></head>
+<body><div id="app" data-theme="light"><h1>Dashboard</h1><script src="/static/js/app.js"></script></div></body>
+</html>
+"#;
+
+    let dir = tempdir().expect("tempdir");
+
+    // Pack BOTH `.js.gz` and `.html.gz` (plus a coexisting `.js`!) inside a `.zip`, mirroring `html.zip`.
+    let js_gz = gzip_bytes(orig_js.as_bytes());
+    let html_gz = gzip_bytes(html_doc.as_bytes());
+    let zip_bytes = build_zip_bytes(&[
+        ("html/index.html.gz", &html_gz),
+        ("html/static/js/attendance-A1B2.js.gz", &js_gz),
+        ("html/static/js/attendance-A1B2.js", orig_js.as_bytes()),
+    ]);
+    let zip_path = dir.path().join("web_bundle.zip");
+    fs::write(&zip_path, &zip_bytes).expect("write zip");
+
+    // Also create standalone `.js.gz`, `.js.xz`, `.js.zst` files on disk.
+    let single_gz = dir.path().join("bundle.js.gz");
+    let single_xz = dir.path().join("bundle.js.xz");
+    let single_zst = dir.path().join("bundle.js.zst");
+    fs::write(&single_gz, gzip_bytes(renamed_js.as_bytes())).expect("write .js.gz");
+    fs::write(&single_xz, xz_bytes(renamed_js.as_bytes())).expect("write .js.xz");
+    fs::write(&single_zst, zstd_bytes(renamed_js.as_bytes())).expect("write .js.zst");
+
+    let cfg = SimilarityConfig::default();
+
+    // Compare standalone `.js.gz` against `web_bundle.zip` containing `attendance-A1B2.js.gz` & `.js`!
+    let report = compare_batch_directories(
+        &[CodeSource::path(&single_gz)],
+        &[CodeSource::path(&zip_path)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("single .js.gz vs zip with nested .js.gz");
+
+    assert_eq!(report.left_file_count, 1);
+    assert_eq!(
+        report.right_file_count, 3,
+        "expected index.html.gz, attendance.js.gz, and attendance.js all extracted"
+    );
+    // Verify inner language inference: `.js.gz` -> JavaScript, `.html.gz` -> XmlHtml!
+    assert!(
+        report
+            .evidence_manifest
+            .iter()
+            .any(|e| e.id.contains("attendance-A1B2.js.gz!") && e.language == SourceLanguage::JavaScript),
+        "expected nested .js.gz to infer JavaScript language: {:?}",
+        report.evidence_manifest
+    );
+    assert!(
+        report
+            .evidence_manifest
+            .iter()
+            .any(|e| e.id.contains("index.html.gz!") && e.language == SourceLanguage::XmlHtml),
+        "expected nested .html.gz to infer XmlHtml language"
+    );
+    assert!(
+        report
+            .matches
+            .iter()
+            .any(|m| m.right_id.contains("attendance-A1B2.js.gz!") && m.breakdown.overall >= 0.75),
+        "expected high similarity match against decompressed nested .js.gz: {:?}",
+        report.matches
+    );
+
+    // Verify standalone `.js.xz` and `.js.zst` also decompress and match!
+    for single_path in [&single_xz, &single_zst] {
+        let single_rep = compare_batch_directories(
+            &[CodeSource::path(single_path)],
+            &[CodeSource::memory("orig.js", orig_js, Some("js"))],
+            &cfg,
+            None,
+            None,
+        )
+        .expect("single compressed stream compare");
+        assert_eq!(single_rep.left_file_count, 1);
+        assert_eq!(single_rep.matches.len(), 1);
+        assert!(single_rep.matches[0].breakdown.overall >= 0.75);
+        assert_eq!(single_rep.matches[0].left_language, SourceLanguage::JavaScript);
+    }
+}
+
+#[test]
+fn gbk_encoded_zip_filename_decodes_cleanly_to_chinese_utf8() {
+    let notes = "\
+脱壳说明文档：
+1. classes.dex 包含主应用启动与核心认证逻辑。
+2. classes2.dex 包含网络请求拦截器与本地缓存服务。
+3. classes3.dex 包含考勤定位与打卡上报模块。
+请使用反编译工具核对包名与接口签名一致性。
+";
+    let (gbk_name, _, had_errors) = encoding_rs::GB18030.encode("说明.txt");
+    assert!(!had_errors);
+    assert!(
+        std::str::from_utf8(&gbk_name).is_err(),
+        "GBK-encoded '说明.txt' must not be valid UTF-8"
+    );
+
+    let zip_bytes = build_raw_name_zip_bytes(&gbk_name, notes.as_bytes());
+    let dir = tempdir().expect("tempdir");
+    let zip_path = dir.path().join("gbk_sample.zip");
+    fs::write(&zip_path, &zip_bytes).expect("write gbk zip");
+
+    let report = compare_batch_directories(
+        &[CodeSource::path(&zip_path)],
+        &[CodeSource::memory("说明.txt", notes, Some("txt"))],
+        &SimilarityConfig::default(),
+        None,
+        None,
+    )
+    .expect("gbk zip scan");
+
+    assert_eq!(report.left_file_count, 1);
+    assert_eq!(report.matches.len(), 1);
+    assert!(
+        report.matches[0].left_id.contains("说明.txt"),
+        "expected GBK filename decoded cleanly to '说明.txt', got '{}'",
+        report.matches[0].left_id
+    );
+    assert!(report.matches[0].breakdown.overall >= 0.99);
+}
+
+#[test]
+fn docker_oci_tar_and_extracted_oci_directory_streaming_plagiarism_detection() {
+    let nginx_conf = r#"
+server {
+    listen 80;
+    server_name attendance.internal;
+    gzip on;
+    gzip_static on;
+    location / {
+        root /usr/share/nginx/html;
+        try_files $uri $uri/ /index.html;
+    }
+    location /prod-api/ {
+        proxy_pass http://yb-backend:8080/;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+"#;
+    let init_sql = r#"
+CREATE TABLE sys_attendance_record (
+    record_id BIGINT NOT NULL AUTO_INCREMENT,
+    user_id BIGINT NOT NULL,
+    dept_id BIGINT DEFAULT NULL,
+    check_in_time DATETIME NOT NULL,
+    check_out_time DATETIME DEFAULT NULL,
+    location_lat DECIMAL(10, 6) DEFAULT NULL,
+    location_lng DECIMAL(10, 6) DEFAULT NULL,
+    status CHAR(1) DEFAULT '0',
+    PRIMARY KEY (record_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"#;
+    let app_js = r#"
+export function verifyCheckinFence(lat, lng, centerLat, centerLng, radiusMeters) {
+    const earthRadius = 6371000;
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat - centerLat);
+    const dLng = toRad(lng - centerLng);
+    const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(centerLat)) *
+            Math.cos(toRad(lat)) *
+            Math.sin(dLng / 2) *
+            Math.sin(dLng / 2);
+    const dist = 2 * earthRadius * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return dist <= radiusMeters;
+}
+"#;
+
+    // Layer 1: UNCOMPRESSED TAR containing nginx.conf, app.js.gz, and a 256 KiB ELF binary blob.
+    let mut fake_elf = vec![0x7F, b'E', b'L', b'F', 2, 1, 1, 0];
+    fake_elf.resize(256 * 1024, 0u8);
+    let app_js_gz = gzip_bytes(app_js.as_bytes());
+    let layer1_tar = build_tar_bytes(&[
+        ("etc/nginx/conf.d/default.conf", nginx_conf.as_bytes()),
+        ("usr/share/nginx/html/static/js/fence.js.gz", &app_js_gz),
+        ("usr/sbin/nginx", &fake_elf),
+    ]);
+
+    // Layer 2: GZIP-COMPRESSED TAR containing init.sql.
+    let layer2_tar_gz = gzip_bytes(&build_tar_bytes(&[
+        ("docker-entrypoint-initdb.d/init.sql", init_sql.as_bytes()),
+    ]));
+
+    let oci_layout = br#"{"imageLayoutVersion":"1.0.0"}"#;
+    let config_blob = br#"{"architecture":"amd64","os":"linux"}"#;
+    let manifest = br#"[{"Config":"blobs/sha256/0000config","Layers":["blobs/sha256/1111layer1","blobs/sha256/2222layer2"]}]"#;
+
+    let oci_tar = build_tar_bytes(&[
+        ("oci-layout", oci_layout),
+        ("manifest.json", manifest),
+        ("blobs/sha256/0000config", config_blob),
+        ("blobs/sha256/1111layer1", &layer1_tar),
+        ("blobs/sha256/2222layer2", &layer2_tar_gz),
+    ]);
+
+    let dir = tempdir().expect("tempdir");
+    let oci_tar_path = dir.path().join("service-image-1.0.tar");
+    fs::write(&oci_tar_path, &oci_tar).expect("write OCI tar");
+
+    // Also materialize the extracted OCI directory layout on disk!
+    let extracted_dir = dir.path().join("service-image-1.0");
+    fs::create_dir_all(extracted_dir.join("blobs/sha256")).expect("mkdir blobs");
+    fs::write(extracted_dir.join("oci-layout"), oci_layout).expect("write oci-layout");
+    fs::write(extracted_dir.join("manifest.json"), manifest).expect("write manifest");
+    fs::write(extracted_dir.join("blobs/sha256/0000config"), config_blob).expect("write cfg");
+    fs::write(extracted_dir.join("blobs/sha256/1111layer1"), &layer1_tar).expect("write layer1");
+    fs::write(extracted_dir.join("blobs/sha256/2222layer2"), &layer2_tar_gz).expect("write layer2");
+
+    let suspect_dir = dir.path().join("suspect");
+    fs::create_dir_all(&suspect_dir).expect("mkdir suspect");
+    fs::write(suspect_dir.join("copied_nginx.conf"), nginx_conf).expect("write conf");
+    fs::write(suspect_dir.join("copied_fence.js"), app_js).expect("write js");
+    fs::write(suspect_dir.join("copied_schema.sql"), init_sql).expect("write sql");
+
+    let cfg = SimilarityConfig::default();
+
+    // 1. Test streaming OCI `.tar` archive directly.
+    let tar_report = compare_batch_directories(
+        &[CodeSource::path(&suspect_dir)],
+        &[CodeSource::path(&oci_tar_path)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("OCI tar scan");
+
+    assert!(
+        tar_report
+            .matches
+            .iter()
+            .any(|m| m.left_id.ends_with("copied_nginx.conf")
+                && m.right_id.contains("default.conf")
+                && m.breakdown.overall >= 0.95),
+        "expected nginx default.conf match inside OCI tar: {:?}",
+        tar_report
+            .matches
+            .iter()
+            .map(|m| (&m.left_id, &m.right_id, m.breakdown.overall))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        tar_report
+            .matches
+            .iter()
+            .any(|m| m.left_id.ends_with("copied_fence.js")
+                && m.right_id.contains("fence.js.gz!fence.js")
+                && m.breakdown.overall >= 0.95),
+        "expected nested .js.gz match inside OCI tar layer"
+    );
+    assert!(
+        tar_report
+            .matches
+            .iter()
+            .any(|m| m.left_id.ends_with("copied_schema.sql")
+                && m.right_id.contains("init.sql")
+                && m.breakdown.overall >= 0.95),
+        "expected gzip-tar layer init.sql match inside OCI tar"
+    );
+
+    // 2. Test extracted OCI directory (`oci-layout` + `blobs/sha256/*`).
+    let dir_report = compare_batch_directories(
+        &[CodeSource::path(&suspect_dir)],
+        &[CodeSource::path(&extracted_dir)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("extracted OCI dir scan");
+
+    assert_eq!(dir_report.matches.len(), 3);
+    assert!(
+        dir_report
+            .matches
+            .iter()
+            .all(|m| m.breakdown.overall >= 0.95)
+    );
+}
+
+#[test]
+fn jar_archive_extracts_configs_sql_and_skips_binary_classes() {
+    let app_yml = "\
+spring:
+  application:
+    name: attendance-service
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://db:3306/attendance_db?useUnicode=true
+mybatis:
+  mapperLocations: classpath*:mapper/**/*Mapper.xml
+";
+    let messages_props = "\
+user.login.success=Login successful
+user.login.locked=Account is temporarily locked after repeated failures
+attendance.punch.outside=Location is outside the configured geofence radius
+attendance.punch.duplicate=Duplicate punch within cooldown window
+";
+    let fake_class = [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D, 0x00, 0x10];
+
+    let jar_bytes = build_zip_bytes(&[
+        ("BOOT-INF/classes/application.yml", app_yml.as_bytes()),
+        ("BOOT-INF/classes/i18n/messages.properties", messages_props.as_bytes()),
+        ("BOOT-INF/classes/com/example/Main.class", &fake_class),
+    ]);
+
+    let dir = tempdir().expect("tempdir");
+    let jar_path = dir.path().join("service.jar");
+    fs::write(&jar_path, &jar_bytes).expect("write jar");
+
+    let report = compare_batch_directories(
+        &[CodeSource::path(&jar_path)],
+        &[
+            CodeSource::memory("application.yml", app_yml, None),
+            CodeSource::memory("messages.properties", messages_props, None),
+        ],
+        &SimilarityConfig::default(),
+        None,
+        None,
+    )
+    .expect("jar scan");
+
+    assert_eq!(report.left_file_count, 2);
+    assert!(
+        report
+            .matches
+            .iter()
+            .any(|m| m.left_id.contains("application.yml") && m.breakdown.overall >= 0.99)
+    );
+    assert!(
+        report
+            .matches
+            .iter()
+            .any(|m| m.left_id.contains("messages.properties") && m.breakdown.overall >= 0.99)
+    );
+}
+
+#[test]
+fn real_corpus_e_similarity_integration_smoke() {
+    let corpus_root = std::path::Path::new(r"E:\相似性");
+    if !corpus_root.exists() {
+        return;
+    }
+
+    let cfg = SimilarityConfig::default();
+
+    // 1. html.zip vs html.zip (contains minified .js, .js.gz, .html.gz)
+    let left_html = corpus_root.join(r"样本\html.zip");
+    let right_html = corpus_root.join(r"检材\html.zip");
+    if left_html.is_file() && right_html.is_file() {
+        let rep = compare_batch_directories(
+            &[CodeSource::path(&left_html)],
+            &[CodeSource::path(&right_html)],
+            &cfg,
+            None,
+            None,
+        )
+        .expect("scan html.zip vs html.zip");
+        eprintln!(
+            "[E:\\相似性] html.zip vs html.zip: left={} right={} matches={} top={:.3} elapsed={}ms",
+            rep.left_file_count,
+            rep.right_file_count,
+            rep.matches.len(),
+            rep.matches.first().map_or(0.0, |m| m.breakdown.overall),
+            rep.elapsed_ms
+        );
+        assert!(
+            rep.left_file_count >= 10 && rep.right_file_count >= 10,
+            "expected html.zip to extract web bundle files"
+        );
+        assert!(
+            rep.evidence_manifest
+                .iter()
+                .any(|e| e.id.contains(".js.gz!") || e.id.contains(".html.gz!")),
+            "expected decompressed .js.gz / .html.gz entries in html.zip manifest"
+        );
+        assert!(
+            !rep.matches.is_empty() && rep.matches[0].breakdown.overall >= 0.80,
+            "expected high-similarity matches between 样本\\html.zip and 检材\\html.zip"
+        );
+    }
+
+    // 2. YB-web-1.0.tar vs JC-web-1.0.tar (73 MB Docker/OCI image tar streaming!)
+    let left_web_tar = corpus_root.join(r"样本\YB-web-1.0.tar");
+    let right_web_tar = corpus_root.join(r"检材\JC-web-1.0.tar");
+    if left_web_tar.is_file() && right_web_tar.is_file() {
+        let rep = compare_batch_directories(
+            &[CodeSource::path(&left_web_tar)],
+            &[CodeSource::path(&right_web_tar)],
+            &cfg,
+            None,
+            None,
+        )
+        .expect("scan YB-web-1.0.tar vs JC-web-1.0.tar");
+        eprintln!(
+            "[E:\\相似性] YB-web-1.0.tar vs JC-web-1.0.tar: left={} right={} matches={} top={:.3} elapsed={}ms",
+            rep.left_file_count,
+            rep.right_file_count,
+            rep.matches.len(),
+            rep.matches.first().map_or(0.0, |m| m.breakdown.overall),
+            rep.elapsed_ms
+        );
+        assert!(
+            rep.left_file_count >= 20 && rep.right_file_count >= 20,
+            "expected OCI tar layers to yield web/nginx files"
+        );
+        assert!(
+            rep.matches
+                .iter()
+                .any(|m| m.left_id.contains("nginx") && m.breakdown.overall >= 0.70),
+            "expected matching nginx/web files inside OCI tar layers"
+        );
+    }
+
+    // 3. attendance_db.sql vs init.sql
+    let left_sql = corpus_root.join(r"样本\attendance_db.sql");
+    let right_sql = corpus_root.join(r"检材\init.sql");
+    if left_sql.is_file() && right_sql.is_file() {
+        let rep = compare_batch_directories(
+            &[CodeSource::path(&left_sql)],
+            &[CodeSource::path(&right_sql)],
+            &cfg,
+            None,
+            None,
+        )
+        .expect("scan attendance_db.sql vs init.sql");
+        eprintln!(
+            "[E:\\相似性] attendance_db.sql vs init.sql: matches={} top={:.3} elapsed={}ms",
+            rep.matches.len(),
+            rep.matches.first().map_or(0.0, |m| m.breakdown.overall),
+            rep.elapsed_ms
+        );
+        assert_eq!(rep.matches.len(), 1);
+        assert!(
+            rep.matches[0].breakdown.overall >= 0.80,
+            "expected high SQL similarity between attendance_db.sql and init.sql, got {:.3}",
+            rep.matches[0].breakdown.overall
+        );
+    }
+
+    // 4. 样本脱壳.zip vs 检材脱壳.zip (verifies Chinese filename decoding & binary .dex skip)
+    let left_unpack = corpus_root.join(r"样本\样本脱壳.zip");
+    let right_unpack = corpus_root.join(r"检材\检材脱壳.zip");
+    if left_unpack.is_file() && right_unpack.is_file() {
+        let rep = compare_batch_directories(
+            &[CodeSource::path(&left_unpack)],
+            &[CodeSource::path(&right_unpack)],
+            &cfg,
+            None,
+            None,
+        )
+        .expect("scan 样本脱壳.zip vs 检材脱壳.zip");
+        eprintln!(
+            "[E:\\相似性] 样本脱壳.zip vs 检材脱壳.zip: left={} right={} matches={} elapsed={}ms",
+            rep.left_file_count,
+            rep.right_file_count,
+            rep.matches.len(),
+            rep.elapsed_ms
+        );
+        assert!(
+            rep.evidence_manifest.iter().any(|e| e.id.contains("说明.txt")),
+            "expected '说明.txt' decoded cleanly from 样本脱壳.zip: {:?}",
+            rep.evidence_manifest
+                .iter()
+                .map(|e| &e.id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // 5. Extracted OCI directories: 样本\YB-web-1.0 vs 检材\JC-web-1.0 (nginx conf + html)
+    let left_web_dir = corpus_root.join(r"样本\YB-web-1.0");
+    let right_web_dir = corpus_root.join(r"检材\JC-web-1.0");
+    if left_web_dir.is_dir() && right_web_dir.is_dir() {
+        let oci_cfg = SimilarityConfig {
+            include_extensions: vec!["conf".into(), "html".into()],
+            ..cfg.clone()
+        };
+        let rep = compare_batch_directories(
+            &[CodeSource::path(&left_web_dir)],
+            &[CodeSource::path(&right_web_dir)],
+            &oci_cfg,
+            None,
+            None,
+        )
+        .expect("scan extracted OCI dir YB-web-1.0 vs JC-web-1.0");
+        eprintln!(
+            "[E:\\相似性] YB-web-1.0/ vs JC-web-1.0/ (conf+html): left={} right={} matches={} top={:.3} elapsed={}ms",
+            rep.left_file_count,
+            rep.right_file_count,
+            rep.matches.len(),
+            rep.matches.first().map_or(0.0, |m| m.breakdown.overall),
+            rep.elapsed_ms
+        );
+        assert!(
+            rep.matches
+                .iter()
+                .any(|m| m.left_id.contains("default.conf") && m.breakdown.overall >= 0.80),
+            "expected nginx default.conf match in extracted OCI directory"
+        );
+    }
+}
+
+

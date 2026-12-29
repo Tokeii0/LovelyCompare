@@ -10,6 +10,7 @@ pub mod ftp;
 pub mod git;
 pub mod local;
 pub mod provider;
+pub mod rar;
 pub mod s3;
 pub mod scanner;
 pub mod sevenz;
@@ -18,7 +19,10 @@ pub mod sync;
 pub mod watch;
 pub mod webdav;
 
-pub use archive::{TarFs, ZipFs};
+pub use archive::{
+    TarFs, ZipFs, decode_zip_entry_name, decompress_single_stream, detect_archive_uri_by_magic,
+    promote_archive_uri,
+};
 pub use error::{VfsError, VfsResult};
 pub use filter::{CompiledFilter, FilterPreset, ScanFilterConfig};
 pub use ftp::{FtpConfig, FtpCredentials, FtpFs};
@@ -35,6 +39,7 @@ pub use local::{LocalFs, SystemTrashDeleter, TrashDeleter};
 pub use provider::{
     DeletePolicy, VfsCapabilities, VfsDirEntry, VfsEntryKind, VfsMetadata, VfsProvider, VfsRouter,
 };
+pub use rar::RarFs;
 pub use s3::{S3Config, S3Fs, SigV4Headers, sign_aws_v4};
 pub use scanner::{
     FileEntryInfo, FlattenedDiffRow, FolderCompareResult, FolderDiffCounts, FolderDiffNode,

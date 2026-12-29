@@ -26,10 +26,12 @@ pub struct HomeInputs {
 impl HomeInputs {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         let left = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("file:///E:/left  |  zip://...  |  git://...")
+            InputState::new(window, cx)
+                .placeholder("file:///E:/left  |  zip:// | tar:// | 7z:// | rar:// | git://")
         });
         let right = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("file:///E:/right  |  sftp://...  |  git://...")
+            InputState::new(window, cx)
+                .placeholder("file:///E:/right  |  zip:// | tar:// | 7z:// | rar:// | sftp://")
         });
         Self { left, right }
     }
@@ -38,8 +40,8 @@ impl HomeInputs {
 fn session_card_description(kind: TabKind, i18n: I18n) -> &'static str {
     match kind {
         TabKind::FolderCompare => i18n.pick(
-            "BLAKE3、时间戳与规则过滤，支持 .gitignore 与压缩包",
-            "BLAKE3, timestamp and rule filters with .gitignore and archives",
+            "BLAKE3 过滤与 ZIP/TAR/BZ2/XZ/ZST/7z/RAR/OCI 压缩包",
+            "BLAKE3 filters & ZIP/TAR/BZ2/XZ/ZST/7z/RAR/OCI archives",
         ),
         TabKind::FolderSync => i18n.pick(
             "单向、镜像与双向同步，强制 Dry-Run 预览与回收站保护",
@@ -70,12 +72,12 @@ fn session_card_description(kind: TabKind, i18n: I18n) -> &'static str {
             "Side-by-side, curtain, overlay and diff heatmap with SSIM and PSNR",
         ),
         TabKind::PlagiarismCompare => i18n.pick(
-            "变量归一化、AST 指纹与批量查重矩阵，生成 SHA-256 取证报告",
-            "Canonical rename, AST fingerprinting, batch matrix and SHA-256 reports",
+            "AST 指纹、变量归一化与 ZIP/TAR/7z/RAR/OCI 批量查重取证",
+            "AST fingerprints, rename detection & ZIP/TAR/7z/RAR/OCI scans",
         ),
         TabKind::ApkCompare => i18n.pick(
-            "Manifest 权限、DEX 字节码、SO 库 ABI 与签名指纹深度取证对比",
-            "Manifest permissions, DEX classes, SO ABI breakdown and signature diff",
+            "APK / 脱壳 DEX 字节码、Manifest 权限、SO 库与签名取证对比",
+            "APK / unpacked DEX bytecode, Manifest, SO ABI & signature diff",
         ),
         TabKind::SqliteCompare => i18n.pick(
             "SQLite 表结构 DDL 对比、主键对齐行级差异与迁移 SQL 自动生成",

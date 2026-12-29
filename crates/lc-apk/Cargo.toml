@@ -16,6 +16,7 @@ chrono = { workspace = true }
 # Pure-Rust ZIP archive reader/writer (zero C/OpenSSL dependencies)
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
+encoding_rs = { workspace = true }
 
 # Pure-Rust cryptographic digests (chain-of-custody & certificate fingerprints)
 blake3 = "1"

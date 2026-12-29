@@ -14,6 +14,7 @@ pub enum VfsScheme {
     Zip,
     Tar,
     SevenZ,
+    Rar,
     Sftp,
     Git,
     S3,
@@ -28,6 +29,7 @@ impl VfsScheme {
             Self::Zip => "zip",
             Self::Tar => "tar",
             Self::SevenZ => "7z",
+            Self::Rar => "rar",
             Self::Sftp => "sftp",
             Self::Git => "git",
             Self::S3 => "s3",
@@ -50,6 +52,7 @@ impl fmt::Display for VfsScheme {
 /// - `zip:///E:/bundle.zip!/dir/file.txt` (inner path empty means archive root)
 /// - `tar:///E:/backup.tar.gz!/dir/file.txt`
 /// - `7z:///E:/archive.7z!/dir/file.txt`
+/// - `rar:///E:/pack.rar!/dir/file.txt`
 /// - `sftp://alice@example.com:22/srv/app/config.toml` (user and port optional)
 /// - `git:///E:/repo@HEAD!/src/lib.rs` (also parses `git:///E:/repo?rev=HEAD&path=src/lib.rs`)
 /// - `s3://my-bucket/prefix/object.parquet` (optional `?endpoint=https://...`)
@@ -69,6 +72,10 @@ pub enum VfsUri {
         inner: String,
     },
     SevenZ {
+        archive: PathBuf,
+        inner: String,
+    },
+    Rar {
         archive: PathBuf,
         inner: String,
     },
@@ -133,6 +140,63 @@ impl VfsUri {
         Self::SevenZ {
             archive: normalize_local_path(archive.into()),
             inner: normalize_inner_path(&inner.into()),
+        }
+    }
+
+    /// Construct a `rar://` URI pointing to a `.rar` archive and optional inner relative path.
+    pub fn rar(archive: impl Into<PathBuf>, inner: impl Into<String>) -> Self {
+        Self::Rar {
+            archive: normalize_local_path(archive.into()),
+            inner: normalize_inner_path(&inner.into()),
+        }
+    }
+
+    /// Returns `true` if `path` matches a tar-family archive extension (case-insensitive):
+    /// `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tbz`, `.tar.xz`, `.txz`,
+    /// `.tar.zst`, `.tzst`, `.tar.lzma`, `.tlz`.
+    pub fn is_tar_family_path(path: &Path) -> bool {
+        is_tar_family_path(path)
+    }
+
+    /// Returns `true` if `path` is a single-stream compressed file (`.gz`, `.bz2`, `.xz`, `.zst`)
+    /// that is NOT already a `.tar.*` compound archive (case-insensitive).
+    pub fn is_single_compressed_path(path: &Path) -> bool {
+        is_single_compressed_path(path)
+    }
+
+    /// Returns `true` if `path` matches a ZIP-family container extension (case-insensitive):
+    /// `.zip`, `.jar`, `.war`, `.ear`, `.aar`, `.apk`, `.aab`, `.xapk`, `.ipa`,
+    /// `.whl`, `.nupkg`, `.xpi`, `.crx`, `.cbz`.
+    pub fn is_zip_family_path(path: &Path) -> bool {
+        is_zip_family_path(path)
+    }
+
+    /// Returns `true` if `path` matches any supported archive or single-compressed file format
+    /// (tar family, single compressed, zip family, `.7z`, `.rar`).
+    pub fn is_archive_file_path(path: &Path) -> bool {
+        is_archive_file_path(path)
+    }
+
+    /// Promote a local archive file URI (`file://...`) into its corresponding virtual archive root
+    /// URI (`rar://`, `7z://`, `tar://`, or `zip://`). Directories, non-archive files, and
+    /// already-virtual URIs are returned unchanged.
+    pub fn promote_local_archive(&self) -> Self {
+        let Self::File { path } = self else {
+            return self.clone();
+        };
+        if path.is_dir() {
+            return self.clone();
+        }
+        if has_ascii_extension(path, "rar") {
+            Self::rar(path, "")
+        } else if has_ascii_extension(path, "7z") {
+            Self::seven_z(path, "")
+        } else if is_tar_family_path(path) || is_single_compressed_path(path) {
+            Self::tar(path, "")
+        } else if is_zip_family_path(path) {
+            Self::zip(path, "")
+        } else {
+            self.clone()
         }
     }
 
@@ -251,6 +315,7 @@ impl VfsUri {
                 "zip" => parse_archive_uri(input, rest, ArchiveKind::Zip),
                 "tar" => parse_archive_uri(input, rest, ArchiveKind::Tar),
                 "7z" => parse_archive_uri(input, rest, ArchiveKind::SevenZ),
+                "rar" => parse_archive_uri(input, rest, ArchiveKind::Rar),
                 "sftp" => parse_sftp_uri(input, rest),
                 "git" => parse_git_uri(input, rest),
                 "s3" => parse_s3_uri(input, rest),
@@ -272,6 +337,7 @@ impl VfsUri {
             Self::Zip { .. } => VfsScheme::Zip,
             Self::Tar { .. } => VfsScheme::Tar,
             Self::SevenZ { .. } => VfsScheme::SevenZ,
+            Self::Rar { .. } => VfsScheme::Rar,
             Self::Sftp { .. } => VfsScheme::Sftp,
             Self::Git { .. } => VfsScheme::Git,
             Self::S3 { .. } => VfsScheme::S3,
@@ -296,7 +362,8 @@ impl VfsUri {
                 .map(|s| s.to_string_lossy().into_owned()),
             Self::Zip { archive, inner }
             | Self::Tar { archive, inner }
-            | Self::SevenZ { archive, inner } => {
+            | Self::SevenZ { archive, inner }
+            | Self::Rar { archive, inner } => {
                 if inner.is_empty() {
                     archive
                         .file_name()
@@ -380,6 +447,17 @@ impl VfsUri {
                     .unwrap_or_else(|| archive.to_string_lossy().into_owned());
                 if inner.is_empty() {
                     format!("7z:{name}")
+                } else {
+                    format!("{name}!/{inner}")
+                }
+            }
+            Self::Rar { archive, inner } => {
+                let name = archive
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| archive.to_string_lossy().into_owned());
+                if inner.is_empty() {
+                    format!("rar:{name}")
                 } else {
                     format!("{name}!/{inner}")
                 }
@@ -478,6 +556,10 @@ impl VfsUri {
                 archive: archive.clone(),
                 inner: join_inner(inner, clean_seg),
             },
+            Self::Rar { archive, inner } => Self::Rar {
+                archive: archive.clone(),
+                inner: join_inner(inner, clean_seg),
+            },
             Self::Sftp {
                 username,
                 host,
@@ -563,6 +645,16 @@ impl VfsUri {
                     None
                 } else {
                     Some(Self::SevenZ {
+                        archive: archive.clone(),
+                        inner: parent_inner(inner),
+                    })
+                }
+            }
+            Self::Rar { archive, inner } => {
+                if inner.is_empty() {
+                    None
+                } else {
+                    Some(Self::Rar {
                         archive: archive.clone(),
                         inner: parent_inner(inner),
                     })
@@ -671,6 +763,14 @@ impl fmt::Display for VfsUri {
                     write!(f, "7z://{base}")
                 } else {
                     write!(f, "7z://{base}!/{inner}")
+                }
+            }
+            Self::Rar { archive, inner } => {
+                let base = format_uri_path(archive);
+                if inner.is_empty() {
+                    write!(f, "rar://{base}")
+                } else {
+                    write!(f, "rar://{base}!/{inner}")
                 }
             }
             Self::Sftp {
@@ -832,11 +932,95 @@ fn parent_remote_path(path: &str) -> Option<String> {
     Some(next)
 }
 
+/// Returns `true` if `path` matches a tar-family archive extension (case-insensitive):
+/// `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tbz`, `.tar.xz`, `.txz`,
+/// `.tar.zst`, `.tzst`, `.tar.lzma`, `.tlz`.
+pub fn is_tar_family_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+        return false;
+    };
+    const TAR_SUFFIXES: [&str; 12] = [
+        ".tar",
+        ".tar.gz",
+        ".tgz",
+        ".tar.bz2",
+        ".tbz2",
+        ".tbz",
+        ".tar.xz",
+        ".txz",
+        ".tar.zst",
+        ".tzst",
+        ".tar.lzma",
+        ".tlz",
+    ];
+    TAR_SUFFIXES
+        .iter()
+        .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
+}
+
+/// Returns `true` if `path` is a single-stream compressed file (`.gz`, `.bz2`, `.xz`, `.zst`)
+/// that is NOT already a `.tar.*` compound archive (case-insensitive).
+pub fn is_single_compressed_path(path: &Path) -> bool {
+    if is_tar_family_path(path) {
+        return false;
+    }
+    let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+        return false;
+    };
+    const SINGLE_SUFFIXES: [&str; 4] = [".gz", ".bz2", ".xz", ".zst"];
+    SINGLE_SUFFIXES
+        .iter()
+        .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
+}
+
+/// Returns `true` if `path` matches a ZIP-family container extension (case-insensitive):
+/// `.zip`, `.jar`, `.war`, `.ear`, `.aar`, `.apk`, `.aab`, `.xapk`, `.ipa`,
+/// `.whl`, `.nupkg`, `.xpi`, `.crx`, `.cbz`.
+pub fn is_zip_family_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "zip"
+            | "jar"
+            | "war"
+            | "ear"
+            | "aar"
+            | "apk"
+            | "aab"
+            | "xapk"
+            | "ipa"
+            | "whl"
+            | "nupkg"
+            | "xpi"
+            | "crx"
+            | "cbz"
+    )
+}
+
+/// Returns `true` if `path` matches any supported archive or single-compressed file format
+/// (tar family, single compressed, zip family, `.7z`, `.rar`).
+pub fn is_archive_file_path(path: &Path) -> bool {
+    is_tar_family_path(path)
+        || is_single_compressed_path(path)
+        || is_zip_family_path(path)
+        || has_ascii_extension(path, "7z")
+        || has_ascii_extension(path, "rar")
+}
+
+fn has_ascii_extension(path: &Path, expected: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ArchiveKind {
     Zip,
     Tar,
     SevenZ,
+    Rar,
 }
 
 fn normalize_local_path(path: PathBuf) -> PathBuf {
@@ -991,6 +1175,7 @@ fn parse_archive_uri(original: &str, rest: &str, kind: ArchiveKind) -> CoreResul
         ArchiveKind::Zip => Ok(VfsUri::Zip { archive, inner }),
         ArchiveKind::Tar => Ok(VfsUri::Tar { archive, inner }),
         ArchiveKind::SevenZ => Ok(VfsUri::SevenZ { archive, inner }),
+        ArchiveKind::Rar => Ok(VfsUri::Rar { archive, inner }),
     }
 }
 
@@ -1313,5 +1498,116 @@ mod tests {
         assert_eq!(json, "\"git:///E:/LovelyCompare@HEAD!/Cargo.toml\"");
         let parsed: VfsUri = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, uri);
+    }
+
+    #[test]
+    fn parse_and_roundtrip_rar() {
+        let root = VfsUri::parse("rar:///E:/archives/pack.rar").unwrap();
+        assert_eq!(root.scheme(), VfsScheme::Rar);
+        assert_eq!(root.scheme().as_str(), "rar");
+        assert_eq!(root.file_name().as_deref(), Some("pack.rar"));
+        assert_eq!(root.extension().as_deref(), Some("rar"));
+        assert_eq!(root.display_short(), "rar:pack.rar");
+        assert_eq!(root.to_string(), "rar:///E:/archives/pack.rar");
+        assert_eq!(root.parent(), None);
+
+        let nested = root.join("src/main.rs");
+        assert_eq!(nested, VfsUri::rar("E:/archives/pack.rar", "src/main.rs"));
+        assert_eq!(nested.scheme(), VfsScheme::Rar);
+        assert_eq!(nested.file_name().as_deref(), Some("main.rs"));
+        assert_eq!(nested.extension().as_deref(), Some("rs"));
+        assert_eq!(nested.display_short(), "pack.rar!/src/main.rs");
+        assert_eq!(nested.to_string(), "rar:///E:/archives/pack.rar!/src/main.rs");
+        assert_eq!(VfsUri::parse(&nested.to_string()).unwrap(), nested);
+
+        let parent = nested.parent().unwrap();
+        assert_eq!(parent.to_string(), "rar:///E:/archives/pack.rar!/src");
+        assert_eq!(parent.join("lib.rs").to_string(), "rar:///E:/archives/pack.rar!/src/lib.rs");
+        assert_eq!(parent.parent().unwrap(), root);
+    }
+
+    #[test]
+    fn archive_path_helpers_and_promote_local_archive() {
+        // Tar family (including mixed case)
+        for path in [
+            "E:/a/data.tar",
+            "E:/a/data.tar.gz",
+            "E:/a/DATA.TAR.GZ",
+            "E:/a/data.tgz",
+            "E:/a/data.tar.bz2",
+            "E:/a/data.tbz2",
+            "E:/a/data.tbz",
+            "E:/a/data.tar.xz",
+            "E:/a/data.txz",
+            "E:/a/data.tar.zst",
+            "E:/a/data.tzst",
+            "E:/a/data.tar.lzma",
+            "E:/a/data.tlz",
+        ] {
+            let p = Path::new(path);
+            assert!(VfsUri::is_tar_family_path(p), "expected tar family for {path}");
+            assert!(!VfsUri::is_single_compressed_path(p), "tar family must not match single compressed: {path}");
+            assert!(VfsUri::is_archive_file_path(p), "expected archive for {path}");
+        }
+
+        // Single compressed streams (non-tar)
+        for path in ["E:/a/log.txt.gz", "E:/a/blob.BZ2", "E:/a/dump.sql.xz", "E:/a/frame.zst"] {
+            let p = Path::new(path);
+            assert!(!VfsUri::is_tar_family_path(p), "unexpected tar family for {path}");
+            assert!(VfsUri::is_single_compressed_path(p), "expected single compressed for {path}");
+            assert!(VfsUri::is_archive_file_path(p), "expected archive for {path}");
+        }
+
+        // Zip family
+        for path in [
+            "E:/a/bundle.zip",
+            "E:/a/app.JAR",
+            "E:/a/web.war",
+            "E:/a/ent.ear",
+            "E:/a/lib.aar",
+            "E:/a/app.apk",
+            "E:/a/app.aab",
+            "E:/a/game.xapk",
+            "E:/a/ios.ipa",
+            "E:/a/pkg.whl",
+            "E:/a/pkg.nupkg",
+            "E:/a/ext.xpi",
+            "E:/a/ext.crx",
+            "E:/a/comic.cbz",
+        ] {
+            let p = Path::new(path);
+            assert!(VfsUri::is_zip_family_path(p), "expected zip family for {path}");
+            assert!(VfsUri::is_archive_file_path(p), "expected archive for {path}");
+        }
+
+        // 7z and rar
+        assert!(VfsUri::is_archive_file_path(Path::new("E:/a/release.7z")));
+        assert!(VfsUri::is_archive_file_path(Path::new("E:/a/pack.RAR")));
+        assert!(!VfsUri::is_archive_file_path(Path::new("E:/a/readme.txt")));
+        assert!(!VfsUri::is_archive_file_path(Path::new("E:/a/.gz")));
+
+        // promote_local_archive routing
+        let cases: &[(&str, VfsScheme)] = &[
+            ("E:/a/data.tar", VfsScheme::Tar),
+            ("E:/a/data.tar.gz", VfsScheme::Tar),
+            ("E:/a/data.tgz", VfsScheme::Tar),
+            ("E:/a/data.tar.bz2", VfsScheme::Tar),
+            ("E:/a/data.tar.xz", VfsScheme::Tar),
+            ("E:/a/data.tar.zst", VfsScheme::Tar),
+            ("E:/a/single.log.gz", VfsScheme::Tar),
+            ("E:/a/bundle.zip", VfsScheme::Zip),
+            ("E:/a/service.jar", VfsScheme::Zip),
+            ("E:/a/release.7z", VfsScheme::SevenZ),
+            ("E:/a/pack.rar", VfsScheme::Rar),
+            ("E:/a/readme.md", VfsScheme::File),
+        ];
+        for (path, expected_scheme) in cases {
+            let promoted = VfsUri::from_local_path(*path).promote_local_archive();
+            assert_eq!(promoted.scheme(), *expected_scheme, "promote_local_archive failed for {path}");
+        }
+
+        // Already-virtual URI stays unchanged
+        let already = VfsUri::rar("E:/a/pack.rar", "inner/file.txt");
+        assert_eq!(already.promote_local_archive(), already);
     }
 }

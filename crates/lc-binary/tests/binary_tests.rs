@@ -724,3 +724,116 @@ fn shared_strings_prioritize_iocs_under_cap_and_jar_tracks_unchanged_classes() {
             .all(|c| c.status == DiffKind::Unchanged)
     );
 }
+
+#[test]
+fn real_world_spring_boot_fat_jar_smoke() {
+    use std::path::Path;
+    use std::time::Instant;
+
+    let sample_jar = Path::new(r"E:\相似性\样本\app.jar");
+    let evidence_jar = Path::new(r"E:\相似性\检材\app.jar");
+    if !sample_jar.exists() || !evidence_jar.exists() {
+        return;
+    }
+
+    let t0 = Instant::now();
+    let report = compare_binary_files(sample_jar, evidence_jar)
+        .expect("real Spring Boot fat JAR comparison must succeed");
+    let elapsed = t0.elapsed();
+
+    let lj = report.left.jar.as_ref().expect("left JAR metadata");
+    let rj = report.right.jar.as_ref().expect("right JAR metadata");
+    let jd = report.metadata_diff.jar_diff.as_ref().expect("jar_diff");
+
+    let l_boot_classes = lj
+        .classes
+        .keys()
+        .filter(|k| k.starts_with("BOOT-INF/classes/"))
+        .count();
+    let r_boot_classes = rj
+        .classes
+        .keys()
+        .filter(|k| k.starts_with("BOOT-INF/classes/"))
+        .count();
+
+    eprintln!(
+        "[REAL FAT JAR] {:?} | format={:?} | L: entries={} classes={} (boot={}) libs={} jvm={:?} warns={:?} | R: entries={} classes={} (boot={}) libs={} jvm={:?} warns={:?} | class_diff: +{} -{} ~{} ={} | lib_diff: +{} -{} ~{} | manifest_diffs={} | sim={:.3}",
+        elapsed,
+        report.left.format,
+        lj.total_entry_count,
+        lj.total_class_count,
+        l_boot_classes,
+        lj.embedded_libs.len(),
+        lj.jvm_versions,
+        report.left.warnings,
+        rj.total_entry_count,
+        rj.total_class_count,
+        r_boot_classes,
+        rj.embedded_libs.len(),
+        rj.jvm_versions,
+        report.right.warnings,
+        jd.added_classes.len(),
+        jd.removed_classes.len(),
+        jd.modified_classes.len(),
+        jd.unchanged_class_count,
+        jd.added_libs.len(),
+        jd.removed_libs.len(),
+        jd.modified_libs.len(),
+        jd.manifest_diffs.len(),
+        report.verdict.overall_similarity,
+    );
+
+    assert_eq!(report.left.format, BinaryFormat::Jar);
+    assert_eq!(report.right.format, BinaryFormat::Jar);
+    assert!(lj.manifest_present && rj.manifest_present);
+    assert!(l_boot_classes > 0 && r_boot_classes > 0);
+    assert!(lj.embedded_libs.len() >= 100);
+    assert!(rj.embedded_libs.len() >= 100);
+    assert!(report.left.warnings.is_empty(), "left warnings: {:?}", report.left.warnings);
+    assert!(report.right.warnings.is_empty(), "right warnings: {:?}", report.right.warnings);
+    assert!(
+        jd.manifest_diffs.iter().any(|m| m.key == "Start-Class"),
+        "Start-Class manifest change must be detected"
+    );
+}
+
+#[test]
+fn jar_gbk_entry_filename_decodes_cleanly() {
+    use std::io::{Cursor, Write};
+
+    // Build a minimal valid JAR with a GBK-encoded `说明.txt` entry name (0xCB 0xB5 0xC3 0xF7)
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zw.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+        zw.write_all(b"Manifest-Version: 1.0\r\nMain-Class: com.demo.App\r\n")
+            .unwrap();
+        zw.start_file("BOOT-INF/classes/com/demo/App.class", opts)
+            .unwrap();
+        zw.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61]).unwrap();
+        zw.start_file("GBK_NAME", opts).unwrap();
+        zw.write_all("中文说明".as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+    let mut jar_bytes = cursor.into_inner();
+    let gbk_name: [u8; 8] = [0xCB, 0xB5, 0xC3, 0xF7, b'.', b't', b'x', b't'];
+    let needle = b"GBK_NAME";
+    let mut patched = 0usize;
+    for i in 0..=jar_bytes.len().saturating_sub(needle.len()) {
+        if &jar_bytes[i..i + needle.len()] == needle {
+            jar_bytes[i..i + needle.len()].copy_from_slice(&gbk_name);
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 2);
+
+    let analysis = analyze_binary_bytes("gbk-app.jar", &jar_bytes).expect("GBK JAR must parse");
+    assert_eq!(analysis.format, BinaryFormat::Jar);
+    assert!(
+        analysis.archive_entries.contains_key("说明.txt"),
+        "expected GBK entry decoded as 说明.txt, got {:?}",
+        analysis.archive_entries.keys().collect::<Vec<_>>()
+    );
+}

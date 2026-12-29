@@ -2,6 +2,7 @@
 //! MOSS-style Winnowing fingerprinting, Tree-sitter AST structural similarity,
 //! parallel batch corpus workflows, and chain-of-custody report exporters for LovelyCompare.
 
+mod archive_ingest;
 pub mod ast_sim;
 pub mod batch;
 pub mod engine;

@@ -10,6 +10,14 @@ use tree_sitter::{Node, Parser};
 use crate::tokenizer::{CANON_IDENT, CANON_NUMBER, CANON_STRING, SourceLanguage, SourceToken, TokenKind};
 use crate::winnow::{WinnowSimilarity, compare_sorted_hash_sets, compute_kgram_hashes_from_strs};
 
+/// Skip full Tree-sitter AST traversal on giant single-line minified bundles (> 256 KiB),
+/// falling back cleanly to the rename-resistant canonical structural token skeleton.
+const MAX_TREE_SITTER_BYTES: usize = 256 * 1024;
+/// Maximum structural subtrees retained per document (matches `find_similar_ast_subtrees` cap).
+const MAX_SUBTREES_PER_DOC: usize = 256;
+/// Maximum structural events allowed in a single extracted subtree to avoid quadratic wrapper hashing.
+const MAX_SUBTREE_EVENTS: usize = 16_384;
+
 /// Structural fingerprint of a single AST subtree (function, method, class, impl, struct).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstSubtreeSignature {
@@ -99,7 +107,8 @@ pub fn build_ast_profile_with_parser(
     let fallback_ngram_hashes = sorted_unique_ngrams(&fallback_events, fallback_k);
     let mut subtrees = Vec::new();
 
-    if let Some(ast_lang) = language.to_ast_language()
+    if source.len() <= MAX_TREE_SITTER_BYTES
+        && let Some(ast_lang) = language.to_ast_language()
         && parser.set_language(&ast_lang.tree_sitter_language()).is_ok()
         && let Some(tree) = parser.parse(source, None)
     {
@@ -300,10 +309,13 @@ fn collect_ts_events(
         out.push(op_event);
     }
 
-    if is_subtree_root {
+    if is_subtree_root && subtrees.len() < MAX_SUBTREES_PER_DOC {
         let slice = &out[start_event_idx..];
         let (start_line, end_line) = ts_node_lines_1based(node);
-        if slice.len() >= 12 && end_line >= start_line.saturating_add(1) {
+        if slice.len() >= 12
+            && slice.len() <= MAX_SUBTREE_EVENTS
+            && end_line >= start_line.saturating_add(1)
+        {
             let sorted_ngram_hashes = sorted_unique_ngrams(slice, ngram_k);
             if !sorted_ngram_hashes.is_empty() {
                 subtrees.push(AstSubtreeSignature {
@@ -470,6 +482,9 @@ fn extract_fallback_subtrees(tokens: &[SourceToken], ngram_k: usize) -> Vec<AstS
     let mut stack: Vec<(usize, usize)> = Vec::new(); // (open_code_idx, header_start_idx)
 
     for (idx, tok) in code_tokens.iter().enumerate() {
+        if subtrees.len() >= MAX_SUBTREES_PER_DOC {
+            break;
+        }
         if tok.raw == "{" {
             let header_start = idx.saturating_sub(8);
             stack.push((idx, header_start));
@@ -477,7 +492,8 @@ fn extract_fallback_subtrees(tokens: &[SourceToken], ngram_k: usize) -> Vec<AstS
             && let Some((_open_idx, header_start)) = stack.pop()
         {
             // Keep top-level & second-level method/class blocks (depth 0 or 1).
-            if stack.len() <= 1 && idx.saturating_sub(header_start) >= 12 {
+            let span = idx.saturating_sub(header_start);
+            if stack.len() <= 1 && (12..=MAX_SUBTREE_EVENTS).contains(&span) {
                 let start_line = code_tokens[header_start].line;
                 let end_line = tok.end_line.max(start_line);
                 if end_line >= start_line.saturating_add(1) {

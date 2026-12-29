@@ -243,7 +243,9 @@ impl FolderCompareResult {
 }
 
 /// Convenience helper comparing two URIs using a single [`VfsRouter`] (supports cross-scheme
-/// comparisons such as `file://` vs `zip://` or `git://` vs `file://`).
+/// comparisons such as `file://` vs `zip://` or `git://` vs `file://`, and automatically
+/// promotes local archive files — including extensionless OCI/TAR blobs detected by magic bytes —
+/// into their virtual archive roots).
 pub fn compare_folders_with_router<F>(
     left_root: &VfsUri,
     right_root: &VfsUri,
@@ -255,7 +257,17 @@ pub fn compare_folders_with_router<F>(
 where
     F: Fn(&ScanProgress) + Sync,
 {
-    compare_folders(left_root, right_root, router, router, options, progress, cancel)
+    let left_promoted = crate::archive::promote_archive_uri(left_root);
+    let right_promoted = crate::archive::promote_archive_uri(right_root);
+    compare_folders(
+        &left_promoted,
+        &right_promoted,
+        router,
+        router,
+        options,
+        progress,
+        cancel,
+    )
 }
 
 /// Parallel folder scanner and comparator supporting all 3 [`ComparisonMode`] strategies,

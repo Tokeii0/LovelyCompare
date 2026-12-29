@@ -44,7 +44,7 @@ use crate::ui::diff_scrollbar::{
     DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
     segments_from_diff_kinds, segments_from_statuses,
 };
-use crate::ui::file_picker::{FileFilter, pick_file_async};
+use crate::ui::file_picker::{FileFilter, pick_file_async, pick_folder_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{
@@ -58,10 +58,18 @@ const SMALI_ROW_HEIGHT_PX: f32 = 22.0;
 const DEX_ROW_HEIGHT_PX: f32 = 28.0;
 const FILE_ROW_HEIGHT_PX: f32 = 34.0;
 
-const APK_PICK_FILTERS: &[FileFilter] = &[FileFilter::new(
-    "Android Package (APK / AAB / XAPK)",
-    &["apk", "aab", "xapk"],
-)];
+const APK_PICK_FILTERS: &[FileFilter] = &[
+    FileFilter::new(
+        "Android APK / DEX / Unpacked ZIP",
+        &["apk", "aab", "xapk", "dex", "zip"],
+    ),
+    FileFilter::new(
+        "Android Package (.apk / .aab / .xapk)",
+        &["apk", "aab", "xapk"],
+    ),
+    FileFilter::new("Dalvik Bytecode (.dex)", &["dex"]),
+    FileFilter::new("Unpacked DEX Bundle (.zip)", &["zip"]),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApkSubTab {
@@ -210,12 +218,12 @@ impl ApkView {
 
         let left_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("E:/builds/app-v1.0.apk (Left / Baseline)")
+                .placeholder("app.apk | classes.dex | 样本脱壳.zip | unpacked_dir/ (Left)")
                 .default_value(initial_left)
         });
         let right_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("E:/builds/app-v1.1.apk (Right / Target)")
+                .placeholder("app-v2.apk | classes.dex | 检材脱壳.zip | unpacked_dir/ (Right)")
                 .default_value(initial_right)
         });
         let dex_search_input = cx.new(|cx| {
@@ -390,8 +398,8 @@ impl ApkView {
         if left_raw.is_empty() || right_raw.is_empty() {
             let msg = i18n
                 .pick(
-                    "请输入左侧和右侧 .apk 文件路径，或点击“加载示例”",
-                    "Enter both left and right .apk file paths, or click Load Demo",
+                    "请输入左侧和右侧 .apk / .dex / 脱壳 .zip 或目录路径，或点击“加载示例”",
+                    "Enter both left and right .apk / .dex / unpacked .zip or folder paths, or click Load Demo",
                 )
                 .to_string();
             self.last_error = Some(msg.clone());
@@ -568,11 +576,45 @@ impl ApkView {
     fn browse_apk_file(&mut self, is_left: bool, window: &mut Window, cx: &mut Context<Self>) {
         let i18n = self.rt.i18n();
         let title = if is_left {
-            i18n.pick("选择左侧 APK/AAB/XAPK 文件", "Select Left APK/AAB/XAPK File")
+            i18n.pick(
+                "选择左侧 APK / DEX / 脱壳 ZIP 文件",
+                "Select Left APK / DEX / Unpacked ZIP",
+            )
         } else {
-            i18n.pick("选择右侧 APK/AAB/XAPK 文件", "Select Right APK/AAB/XAPK File")
+            i18n.pick(
+                "选择右侧 APK / DEX / 脱壳 ZIP 文件",
+                "Select Right APK / DEX / Unpacked ZIP",
+            )
         };
         pick_file_async(title, APK_PICK_FILTERS, window, cx, move |this, path, window, cx| {
+            let text = path.to_string_lossy().into_owned();
+            if is_left {
+                this.left_path_input.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
+            } else {
+                this.right_path_input.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
+            }
+            let both_ready = !this.left_path_input.read(cx).value().trim().is_empty()
+                && !this.right_path_input.read(cx).value().trim().is_empty();
+            if both_ready {
+                this.load_from_inputs(cx);
+            } else {
+                cx.notify();
+            }
+        });
+    }
+
+    fn browse_apk_folder(&mut self, is_left: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let i18n = self.rt.i18n();
+        let title = if is_left {
+            i18n.pick("选择左侧脱壳 DEX / APK 目录", "Select Left Unpacked DEX / APK Folder")
+        } else {
+            i18n.pick("选择右侧脱壳 DEX / APK 目录", "Select Right Unpacked DEX / APK Folder")
+        };
+        pick_folder_async(title, window, cx, move |this, path, window, cx| {
             let text = path.to_string_lossy().into_owned();
             if is_left {
                 this.left_path_input.update(cx, |state, cx| {
@@ -623,6 +665,13 @@ impl ApkView {
         self.left_xml_syntax = prepared.left_xml_syntax;
         self.right_xml_syntax = prepared.right_xml_syntax;
         self.manifest_diff_result = Some(prepared.manifest_diff_result);
+        let is_dex_only_pack = prepared.report.left.manifest.is_none()
+            && prepared.report.right.manifest.is_none()
+            && (prepared.report.dex_diff.left_class_count > 0
+                || prepared.report.dex_diff.right_class_count > 0);
+        if is_dex_only_pack {
+            self.active_tab = ApkSubTab::DexClasses;
+        }
         let default_method_idx = pick_default_method_diff_idx(&prepared.report.dex_diff);
         self.report = Some(prepared.report);
         self.selected_manifest_row = None;
@@ -655,6 +704,9 @@ impl ApkView {
             return;
         };
         let i18n = self.rt.i18n();
+        let is_dex_only = report.left.manifest.is_none()
+            && report.right.manifest.is_none()
+            && (report.dex_diff.left_class_count > 0 || report.dex_diff.right_class_count > 0);
         let pkg = report
             .right
             .manifest
@@ -662,17 +714,47 @@ impl ApkView {
             .or(report.left.manifest.as_ref())
             .map(|m| m.package.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("unknown.package");
+            .unwrap_or(if is_dex_only {
+                "DEX Pack"
+            } else {
+                "unknown.package"
+            });
 
         let badge = if report.signature_diff.repackaging_alert {
             Some(i18n.pick("疑似二次打包", "Repackaging Alert").to_string())
         } else if self.is_demo {
             Some(i18n.pick("内置示例", "Demo").to_string())
+        } else if is_dex_only {
+            Some("DEX".to_string())
         } else {
             Some("APK".to_string())
         };
 
-        let summary = if i18n.locale() == Locale::ZhCn {
+        let summary = if is_dex_only {
+            if i18n.locale() == Locale::ZhCn {
+                format!(
+                    "DEX ({} ↔ {} 类) · 相似度 {:.1}% · 体积 {} · 文件 右增+{} 左独-{} 改~{}",
+                    report.dex_diff.left_class_count,
+                    report.dex_diff.right_class_count,
+                    report.dex_diff.dex_similarity * 100.0,
+                    format_signed_bytes(report.size_delta),
+                    report.entry_summary.added,
+                    report.entry_summary.removed,
+                    report.entry_summary.modified,
+                )
+            } else {
+                format!(
+                    "DEX ({} <-> {} classes) | Similarity {:.1}% | Size {} | Entries R+{} L-{} ~{}",
+                    report.dex_diff.left_class_count,
+                    report.dex_diff.right_class_count,
+                    report.dex_diff.dex_similarity * 100.0,
+                    format_signed_bytes(report.size_delta),
+                    report.entry_summary.added,
+                    report.entry_summary.removed,
+                    report.entry_summary.modified,
+                )
+            }
+        } else if i18n.locale() == Locale::ZhCn {
             format!(
                 "{pkg} · 体积 {} · DEX 相似度 {:.1}% · 右增危险权限 +{} · 文件 右增+{} 左独-{} 改~{}",
                 format_signed_bytes(report.size_delta),
@@ -887,12 +969,21 @@ impl ApkView {
             }
         };
 
-        let left_uri = entry
-            .left_uncompressed
-            .map(|_| VfsUri::zip(&left_apk, &entry.path));
-        let right_uri = entry
-            .right_uncompressed
-            .map(|_| VfsUri::zip(&right_apk, &entry.path));
+        let make_entry_uri = |root: &PathBuf| -> VfsUri {
+            if root.is_dir() {
+                VfsUri::from_local_path(root.join(&entry.path))
+            } else if root
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dex"))
+            {
+                VfsUri::from_local_path(root)
+            } else {
+                VfsUri::zip(root, &entry.path)
+            }
+        };
+        let left_uri = entry.left_uncompressed.map(|_| make_entry_uri(&left_apk));
+        let right_uri = entry.right_uncompressed.map(|_| make_entry_uri(&right_apk));
 
         let tab_kind = infer_inner_tab_kind(&entry.path);
         let short_name = entry
@@ -964,10 +1055,28 @@ impl ApkView {
                         Button::new("apk-browse-left")
                             .ghost()
                             .lc_icon()
-                            .icon(IconName::FolderOpen)
+                            .icon(IconName::FileArchive)
+                            .tooltip(i18n.pick(
+                                "选择左侧 APK / DEX / 脱壳 ZIP",
+                                "Browse Left APK / DEX / Unpacked ZIP",
+                            ))
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_apk_file(true, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("apk-browse-dir-left")
+                            .ghost()
+                            .lc_icon()
+                            .icon(IconName::FolderOpen)
+                            .tooltip(i18n.pick(
+                                "选择左侧脱壳 DEX / APK 文件夹",
+                                "Browse Left Unpacked DEX / APK Folder",
+                            ))
+                            .disabled(loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_apk_folder(true, window, cx);
                             })),
                     ),
             )
@@ -1000,10 +1109,28 @@ impl ApkView {
                         Button::new("apk-browse-right")
                             .ghost()
                             .lc_icon()
-                            .icon(IconName::FolderOpen)
+                            .icon(IconName::FileArchive)
+                            .tooltip(i18n.pick(
+                                "选择右侧 APK / DEX / 脱壳 ZIP",
+                                "Browse Right APK / DEX / Unpacked ZIP",
+                            ))
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_apk_file(false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("apk-browse-dir-right")
+                            .ghost()
+                            .lc_icon()
+                            .icon(IconName::FolderOpen)
+                            .tooltip(i18n.pick(
+                                "选择右侧脱壳 DEX / APK 文件夹",
+                                "Browse Right Unpacked DEX / APK Folder",
+                            ))
+                            .disabled(loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_apk_folder(false, window, cx);
                             })),
                     ),
             )
@@ -4740,9 +4867,9 @@ fn format_side_counts_compact(
     locale: Locale,
 ) -> String {
     if locale == Locale::ZhCn {
-        format!("右增 +{right_added} / 左独 -{left_only} / 改 ~{modified}")
+        format!("右+{right_added} 左-{left_only} 改~{modified}")
     } else {
-        format!("R+{right_added} / L-{left_only} / ~{modified}")
+        format!("R+{right_added} L-{left_only} ~{modified}")
     }
 }
 

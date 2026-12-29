@@ -10,6 +10,7 @@ use crate::error::{VfsError, VfsResult};
 use crate::ftp::FtpFs;
 use crate::git::GitFs;
 use crate::local::LocalFs;
+use crate::rar::RarFs;
 use crate::s3::S3Fs;
 use crate::sevenz::SevenZFs;
 use crate::sftp::SftpFs;
@@ -168,14 +169,15 @@ pub trait VfsProvider: Send + Sync {
     }
 }
 
-/// Multi-scheme router dispatching `file://`, `zip://`, `tar://`, `7z://`, `sftp://`, `git://`,
-/// `s3://`, `webdav://`, and `ftp://` URIs to their corresponding [`VfsProvider`] implementations.
+/// Multi-scheme router dispatching `file://`, `zip://`, `tar://`, `7z://`, `rar://`, `sftp://`,
+/// `git://`, `s3://`, `webdav://`, and `ftp://` URIs to their corresponding [`VfsProvider`] implementations.
 #[derive(Clone)]
 pub struct VfsRouter {
     local: Arc<LocalFs>,
     zip: Arc<ZipFs>,
     tar: Arc<TarFs>,
     seven_z: Arc<SevenZFs>,
+    rar: Arc<RarFs>,
     sftp: Arc<SftpFs>,
     git: Arc<GitFs>,
     s3: Arc<S3Fs>,
@@ -194,20 +196,23 @@ impl std::fmt::Debug for VfsRouter {
         f.debug_struct("VfsRouter")
             .field(
                 "schemes",
-                &["file", "zip", "tar", "7z", "sftp", "git", "s3", "webdav", "ftp"],
+                &[
+                    "file", "zip", "tar", "7z", "rar", "sftp", "git", "s3", "webdav", "ftp",
+                ],
             )
             .finish()
     }
 }
 
 impl VfsRouter {
-    /// Create a router wired with default providers for all 9 VFS schemes.
+    /// Create a router wired with default providers for all 10 VFS schemes.
     pub fn new() -> Self {
         Self {
             local: Arc::new(LocalFs::new()),
             zip: Arc::new(ZipFs::new()),
             tar: Arc::new(TarFs::new()),
             seven_z: Arc::new(SevenZFs::new()),
+            rar: Arc::new(RarFs::new()),
             sftp: Arc::new(SftpFs::new()),
             git: Arc::new(GitFs::new()),
             s3: Arc::new(S3Fs::new()),
@@ -233,6 +238,11 @@ impl VfsRouter {
 
     pub fn with_seven_z(mut self, seven_z: Arc<SevenZFs>) -> Self {
         self.seven_z = seven_z;
+        self
+    }
+
+    pub fn with_rar(mut self, rar: Arc<RarFs>) -> Self {
+        self.rar = rar;
         self
     }
 
@@ -277,6 +287,10 @@ impl VfsRouter {
         &self.seven_z
     }
 
+    pub fn rar(&self) -> &Arc<RarFs> {
+        &self.rar
+    }
+
     pub fn sftp(&self) -> &Arc<SftpFs> {
         &self.sftp
     }
@@ -304,6 +318,7 @@ impl VfsRouter {
             VfsScheme::Zip => self.zip.as_ref(),
             VfsScheme::Tar => self.tar.as_ref(),
             VfsScheme::SevenZ => self.seven_z.as_ref(),
+            VfsScheme::Rar => self.rar.as_ref(),
             VfsScheme::Sftp => self.sftp.as_ref(),
             VfsScheme::Git => self.git.as_ref(),
             VfsScheme::S3 => self.s3.as_ref(),

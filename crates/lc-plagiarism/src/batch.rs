@@ -1,9 +1,9 @@
-//! Parallel batch plagiarism workflows (`rayon`), recursive directory/ZIP corpus ingestion,
-//! Winnowing inverted-index candidate pre-filtering, progress reporting, and cooperative cancellation.
+//! Parallel batch plagiarism workflows (`rayon`), recursive directory and universal archive
+//! corpus ingestion (ZIP/JAR/WAR/TAR*/7z/RAR/single-compressed/Docker-OCI), Winnowing
+//! inverted-index candidate pre-filtering, progress reporting, and cooperative cancellation.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufReader, Cursor, Read};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -14,27 +14,22 @@ use lc_diff::encoding::decode_bytes;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tree_sitter::Parser;
-use zip::ZipArchive;
 
+use crate::archive_ingest;
 use crate::engine::{
     PairSimilarityMatch, PlagiarismRisk, PreparedDocument, ScoringMode, SimilarityConfig,
-    compare_prepared, resolve_language,
+    compare_prepared_with_threshold, resolve_language,
 };
 use crate::hash::{EvidenceDigest, compute_digest_bytes, count_lines_bytes};
 use crate::tokenizer::SourceLanguage;
 use crate::winnow::InvertedIndex;
 use crate::{ENGINE_VERSION, PlagiarismError, PlagiarismResult};
 
-/// Maximum cumulative uncompressed bytes extracted from a single ZIP archive (zip-bomb protection).
-const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-/// Maximum nested ZIP recursion depth.
-const MAX_ZIP_DEPTH: usize = 3;
-
 /// Input source accepted by batch plagiarism workflows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CodeSource {
-    /// A file, directory (walked recursively), or `.zip` archive on disk.
+    /// A file, directory (walked recursively), or any supported archive on disk.
     Path(PathBuf),
     /// An in-memory code snippet.
     Memory {
@@ -43,13 +38,16 @@ pub enum CodeSource {
         #[serde(default)]
         language_hint: Option<String>,
     },
-    /// A `.zip` archive file on disk whose source entries are extracted recursively.
+    /// A `.zip` (or ZIP-family) archive file on disk whose source entries are extracted recursively.
     ZipFile(PathBuf),
     /// Raw bytes of a `.zip` archive in memory.
     ZipBytes {
         archive_name: String,
         bytes: Vec<u8>,
     },
+    /// Any supported archive or single-compressed file on disk (`.zip`/`.jar`/`.war`, `.tar*`,
+    /// `.7z`, `.rar`, `.gz`/`.bz2`/`.xz`/`.zst`, Docker/OCI `.tar` images).
+    ArchiveFile(PathBuf),
 }
 
 impl CodeSource {
@@ -84,10 +82,17 @@ impl CodeSource {
         }
     }
 
+    /// Construct a [`CodeSource::ArchiveFile`] source for any supported archive format.
+    pub fn archive_file(path: impl Into<PathBuf>) -> Self {
+        Self::ArchiveFile(path.into())
+    }
+
     /// Human-readable label describing this source root for reports.
     pub fn label(&self) -> String {
         match self {
-            Self::Path(p) | Self::ZipFile(p) => p.to_string_lossy().into_owned(),
+            Self::Path(p) | Self::ZipFile(p) | Self::ArchiveFile(p) => {
+                p.to_string_lossy().into_owned()
+            }
             Self::Memory { name, .. } => format!("memory://{name}"),
             Self::ZipBytes { archive_name, .. } => format!("zip://{archive_name}"),
         }
@@ -203,12 +208,12 @@ pub struct BatchSimilarityReport {
 pub type ProgressCallback<'a> = &'a (dyn Fn(ScanProgress) + Send + Sync);
 
 #[derive(Debug, Clone)]
-struct RawCollectedFile {
-    id: String,
-    origin: String,
-    language: SourceLanguage,
-    content: String,
-    digest: EvidenceDigest,
+pub(crate) struct RawCollectedFile {
+    pub(crate) id: String,
+    pub(crate) origin: String,
+    pub(crate) language: SourceLanguage,
+    pub(crate) content: String,
+    pub(crate) digest: EvidenceDigest,
 }
 
 /// Scan a single suspect snippet against all target folders, files, ZIP archives, or in-memory sources.
@@ -347,16 +352,18 @@ pub fn scan_snippet_against_corpus(
             check_cancelled(cancel)?;
             let target = &target_docs[target_idx];
             let query_doc = snippet_by_lang.get(&target.language).unwrap_or(&base_snippet);
-            let m = compare_prepared(query_doc, target, &cfg, ScoringMode::SnippetContainment);
+            let m = compare_prepared_with_threshold(
+                query_doc,
+                target,
+                &cfg,
+                ScoringMode::SnippetContainment,
+                Some(cfg.threshold),
+            );
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             if done == total_candidates || done.is_multiple_of(32) {
                 emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &target.id);
             }
-            if m.breakdown.overall >= cfg.threshold {
-                Ok(Some(m))
-            } else {
-                Ok(None)
-            }
+            Ok(m)
         })
         .collect();
 
@@ -366,11 +373,15 @@ pub fn scan_snippet_against_corpus(
         .collect();
     sort_matches(&mut matches);
 
-    let mut evidence_manifest = Vec::with_capacity(target_docs.len() + 1);
+    let target_file_count = target_docs.len();
+    let mut evidence_manifest = Vec::with_capacity(target_file_count + 1);
     evidence_manifest.push(to_evidence(&base_snippet, "snippet"));
     for doc in &target_docs {
         evidence_manifest.push(to_evidence(doc, "corpus"));
     }
+
+    drop(index);
+    target_docs.into_par_iter().for_each(drop);
 
     let left_sources = vec![format!("snippet://{snippet_name}")];
     let right_sources: Vec<String> = target_roots.iter().map(CodeSource::label).collect();
@@ -381,7 +392,7 @@ pub fn scan_snippet_against_corpus(
         &left_sources,
         &right_sources,
         1,
-        target_docs.len(),
+        target_file_count,
     );
 
     emit_progress(
@@ -401,7 +412,7 @@ pub fn scan_snippet_against_corpus(
         left_sources,
         right_sources,
         left_file_count: 1,
-        right_file_count: target_docs.len(),
+        right_file_count: target_file_count,
         candidate_pairs_evaluated: total_candidates,
         skipped_files: skipped,
         evidence_manifest,
@@ -512,29 +523,38 @@ pub fn compare_batch_directories(
             check_cancelled(cancel)?;
             let l_doc = &left_docs[l_idx];
             let r_doc = &right_docs[r_idx];
-            let m = compare_prepared(l_doc, r_doc, &cfg, ScoringMode::Pairwise);
+            let m = compare_prepared_with_threshold(
+                l_doc,
+                r_doc,
+                &cfg,
+                ScoringMode::Pairwise,
+                Some(cfg.threshold),
+            );
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             if done == total_candidates || done.is_multiple_of(32) {
                 emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &l_doc.id);
             }
-            if m.breakdown.overall >= cfg.threshold {
-                Ok(Some(m))
-            } else {
-                Ok(None)
-            }
+            Ok(m)
         })
         .collect();
 
     let mut matches: Vec<PairSimilarityMatch> = evaluated?.into_iter().flatten().collect();
     sort_matches(&mut matches);
 
-    let mut evidence_manifest = Vec::with_capacity(left_docs.len() + right_docs.len());
+    let left_file_count = left_docs.len();
+    let right_file_count = right_docs.len();
+    let mut evidence_manifest = Vec::with_capacity(left_file_count + right_file_count);
     for doc in &left_docs {
         evidence_manifest.push(to_evidence(doc, "left"));
     }
     for doc in &right_docs {
         evidence_manifest.push(to_evidence(doc, "right"));
     }
+
+    drop(right_by_blake3);
+    drop(index);
+    left_docs.into_par_iter().for_each(drop);
+    right_docs.into_par_iter().for_each(drop);
 
     let left_sources: Vec<String> = left_roots.iter().map(CodeSource::label).collect();
     let right_sources: Vec<String> = right_roots.iter().map(CodeSource::label).collect();
@@ -544,8 +564,8 @@ pub fn compare_batch_directories(
         BatchMode::CrossDirectoryMatrix,
         &left_sources,
         &right_sources,
-        left_docs.len(),
-        right_docs.len(),
+        left_file_count,
+        right_file_count,
     );
 
     emit_progress(
@@ -564,8 +584,8 @@ pub fn compare_batch_directories(
         config: cfg,
         left_sources,
         right_sources,
-        left_file_count: left_docs.len(),
-        right_file_count: right_docs.len(),
+        left_file_count,
+        right_file_count,
         candidate_pairs_evaluated: total_candidates,
         skipped_files: skipped,
         evidence_manifest,
@@ -667,24 +687,31 @@ pub fn compare_corpus_all_pairs(
         .par_iter()
         .map(|&(i, j)| {
             check_cancelled(cancel)?;
-            let m = compare_prepared(&docs[i], &docs[j], &cfg, ScoringMode::Pairwise);
+            let m = compare_prepared_with_threshold(
+                &docs[i],
+                &docs[j],
+                &cfg,
+                ScoringMode::Pairwise,
+                Some(cfg.threshold),
+            );
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             if done == total_candidates || done.is_multiple_of(32) {
                 emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &docs[i].id);
             }
-            if m.breakdown.overall >= cfg.threshold {
-                Ok(Some(m))
-            } else {
-                Ok(None)
-            }
+            Ok(m)
         })
         .collect();
 
     let mut matches: Vec<PairSimilarityMatch> = evaluated?.into_iter().flatten().collect();
     sort_matches(&mut matches);
 
+    let file_count = docs.len();
     let evidence_manifest: Vec<AnalyzedFileEvidence> =
         docs.iter().map(|d| to_evidence(d, "corpus")).collect();
+    drop(by_blake3);
+    drop(index);
+    docs.into_par_iter().for_each(drop);
+
     let root_labels: Vec<String> = roots.iter().map(CodeSource::label).collect();
     let generated_at = Utc::now();
     let report_id = build_report_id(
@@ -692,8 +719,8 @@ pub fn compare_corpus_all_pairs(
         BatchMode::AllPairsPeerCorpus,
         &root_labels,
         &root_labels,
-        docs.len(),
-        docs.len(),
+        file_count,
+        file_count,
     );
 
     emit_progress(
@@ -712,8 +739,8 @@ pub fn compare_corpus_all_pairs(
         config: cfg,
         left_sources: root_labels.clone(),
         right_sources: root_labels,
-        left_file_count: docs.len(),
-        right_file_count: docs.len(),
+        left_file_count: file_count,
+        right_file_count: file_count,
         candidate_pairs_evaluated: total_candidates,
         skipped_files: skipped,
         evidence_manifest,
@@ -797,21 +824,20 @@ fn collect_sources(
                 });
             }
             CodeSource::ZipFile(path) => {
-                collect_zip_file(
+                archive_ingest::collect_zip_file(
                     path,
                     &root_prefix,
                     config,
                     &mut collected,
                     skipped,
                     cancel,
-                    0,
                 )?;
             }
             CodeSource::ZipBytes {
                 archive_name,
                 bytes,
             } => {
-                collect_zip_bytes(
+                archive_ingest::collect_zip_bytes(
                     archive_name,
                     bytes,
                     &root_prefix,
@@ -819,7 +845,23 @@ fn collect_sources(
                     &mut collected,
                     skipped,
                     cancel,
-                    0,
+                )?;
+            }
+            CodeSource::ArchiveFile(path) => {
+                if !path.exists() {
+                    return Err(PlagiarismError::InvalidInput(format!(
+                        "archive path does not exist: {}",
+                        path.display()
+                    )));
+                }
+                archive_ingest::collect_archive_file(
+                    path,
+                    &root_prefix,
+                    config,
+                    true,
+                    &mut collected,
+                    skipped,
+                    cancel,
                 )?;
             }
             CodeSource::Path(path) => {
@@ -830,15 +872,40 @@ fn collect_sources(
                     )));
                 }
                 if path.is_file() {
-                    if is_zip_path(path) {
-                        collect_zip_file(
+                    if is_office_doc_path(path) {
+                        let id = format!(
+                            "{root_prefix}{}",
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+                        );
+                        if let Some(raw) =
+                            load_single_disk_file(path, id, config, true, skipped)?
+                        {
+                            collected.push(raw);
+                        }
+                    } else if archive_ingest::is_supported_archive_path(path) {
+                        archive_ingest::collect_archive_file(
                             path,
                             &root_prefix,
                             config,
+                            true,
                             &mut collected,
                             skipped,
                             cancel,
-                            0,
+                        )?;
+                    } else if let Some(detected_kind) =
+                        archive_ingest::detect_archive_kind_from_file(path)
+                    {
+                        archive_ingest::collect_archive_file_with_kind(
+                            path,
+                            detected_kind,
+                            &root_prefix,
+                            config,
+                            true,
+                            &mut collected,
+                            skipped,
+                            cancel,
                         )?;
                     } else {
                         let id = format!(
@@ -880,6 +947,8 @@ fn collect_directory(
     skipped: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
 ) -> PlagiarismResult<()> {
+    let is_oci_root = root.join("oci-layout").is_file() || root.join("manifest.json").is_file();
+
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(true)
@@ -915,9 +984,56 @@ fn collect_directory(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if is_zip_path(path) {
-            let zip_prefix = format!("{root_prefix}{rel}!");
-            collect_zip_file(path, &zip_prefix, config, out, skipped, cancel, 0)?;
+        if is_office_doc_path(path) {
+            if !matches_extension_filter(path, config) {
+                continue;
+            }
+            let id = format!("{root_prefix}{rel}");
+            if let Some(raw) = load_single_disk_file(path, id, config, false, skipped)? {
+                out.push(raw);
+            }
+            continue;
+        }
+
+        if archive_ingest::is_supported_archive_path(path) {
+            let archive_prefix = format!("{root_prefix}{rel}!");
+            match archive_ingest::collect_archive_file(
+                path,
+                &archive_prefix,
+                config,
+                false,
+                out,
+                skipped,
+                cancel,
+            ) {
+                Ok(()) => {}
+                Err(PlagiarismError::Cancelled) => return Err(PlagiarismError::Cancelled),
+                Err(err) => skipped.push(format!("{} (archive error: {err})", path.display())),
+            }
+            continue;
+        }
+
+        // Extracted Docker/OCI directories (`oci-layout` / `manifest.json` / `blobs/sha256/*`):
+        // extensionless blobs may be TAR or GZIP/ZSTD-TAR layers!
+        if path.extension().is_none()
+            && (is_oci_root || archive_ingest::is_oci_blob_path(&rel))
+            && let Some(detected_kind) = archive_ingest::detect_archive_kind_from_file(path)
+        {
+            let archive_prefix = format!("{root_prefix}{rel}!");
+            match archive_ingest::collect_archive_file_with_kind(
+                path,
+                detected_kind,
+                &archive_prefix,
+                config,
+                false,
+                out,
+                skipped,
+                cancel,
+            ) {
+                Ok(()) => {}
+                Err(PlagiarismError::Cancelled) => return Err(PlagiarismError::Cancelled),
+                Err(err) => skipped.push(format!("{} (OCI layer error: {err})", path.display())),
+            }
             continue;
         }
 
@@ -1014,224 +1130,7 @@ fn load_single_disk_file(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_zip_file(
-    path: &Path,
-    prefix: &str,
-    config: &SimilarityConfig,
-    out: &mut Vec<RawCollectedFile>,
-    skipped: &mut Vec<String>,
-    cancel: Option<&AtomicBool>,
-    depth: usize,
-) -> PlagiarismResult<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let archive_name = path.to_string_lossy().into_owned();
-    let archive = ZipArchive::new(reader)
-        .map_err(|e| PlagiarismError::Archive(format!("{archive_name}: {e}")))?;
-    extract_zip_archive(
-        archive,
-        &archive_name,
-        prefix,
-        config,
-        out,
-        skipped,
-        cancel,
-        depth,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_zip_bytes(
-    archive_name: &str,
-    bytes: &[u8],
-    prefix: &str,
-    config: &SimilarityConfig,
-    out: &mut Vec<RawCollectedFile>,
-    skipped: &mut Vec<String>,
-    cancel: Option<&AtomicBool>,
-    depth: usize,
-) -> PlagiarismResult<()> {
-    let cursor = Cursor::new(bytes);
-    let archive = ZipArchive::new(cursor)
-        .map_err(|e| PlagiarismError::Archive(format!("{archive_name}: {e}")))?;
-    extract_zip_archive(
-        archive,
-        archive_name,
-        prefix,
-        config,
-        out,
-        skipped,
-        cancel,
-        depth,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_zip_archive<R: Read + std::io::Seek>(
-    mut archive: ZipArchive<R>,
-    archive_name: &str,
-    prefix: &str,
-    config: &SimilarityConfig,
-    out: &mut Vec<RawCollectedFile>,
-    skipped: &mut Vec<String>,
-    cancel: Option<&AtomicBool>,
-    depth: usize,
-) -> PlagiarismResult<()> {
-    let mut total_extracted: u64 = 0;
-    let entry_count = archive.len();
-
-    for idx in 0..entry_count {
-        check_cancelled(cancel)?;
-        let mut entry = match archive.by_index(idx) {
-            Ok(e) => e,
-            Err(err) => {
-                skipped.push(format!("{archive_name}!#{idx} (zip entry error: {err})"));
-                continue;
-            }
-        };
-        if entry.is_dir() {
-            continue;
-        }
-        let raw_name = match entry.name() {
-            Ok(name) => name.into_owned(),
-            Err(err) => {
-                skipped.push(format!("{archive_name}!#{idx} (invalid zip entry name: {err})"));
-                continue;
-            }
-        };
-        let Some(clean_name) = sanitize_archive_entry_path(&raw_name) else {
-            skipped.push(format!(
-                "{archive_name}!{raw_name} (rejected unsafe archive path)"
-            ));
-            continue;
-        };
-
-        if entry.size() > config.max_file_bytes {
-            skipped.push(format!(
-                "{archive_name}!{clean_name} (exceeds max_file_bytes)"
-            ));
-            continue;
-        }
-
-        let entry_path = Path::new(&clean_name);
-        let nested_zip = is_zip_path(entry_path);
-        if !nested_zip && !matches_extension_filter(entry_path, config) {
-            continue;
-        }
-
-        let mut buf = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
-        let limit = config.max_file_bytes.saturating_add(1);
-        let read_res = (&mut entry).take(limit).read_to_end(&mut buf);
-        if let Err(err) = read_res {
-            skipped.push(format!("{archive_name}!{clean_name} (read error: {err})"));
-            continue;
-        }
-        if buf.len() as u64 > config.max_file_bytes {
-            skipped.push(format!(
-                "{archive_name}!{clean_name} (uncompressed size exceeds max_file_bytes)"
-            ));
-            continue;
-        }
-        total_extracted = total_extracted.saturating_add(buf.len() as u64);
-        if total_extracted > MAX_ZIP_TOTAL_BYTES {
-            skipped.push(format!(
-                "{archive_name}!{clean_name} (archive cumulative size limit reached)"
-            ));
-            break;
-        }
-
-        if nested_zip {
-            if depth < MAX_ZIP_DEPTH {
-                let nested_name = format!("{archive_name}!{clean_name}");
-                let nested_prefix = if prefix.is_empty() {
-                    format!("{clean_name}!")
-                } else {
-                    format!("{prefix}{clean_name}!")
-                };
-                collect_zip_bytes(
-                    &nested_name,
-                    &buf,
-                    &nested_prefix,
-                    config,
-                    out,
-                    skipped,
-                    cancel,
-                    depth + 1,
-                )?;
-            } else {
-                skipped.push(format!(
-                    "{archive_name}!{clean_name} (max nested zip depth exceeded)"
-                ));
-            }
-            continue;
-        }
-
-        if is_office_doc_path(entry_path) {
-            let extracted = match lc_docs::extract_document_bytes(&clean_name, &buf) {
-                Ok(doc) => doc,
-                Err(err) => {
-                    skipped.push(format!(
-                        "{archive_name}!{clean_name} (office/PDF extract error: {err})"
-                    ));
-                    continue;
-                }
-            };
-            let content = extracted.plain_text_for_plagiarism();
-            if content.trim().is_empty() {
-                skipped.push(format!(
-                    "{archive_name}!{clean_name} (no extractable document text)"
-                ));
-                continue;
-            }
-            let digest = EvidenceDigest {
-                sha256: extracted.sha256,
-                blake3: extracted.blake3,
-                byte_len: extracted.file_size,
-                line_count: count_lines_bytes(content.as_bytes()),
-            };
-            let id = if prefix.is_empty() {
-                format!("{archive_name}!{clean_name}")
-            } else {
-                format!("{prefix}{clean_name}")
-            };
-            out.push(RawCollectedFile {
-                id,
-                origin: format!("zip://{archive_name}!{clean_name}"),
-                language: SourceLanguage::PlainText,
-                content,
-                digest,
-            });
-            continue;
-        }
-
-        if looks_binary(&buf) {
-            skipped.push(format!("{archive_name}!{clean_name} (binary skipped)"));
-            continue;
-        }
-
-        let digest = compute_digest_bytes(&buf);
-        let content = decode_text_bytes(&buf);
-        let language = SourceLanguage::from_path(&clean_name);
-        let id = if prefix.is_empty() {
-            format!("{archive_name}!{clean_name}")
-        } else {
-            format!("{prefix}{clean_name}")
-        };
-
-        out.push(RawCollectedFile {
-            id,
-            origin: format!("zip://{archive_name}!{clean_name}"),
-            language,
-            content,
-            digest,
-        });
-    }
-
-    Ok(())
-}
-
-fn sanitize_archive_entry_path(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_archive_entry_path(raw: &str) -> Option<String> {
     let normalized = raw.replace('\\', "/");
     let mut parts = Vec::new();
     for seg in normalized.split('/') {
@@ -1248,26 +1147,20 @@ fn sanitize_archive_entry_path(raw: &str) -> Option<String> {
     }
 }
 
-fn is_zip_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-}
-
-fn is_office_doc_extension(ext: &str) -> bool {
+pub(crate) fn is_office_doc_extension(ext: &str) -> bool {
     matches!(
         ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
         "docx" | "docm" | "pptx" | "pptm" | "pdf"
     )
 }
 
-fn is_office_doc_path(path: &Path) -> bool {
+pub(crate) fn is_office_doc_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(is_office_doc_extension)
 }
 
-fn matches_extension_filter(path: &Path, config: &SimilarityConfig) -> bool {
+pub(crate) fn matches_extension_filter(path: &Path, config: &SimilarityConfig) -> bool {
     let ext = match path.extension().and_then(|e| e.to_str()) {
         Some(e) => e,
         None => return false,
@@ -1282,7 +1175,7 @@ fn matches_extension_filter(path: &Path, config: &SimilarityConfig) -> bool {
     SourceLanguage::is_default_scannable_extension(ext) || is_office_doc_extension(ext)
 }
 
-fn looks_binary(bytes: &[u8]) -> bool {
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     // Allow UTF-16 BOM files (decoded via `lc_diff::encoding::decode_bytes`), reject raw NUL binaries.
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return false;
@@ -1291,14 +1184,14 @@ fn looks_binary(bytes: &[u8]) -> bool {
     inspect.contains(&0u8)
 }
 
-fn decode_text_bytes(bytes: &[u8]) -> String {
+pub(crate) fn decode_text_bytes(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
         Err(_) => decode_bytes(bytes, None).text,
     }
 }
 
-fn check_cancelled(cancel: Option<&AtomicBool>) -> PlagiarismResult<()> {
+pub(crate) fn check_cancelled(cancel: Option<&AtomicBool>) -> PlagiarismResult<()> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         Err(PlagiarismError::Cancelled)
     } else {

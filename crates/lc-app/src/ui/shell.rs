@@ -341,6 +341,14 @@ impl LovelyCompareShell {
                     (None, Some(r)) => Some(r),
                     (None, None) => None,
                 };
+                let (left, right) = if kind == SessionKind::FolderCompare {
+                    (
+                        lc_vfs::promote_archive_uri(&left),
+                        lc_vfs::promote_archive_uri(&right),
+                    )
+                } else {
+                    (left, right)
+                };
                 let profile = SessionProfile {
                     kind,
                     left: Some(left),
@@ -396,6 +404,14 @@ impl LovelyCompareShell {
                     SessionKind::infer_from_uris(&left, Some(&right))
                 };
                 let title = Some(format!("Git: {left_ref} <-> {right_ref}"));
+                let (left, right) = if kind == SessionKind::FolderCompare {
+                    (
+                        lc_vfs::promote_archive_uri(&left),
+                        lc_vfs::promote_archive_uri(&right),
+                    )
+                } else {
+                    (left, right)
+                };
                 let profile = SessionProfile {
                     kind,
                     left: Some(left),
@@ -1104,7 +1120,16 @@ impl LovelyCompareShell {
             }
             ExternalDropAction::UpdateActiveViewSide { side, path } => {
                 let tab_uuid = self.workspace.active_tab().uuid;
-                let uri = VfsUri::from_local_path(&path);
+                let active_is_folder = matches!(
+                    self.workspace.active_tab().kind,
+                    TabKind::FolderCompare | TabKind::FolderSync
+                );
+                let raw_uri = VfsUri::from_local_path(&path);
+                let uri = if active_is_folder {
+                    lc_vfs::promote_archive_uri(&raw_uri)
+                } else {
+                    raw_uri
+                };
                 self.workspace.update_active_tab_side(side, uri);
                 if let Some(view) = self.view_entities.get(&tab_uuid).cloned() {
                     view.set_side_path(side.is_right(), path.clone(), window, cx);
@@ -1121,8 +1146,16 @@ impl LovelyCompareShell {
                 right,
             } => {
                 let tab_uuid = self.workspace.active_tab().uuid;
-                let left_uri = VfsUri::from_local_path(&left);
-                let right_uri = VfsUri::from_local_path(&right);
+                let left_raw = VfsUri::from_local_path(&left);
+                let right_raw = VfsUri::from_local_path(&right);
+                let (left_uri, right_uri) = if inferred == SessionKind::FolderCompare {
+                    (
+                        lc_vfs::promote_archive_uri(&left_raw),
+                        lc_vfs::promote_archive_uri(&right_raw),
+                    )
+                } else {
+                    (left_raw, right_raw)
+                };
                 self.workspace
                     .update_active_tab_both_sides(left_uri, right_uri);
                 if let Some(view) = self.view_entities.get(&tab_uuid).cloned() {
@@ -1139,8 +1172,16 @@ impl LovelyCompareShell {
                 left,
                 right,
             } => {
-                let left_uri = VfsUri::from_local_path(&left);
-                let right_uri = VfsUri::from_local_path(&right);
+                let left_raw = VfsUri::from_local_path(&left);
+                let right_raw = VfsUri::from_local_path(&right);
+                let (left_uri, right_uri) = if inferred == SessionKind::FolderCompare {
+                    (
+                        lc_vfs::promote_archive_uri(&left_raw),
+                        lc_vfs::promote_archive_uri(&right_raw),
+                    )
+                } else {
+                    (left_raw, right_raw)
+                };
                 let profile = SessionProfile {
                     kind: inferred,
                     left: Some(left_uri),

@@ -901,7 +901,13 @@ fn emit_payload(
                     }
                 }
                 if count > shown {
-                    let _ = writeln!(out, "        # ... {} more elements", count - shown);
+                    let payload_hash = blake3::hash(&raw_bytes).to_hex();
+                    let _ = writeln!(
+                        out,
+                        "        # ... {} more elements (blake3:{})",
+                        count - shown,
+                        &payload_hash[..16]
+                    );
                 }
             }
             let _ = writeln!(out, "    .end array-data");

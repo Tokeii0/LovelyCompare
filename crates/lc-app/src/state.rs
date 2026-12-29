@@ -863,11 +863,38 @@ impl WorkspaceState {
             Some(VfsUri::parse(right_trim).map_err(|e| e.to_string())?)
         };
 
-        let inferred_kind = explicit_kind.unwrap_or_else(|| match (&left_uri, &right_uri) {
-            (Some(l), r) => TabKind::from_session_kind(SessionKind::infer_from_uris(l, r.as_ref())),
-            (None, Some(r)) => TabKind::from_session_kind(SessionKind::infer_from_uris(r, None)),
-            (None, None) => TabKind::TextCompare,
+        let inferred_kind = explicit_kind.unwrap_or_else(|| {
+            let base = match (&left_uri, &right_uri) {
+                (Some(l), r) => {
+                    TabKind::from_session_kind(SessionKind::infer_from_uris(l, r.as_ref()))
+                }
+                (None, Some(r)) => TabKind::from_session_kind(SessionKind::infer_from_uris(r, None)),
+                (None, None) => TabKind::TextCompare,
+            };
+            if base == TabKind::TextCompare {
+                let magic_archive = [&left_uri, &right_uri].iter().any(|opt| {
+                    opt.as_ref()
+                        .and_then(VfsUri::local_path)
+                        .is_some_and(|p| {
+                            p.extension().is_none()
+                                && lc_vfs::detect_archive_uri_by_magic(p).is_some()
+                        })
+                });
+                if magic_archive {
+                    return TabKind::FolderCompare;
+                }
+            }
+            base
         });
+
+        let (left_uri, right_uri) = if inferred_kind == TabKind::FolderCompare {
+            (
+                left_uri.map(|u| lc_vfs::promote_archive_uri(&u)),
+                right_uri.map(|u| lc_vfs::promote_archive_uri(&u)),
+            )
+        } else {
+            (left_uri, right_uri)
+        };
 
         let profile = SessionProfile {
             kind: inferred_kind.to_session_kind(),
@@ -1193,6 +1220,29 @@ mod tests {
         assert_eq!(reloaded.recent_history.len(), 1);
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn quick_compare_promotes_local_archives_to_virtual_folder_compare() {
+        let mut ws = WorkspaceState::in_memory(AppConfig::default());
+        for (l, r, expected_scheme) in [
+            ("E:/demo/a.tar.gz", "E:/demo/b.tar.gz", lc_core::VfsScheme::Tar),
+            ("E:/demo/a.zip", "E:/demo/b.zip", lc_core::VfsScheme::Zip),
+            ("E:/demo/a.7z", "E:/demo/b.7z", lc_core::VfsScheme::SevenZ),
+            ("E:/demo/a.rar", "E:/demo/b.rar", lc_core::VfsScheme::Rar),
+        ] {
+            let id = ws.open_quick_compare(l, r, None).unwrap();
+            assert_eq!(ws.active_tab_id, id);
+            assert_eq!(ws.active_tab().kind, TabKind::FolderCompare);
+            assert_eq!(
+                ws.active_tab().profile.left.as_ref().map(VfsUri::scheme),
+                Some(expected_scheme)
+            );
+            assert_eq!(
+                ws.active_tab().profile.right.as_ref().map(VfsUri::scheme),
+                Some(expected_scheme)
+            );
+        }
     }
 
     #[test]

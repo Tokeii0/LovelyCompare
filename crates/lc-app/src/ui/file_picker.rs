@@ -19,6 +19,28 @@ impl FileFilter {
     }
 }
 
+/// Supported archive, container, and Dalvik bytecode extensions for file chooser dialogs.
+pub const ARCHIVE_PICK_FILTERS: &[FileFilter] = &[
+    FileFilter::new(
+        "Archives (ZIP / TAR / GZ / BZ2 / XZ / ZST / 7z / RAR / JAR / APK / DEX)",
+        &[
+            "zip", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz", "zst", "tzst", "7z",
+            "rar", "jar", "war", "ear", "aar", "apk", "dex",
+        ],
+    ),
+    FileFilter::new(
+        "TAR & Compressed Streams (.tar / .gz / .bz2 / .xz / .zst)",
+        &[
+            "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz", "zst", "tzst",
+        ],
+    ),
+    FileFilter::new(
+        "ZIP / JAR / APK / DEX",
+        &["zip", "jar", "war", "ear", "aar", "apk", "dex"],
+    ),
+    FileFilter::new("7-Zip & RAR (.7z / .rar)", &["7z", "rar"]),
+];
+
 /// Open a native file chooser dialog without blocking the GPUI UI thread and deliver
 /// the selected [`PathBuf`] back on the foreground UI context.
 pub fn pick_file_async<V: 'static>(

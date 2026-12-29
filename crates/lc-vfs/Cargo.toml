@@ -9,16 +9,22 @@ description = "Virtual filesystem providers (LocalFS, ArchiveFS, SftpFS, GitFS),
 [dependencies]
 lc-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 
 # LocalFS Recycle Bin
 trash = "5"
 
-# ArchiveFS (pure-Rust ZIP, TAR/TAR.GZ & 7z)
-zip = { version = "9", default-features = false, features = ["deflate-flate2", "time"] }
+# ArchiveFS (pure-Rust ZIP, TAR/GZ/BZ2/XZ/ZST, 7z, RAR & GB18030 filename decoding)
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate64", "bzip2", "ppmd", "time"] }
 tar = "0.4"
 flate2 = "1"
+bzip2-rs.workspace = true
+lzma-rust2.workspace = true
+ruzstd.workspace = true
+unrar-rs.workspace = true
+encoding_rs.workspace = true
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "util", "deflate", "ppmd"] }
 
 # WebDAV & S3 / OSS / MinIO (pure-Rust rustls HTTP, XML parsing, AWS SigV4)
@@ -66,3 +72,5 @@ regex = "1"
 
 [dev-dependencies]
 tempfile = "3"
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["xz", "encoder", "std"] }

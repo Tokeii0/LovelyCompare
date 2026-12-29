@@ -1,6 +1,6 @@
 //! Pure-Rust `.7z` transparent read-only ArchiveFS provider (`7z://`) backed by `sevenz-rust2`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -10,25 +10,17 @@ use chrono::{DateTime, Utc};
 use lc_core::{VfsScheme, VfsUri};
 use sevenz_rust2::{ArchiveReader, Password};
 
-use crate::archive::normalize_archive_path;
+use crate::archive::{ArchiveEntryInfo, VirtualTreeIndex, normalize_archive_path};
 use crate::error::{VfsError, VfsResult};
-use crate::provider::{
-    DeletePolicy, VfsCapabilities, VfsDirEntry, VfsMetadata, VfsProvider,
-};
+use crate::provider::{DeletePolicy, VfsCapabilities, VfsDirEntry, VfsMetadata, VfsProvider};
 
-#[derive(Debug, Clone)]
-struct SevenZEntryInfo {
-    path: String,
-    is_dir: bool,
-    size: u64,
-    modified: Option<DateTime<Utc>>,
-}
+const MAX_SEVENZ_CACHE_ENTRIES: usize = 32;
 
 #[derive(Debug, Clone)]
 struct CachedSevenZIndex {
     archive_mtime: Option<SystemTime>,
     archive_len: u64,
-    entries: Vec<SevenZEntryInfo>,
+    tree: VirtualTreeIndex,
 }
 
 /// Pure-Rust read-only `.7z` archive filesystem (`7z://`).
@@ -39,7 +31,7 @@ struct CachedSevenZIndex {
 #[derive(Debug, Clone)]
 pub struct SevenZFs {
     password: Option<String>,
-    cache: Arc<Mutex<HashMap<PathBuf, CachedSevenZIndex>>>,
+    cache: Arc<Mutex<HashMap<PathBuf, Arc<CachedSevenZIndex>>>>,
 }
 
 impl Default for SevenZFs {
@@ -79,7 +71,7 @@ impl SevenZFs {
         }
     }
 
-    fn load_entries(&self, archive_path: &Path) -> VfsResult<Vec<SevenZEntryInfo>> {
+    fn load_index(&self, archive_path: &Path) -> VfsResult<Arc<CachedSevenZIndex>> {
         let meta = fs::metadata(archive_path)
             .map_err(|e| VfsError::from_io(archive_path.display().to_string(), e))?;
         let mtime = meta.modified().ok();
@@ -90,7 +82,7 @@ impl SevenZFs {
             && cached.archive_mtime == mtime
             && cached.archive_len == len
         {
-            return Ok(cached.entries.clone());
+            return Ok(Arc::clone(cached));
         }
 
         let reader = ArchiveReader::open(archive_path, self.effective_password()).map_err(|e| {
@@ -101,32 +93,38 @@ impl SevenZFs {
         })?;
 
         let mut entries = Vec::with_capacity(reader.archive().files.len());
-        for entry in &reader.archive().files {
+        for (idx, entry) in reader.archive().files.iter().enumerate() {
             let norm = normalize_archive_path(entry.name())?;
             if norm.is_empty() {
                 continue;
             }
             let modified = nt_time_to_utc(entry.last_modified_date());
-            entries.push(SevenZEntryInfo {
-                path: norm,
-                is_dir: entry.is_directory(),
-                size: entry.size(),
-                modified,
-            });
+            entries.push((
+                ArchiveEntryInfo {
+                    path: norm,
+                    is_dir: entry.is_directory(),
+                    size: entry.size(),
+                    modified,
+                    permissions: None,
+                },
+                idx,
+            ));
         }
+
+        let cached = Arc::new(CachedSevenZIndex {
+            archive_mtime: mtime,
+            archive_len: len,
+            tree: VirtualTreeIndex::from_entries(entries),
+        });
 
         if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(
-                archive_path.to_path_buf(),
-                CachedSevenZIndex {
-                    archive_mtime: mtime,
-                    archive_len: len,
-                    entries: entries.clone(),
-                },
-            );
+            if guard.len() >= MAX_SEVENZ_CACHE_ENTRIES && !guard.contains_key(archive_path) {
+                guard.clear();
+            }
+            guard.insert(archive_path.to_path_buf(), Arc::clone(&cached));
         }
 
-        Ok(entries)
+        Ok(cached)
     }
 }
 
@@ -150,14 +148,16 @@ impl VfsProvider for SevenZFs {
 
     fn list_dir(&self, uri: &VfsUri) -> VfsResult<Vec<VfsDirEntry>> {
         let (archive_path, inner) = Self::extract(uri)?;
-        let entries = self.load_entries(archive_path)?;
-        list_virtual_dir(&entries, inner, |rel| VfsUri::seven_z(archive_path, rel))
+        let index = self.load_index(archive_path)?;
+        index
+            .tree
+            .list_dir(inner, |rel| VfsUri::seven_z(archive_path, rel), true)
     }
 
     fn stat(&self, uri: &VfsUri) -> VfsResult<VfsMetadata> {
         let (archive_path, inner) = Self::extract(uri)?;
-        let entries = self.load_entries(archive_path)?;
-        stat_virtual_entry(&entries, inner)
+        let index = self.load_index(archive_path)?;
+        index.tree.stat(inner, None, true)
     }
 
     fn read_bytes(&self, uri: &VfsUri) -> VfsResult<Vec<u8>> {
@@ -240,157 +240,4 @@ fn nt_time_to_utc(nt: sevenz_rust2::NtTime) -> Option<DateTime<Utc>> {
     }
     let st: SystemTime = nt.into();
     Some(DateTime::<Utc>::from(st))
-}
-
-fn list_virtual_dir(
-    entries: &[SevenZEntryInfo],
-    target_dir: &str,
-    make_uri: impl Fn(&str) -> VfsUri,
-) -> VfsResult<Vec<VfsDirEntry>> {
-    let target = normalize_archive_path(target_dir)?;
-
-    if !target.is_empty() {
-        let mut dir_found = false;
-        let prefix = format!("{target}/");
-        for entry in entries {
-            if entry.path == target {
-                if !entry.is_dir {
-                    return Err(VfsError::NotADirectory(target));
-                }
-                dir_found = true;
-                break;
-            }
-            if entry.path.starts_with(&prefix) {
-                dir_found = true;
-                break;
-            }
-        }
-        if !dir_found {
-            return Err(VfsError::NotFound(target));
-        }
-    }
-
-    let prefix = if target.is_empty() {
-        String::new()
-    } else {
-        format!("{target}/")
-    };
-
-    let mut children: BTreeMap<String, VfsDirEntry> = BTreeMap::new();
-
-    for entry in entries {
-        if entry.path.is_empty() {
-            continue;
-        }
-        let remainder = if prefix.is_empty() {
-            entry.path.as_str()
-        } else if let Some(rem) = entry.path.strip_prefix(&prefix) {
-            rem
-        } else {
-            continue;
-        };
-        if remainder.is_empty() {
-            continue;
-        }
-
-        match remainder.split_once('/') {
-            None => {
-                let name = remainder.to_string();
-                let child_path = if prefix.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{prefix}{name}")
-                };
-                let mut metadata = if entry.is_dir {
-                    VfsMetadata::dir(entry.modified)
-                } else {
-                    VfsMetadata::file(entry.size, entry.modified)
-                };
-                metadata.readonly = true;
-                metadata.is_hidden = name.starts_with('.');
-                children.insert(
-                    name.clone(),
-                    VfsDirEntry {
-                        name,
-                        uri: make_uri(&child_path),
-                        metadata,
-                    },
-                );
-            }
-            Some((dir_name, _)) => {
-                let child_path = if prefix.is_empty() {
-                    dir_name.to_string()
-                } else {
-                    format!("{prefix}{dir_name}")
-                };
-                children.entry(dir_name.to_string()).or_insert_with(|| {
-                    let mut metadata = VfsMetadata::dir(entry.modified);
-                    metadata.readonly = true;
-                    metadata.is_hidden = dir_name.starts_with('.');
-                    VfsDirEntry {
-                        name: dir_name.to_string(),
-                        uri: make_uri(&child_path),
-                        metadata,
-                    }
-                });
-            }
-        }
-    }
-
-    let mut result: Vec<VfsDirEntry> = children.into_values().collect();
-    result.sort_by(|a, b| {
-        b.metadata
-            .is_dir()
-            .cmp(&a.metadata.is_dir())
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    Ok(result)
-}
-
-fn stat_virtual_entry(entries: &[SevenZEntryInfo], target_inner: &str) -> VfsResult<VfsMetadata> {
-    let target = normalize_archive_path(target_inner)?;
-    if target.is_empty() {
-        let mut m = VfsMetadata::dir(None);
-        m.readonly = true;
-        return Ok(m);
-    }
-
-    let prefix = format!("{target}/");
-    let mut implicit_dir = false;
-    let mut implicit_mtime: Option<DateTime<Utc>> = None;
-
-    for entry in entries {
-        if entry.path == target {
-            let mut m = if entry.is_dir {
-                VfsMetadata::dir(entry.modified)
-            } else {
-                VfsMetadata::file(entry.size, entry.modified)
-            };
-            m.readonly = true;
-            m.is_hidden = target
-                .rsplit('/')
-                .next()
-                .is_some_and(|n| n.starts_with('.'));
-            return Ok(m);
-        }
-        if entry.path.starts_with(&prefix) {
-            implicit_dir = true;
-            if implicit_mtime.is_none() {
-                implicit_mtime = entry.modified;
-            }
-        }
-    }
-
-    if implicit_dir {
-        let mut m = VfsMetadata::dir(implicit_mtime);
-        m.readonly = true;
-        m.is_hidden = target
-            .rsplit('/')
-            .next()
-            .is_some_and(|n| n.starts_with('.'));
-        Ok(m)
-    } else {
-        Err(VfsError::NotFound(target))
-    }
 }

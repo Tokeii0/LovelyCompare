@@ -16,8 +16,10 @@ use crate::analyzer::{ArchiveEntryInfo, blake3_hex};
 use crate::strings::{StringsConfig, StringsSummary};
 use crate::{BinaryError, BinaryResult};
 
-/// Defensive decompression limit per individual archive entry (128 MiB).
+/// Defensive decompression limit for buffered in-memory archive entries (128 MiB).
 const MAX_ENTRY_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// Defensive streaming hash limit for non-buffered large embedded JARs/resources (512 MiB).
+const MAX_STREAM_HASH_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum byte slice scanned for printable strings per entry inside a JAR/WAR (2 MiB).
 const MAX_STRING_SCAN_PER_ENTRY: usize = 2 * 1024 * 1024;
 /// Maximum total bytes scanned for strings across an entire JAR/WAR (16 MiB).
@@ -255,10 +257,7 @@ pub(crate) fn analyze_jar_zip(
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| BinaryError::Archive(format!("failed to read JAR entry #{idx}: {e}")))?;
-        let name = entry
-            .name()
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
+        let name = decode_zip_entry_name(entry.name_raw());
         if entry.is_dir() || name.ends_with('/') {
             continue;
         }
@@ -275,34 +274,76 @@ pub(crate) fn analyze_jar_zip(
             metadata.signed_meta_inf = true;
         }
 
-        let content = if uncompressed_size <= MAX_ENTRY_DECOMPRESSED_BYTES {
-            let mut buf = Vec::with_capacity(uncompressed_size.min(4 * 1024 * 1024) as usize);
-            match entry
-                .by_ref()
-                .take(MAX_ENTRY_DECOMPRESSED_BYTES)
-                .read_to_end(&mut buf)
-            {
-                Ok(_) => Some(buf),
+        let is_manifest = name.eq_ignore_ascii_case("META-INF/MANIFEST.MF");
+        let is_class = name.ends_with(".class");
+        let is_embedded_jar = is_embedded_jar_path(&name);
+        let should_scan = is_class
+            || is_manifest
+            || name.ends_with(".xml")
+            || name.ends_with(".properties")
+            || name.ends_with(".yml")
+            || name.ends_with(".yaml")
+            || name.ends_with(".json");
+        let needs_buffer =
+            is_manifest || is_class || (should_scan && scanned_string_bytes < MAX_STRING_SCAN_TOTAL);
+
+        let (content, digest) = if needs_buffer {
+            if uncompressed_size <= MAX_ENTRY_DECOMPRESSED_BYTES {
+                let mut buf = Vec::with_capacity(uncompressed_size.min(4 * 1024 * 1024) as usize);
+                match entry
+                    .by_ref()
+                    .take(MAX_ENTRY_DECOMPRESSED_BYTES)
+                    .read_to_end(&mut buf)
+                {
+                    Ok(_) => {
+                        let d = blake3_hex(&buf);
+                        (Some(buf), d)
+                    }
+                    Err(err) => {
+                        warnings.push(format!("failed to decompress JAR entry `{name}`: {err}"));
+                        (None, format!("crc32:{crc32:08x}"))
+                    }
+                }
+            } else {
+                warnings.push(format!(
+                    "skipped oversized JAR entry `{name}` ({uncompressed_size} bytes > limit)"
+                ));
+                (None, format!("crc32:{crc32:08x}"))
+            }
+        } else if uncompressed_size <= MAX_STREAM_HASH_BYTES {
+            // Stream-hash large embedded JARs (`BOOT-INF/lib/*.jar`, `WEB-INF/lib/*.jar`) and
+            // binary resources directly in 64 KiB chunks to keep peak memory O(1) on fat JARs.
+            match stream_blake3_hex(&mut entry, MAX_STREAM_HASH_BYTES) {
+                Ok(d) => (None, d),
                 Err(err) => {
                     warnings.push(format!("failed to decompress JAR entry `{name}`: {err}"));
-                    None
+                    (None, format!("crc32:{crc32:08x}"))
                 }
             }
         } else {
             warnings.push(format!(
                 "skipped oversized JAR entry `{name}` ({uncompressed_size} bytes > limit)"
             ));
-            None
+            (None, format!("crc32:{crc32:08x}"))
         };
 
-        let digest = content
-            .as_deref()
-            .map(blake3_hex)
-            .unwrap_or_else(|| format!("crc32:{crc32:08x}"));
+        // 3. Embedded JAR libraries (WEB-INF/lib/*.jar, BOOT-INF/lib/*.jar, lib/*.jar, etc.)
+        if is_embedded_jar {
+            let lib_file_name = name.rsplit('/').next().unwrap_or(&name).to_string();
+            metadata.embedded_libs.insert(
+                name.clone(),
+                JarEmbeddedLib {
+                    path: name.clone(),
+                    file_name: lib_file_name,
+                    uncompressed_size,
+                    blake3: digest.clone(),
+                },
+            );
+        }
 
         if let Some(ref data) = content {
             // 1. META-INF/MANIFEST.MF
-            if name.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
+            if is_manifest {
                 metadata.manifest_present = true;
                 let text = String::from_utf8_lossy(data);
                 let attrs = parse_manifest_mf(&text);
@@ -324,7 +365,7 @@ pub(crate) fn analyze_jar_zip(
             }
 
             // 2. .class files
-            if name.ends_with(".class") {
+            if is_class {
                 let (valid_magic, minor_version, major_version, jdk_version) =
                     match parse_classfile_version(data) {
                         Some((minor, major)) => {
@@ -350,28 +391,7 @@ pub(crate) fn analyze_jar_zip(
                 );
             }
 
-            // 3. Embedded JAR libraries (WEB-INF/lib/*.jar, BOOT-INF/lib/*.jar, lib/*.jar, etc.)
-            if is_embedded_jar_path(&name) {
-                let lib_file_name = name.rsplit('/').next().unwrap_or(&name).to_string();
-                metadata.embedded_libs.insert(
-                    name.clone(),
-                    JarEmbeddedLib {
-                        path: name.clone(),
-                        file_name: lib_file_name,
-                        uncompressed_size,
-                        blake3: digest.clone(),
-                    },
-                );
-            }
-
             // 4. Scan printable strings from classes, manifest, XML/properties configs
-            let should_scan = name.ends_with(".class")
-                || name.eq_ignore_ascii_case("META-INF/MANIFEST.MF")
-                || name.ends_with(".xml")
-                || name.ends_with(".properties")
-                || name.ends_with(".yml")
-                || name.ends_with(".yaml")
-                || name.ends_with(".json");
             if should_scan && scanned_string_bytes < MAX_STRING_SCAN_TOTAL {
                 let remaining = MAX_STRING_SCAN_TOTAL.saturating_sub(scanned_string_bytes);
                 let slice_len = data.len().min(MAX_STRING_SCAN_PER_ENTRY).min(remaining);
@@ -609,4 +629,25 @@ fn lookup_manifest_ci(attrs: &BTreeMap<String, String>, key: &str) -> Option<Str
         .iter()
         .find(|(k, _)| !k.contains("::") && k.eq_ignore_ascii_case(key))
         .map(|(_, v)| v.clone())
+}
+
+pub(crate) fn decode_zip_entry_name(raw: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return utf8.to_string();
+    }
+    encoding_rs::GB18030.decode(raw).0.into_owned()
+}
+
+fn stream_blake3_hex(reader: &mut impl Read, max_bytes: u64) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut limited = reader.take(max_bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }

@@ -941,18 +941,7 @@ fn build_structured_report(
 }
 
 fn upgrade_archive_uri(uri: &VfsUri) -> VfsUri {
-    let Some(local) = uri.local_path() else {
-        return uri.clone();
-    };
-    if local.is_dir() {
-        return uri.clone();
-    }
-    match uri.extension().as_deref() {
-        Some("zip") => VfsUri::zip(local, ""),
-        Some("tar" | "gz" | "tgz") => VfsUri::tar(local, ""),
-        Some("7z") => VfsUri::seven_z(local, ""),
-        _ => uri.clone(),
-    }
+    uri.promote_local_archive()
 }
 
 fn require_local_path<'a>(uri: &'a VfsUri, context: &str) -> CliResult<&'a Path> {
@@ -972,7 +961,10 @@ fn display_label(uri: &VfsUri) -> String {
 
 fn patch_display_path(uri: &VfsUri) -> String {
     match uri {
-        VfsUri::Zip { inner, .. } | VfsUri::Tar { inner, .. } | VfsUri::SevenZ { inner, .. }
+        VfsUri::Zip { inner, .. }
+        | VfsUri::Tar { inner, .. }
+        | VfsUri::SevenZ { inner, .. }
+        | VfsUri::Rar { inner, .. }
             if !inner.is_empty() =>
         {
             inner.trim_start_matches('/').to_string()
