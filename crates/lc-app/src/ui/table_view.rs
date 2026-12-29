@@ -122,6 +122,7 @@ const SAMPLE_RIGHT_JSON: &str = r#"{
 enum DiffFilterMode {
     All,
     DiffsOnly,
+    SameOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,6 +657,7 @@ impl TableView {
                     .filter(|(_, r)| match self.table_filter {
                         DiffFilterMode::All => true,
                         DiffFilterMode::DiffsOnly => r.status != RowDiffStatus::Equal,
+                        DiffFilterMode::SameOnly => r.status == RowDiffStatus::Equal,
                     })
                     .map(|(i, _)| i)
                     .collect();
@@ -688,6 +690,7 @@ impl TableView {
                             && match self.structured_filter {
                                 DiffFilterMode::All => true,
                                 DiffFilterMode::DiffsOnly => r.status != StructuredNodeStatus::Equal,
+                                DiffFilterMode::SameOnly => r.status == StructuredNodeStatus::Equal,
                             }
                     })
                     .map(|(i, _)| i)
@@ -1227,6 +1230,18 @@ impl TableView {
                         })),
                 )
                 .child(
+                    Button::new("tbl-filter-same")
+                        .xsmall()
+                        .when(self.table_filter == DiffFilterMode::SameOnly, |b| b.secondary())
+                        .when(self.table_filter != DiffFilterMode::SameOnly, |b| b.ghost())
+                        .label(i18n.pick("仅相同", "Same"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.table_filter = DiffFilterMode::SameOnly;
+                            this.recompute_table_diff(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
                     Button::new("tbl-tol-cycle")
                         .xsmall()
                         .when(tol.is_some(), |b| b.secondary())
@@ -1414,6 +1429,20 @@ impl TableView {
                         .label(i18n.pick("仅差异", "Diffs"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.structured_filter = DiffFilterMode::DiffsOnly;
+                            this.recompute_structured_diff(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("str-filter-same")
+                        .xsmall()
+                        .when(self.structured_filter == DiffFilterMode::SameOnly, |b| {
+                            b.secondary()
+                        })
+                        .when(self.structured_filter != DiffFilterMode::SameOnly, |b| b.ghost())
+                        .label(i18n.pick("仅相同", "Same"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.structured_filter = DiffFilterMode::SameOnly;
                             this.recompute_structured_diff(cx);
                             cx.notify();
                         })),

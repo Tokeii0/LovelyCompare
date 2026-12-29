@@ -68,6 +68,7 @@ enum DocSubTab {
 enum DocBlockFilter {
     All,
     DiffsOnly,
+    SameOnly,
     Paragraphs,
     Tables,
     Slides,
@@ -542,6 +543,7 @@ impl DocView {
             let matched = match self.block_filter {
                 DocBlockFilter::All => true,
                 DocBlockFilter::DiffsOnly => block.status != DocBlockStatus::Equal,
+                DocBlockFilter::SameOnly => block.status == DocBlockStatus::Equal,
                 DocBlockFilter::Paragraphs => {
                     matches!(block.kind, DocBlockKind::Paragraph | DocBlockKind::Heading)
                 }
@@ -985,6 +987,12 @@ impl DocView {
                         cx,
                     ))
                     .child(self.render_filter_pill(
+                        "doc-filter-same",
+                        DocBlockFilter::SameOnly,
+                        i18n.pick("仅相同", "Same"),
+                        cx,
+                    ))
+                    .child(self.render_filter_pill(
                         "doc-filter-para",
                         DocBlockFilter::Paragraphs,
                         i18n.pick("段落", "Paragraphs"),
@@ -1182,6 +1190,7 @@ impl DocView {
             .id(id)
             .h(px(24.))
             .px(px(8.))
+            .flex_shrink_0()
             .rounded(px(4.))
             .bg(if active { c.accent_subtle } else { c.surface_panel })
             .border_1()

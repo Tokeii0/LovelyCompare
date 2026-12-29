@@ -113,6 +113,10 @@ pub struct JarLibDiff {
     pub size_delta: i64,
 }
 
+/// Hard upper bound on identical `.class` entries retained in [`JarDiff::unchanged_classes`]
+/// (exact uncapped count is always reported in [`JarDiff::unchanged_class_count`]).
+pub const MAX_UNCHANGED_JAR_CLASSES: usize = 1_000;
+
 /// Structural forensic diff between two `.jar` / `.war` archives.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JarDiff {
@@ -121,6 +125,9 @@ pub struct JarDiff {
     pub added_classes: Vec<JarClassDiff>,
     pub removed_classes: Vec<JarClassDiff>,
     pub modified_classes: Vec<JarClassDiff>,
+    /// Bounded identical `.class` files present in both archives (capped at [`MAX_UNCHANGED_JAR_CLASSES`]).
+    #[serde(default)]
+    pub unchanged_classes: Vec<JarClassDiff>,
     pub unchanged_class_count: usize,
     pub manifest_diffs: Vec<JarManifestAttrDiff>,
     pub added_libs: Vec<JarLibDiff>,
@@ -403,6 +410,7 @@ pub fn diff_jar(left: &JarMetadata, right: &JarMetadata) -> JarDiff {
     let mut added_classes = Vec::new();
     let mut removed_classes = Vec::new();
     let mut modified_classes = Vec::new();
+    let mut unchanged_classes = Vec::new();
     let mut unchanged_class_count = 0usize;
 
     for (path, r_cls) in &right.classes {
@@ -425,6 +433,20 @@ pub fn diff_jar(left: &JarMetadata, right: &JarMetadata) -> JarDiff {
                     && l_cls.minor_version == r_cls.minor_version
                 {
                     unchanged_class_count += 1;
+                    if unchanged_classes.len() < MAX_UNCHANGED_JAR_CLASSES {
+                        unchanged_classes.push(JarClassDiff {
+                            path: path.clone(),
+                            class_name: r_cls.class_name.clone(),
+                            status: DiffKind::Unchanged,
+                            left_major: Some(l_cls.major_version),
+                            right_major: Some(r_cls.major_version),
+                            left_jdk: Some(l_cls.jdk_version.clone()),
+                            right_jdk: Some(r_cls.jdk_version.clone()),
+                            left_size: Some(l_cls.uncompressed_size),
+                            right_size: Some(r_cls.uncompressed_size),
+                            size_delta: 0,
+                        });
+                    }
                 } else {
                     modified_classes.push(JarClassDiff {
                         path: path.clone(),
@@ -527,6 +549,7 @@ pub fn diff_jar(left: &JarMetadata, right: &JarMetadata) -> JarDiff {
         added_classes,
         removed_classes,
         modified_classes,
+        unchanged_classes,
         unchanged_class_count,
         manifest_diffs,
         added_libs,

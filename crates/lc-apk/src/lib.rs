@@ -72,9 +72,9 @@ pub use demo::build_demo_apk_pair;
 pub use dex::{
     DexBuildClass, DexBuildField, DexBuildMethod, DexClassDiff, DexClassInfo, DexDiff,
     DexExternalRefs, DexFieldInfo, DexFileSummary, DexIndexMap, DexMethodDiff, DexMethodInfo,
-    DexMethodModification, DexSummary, ParsedDexFile, aggregate_dex_files, build_dex_bytes,
-    build_dex_bytes_with_refs, compute_dex_index_map, diff_dex_summaries, format_dex_descriptor,
-    parse_dex_file,
+    DexMethodModification, DexSummary, MAX_UNCHANGED_DEX_CLASSES, ParsedDexFile,
+    aggregate_dex_files, build_dex_bytes, build_dex_bytes_with_refs, compute_dex_index_map,
+    diff_dex_summaries, format_dex_descriptor, parse_dex_file,
 };
 pub use diff::{
     AbiDelta, ApkCompareReport, ApkEntryDiff, ApkForensicVerdict, CategoryDelta, ComponentDiff,

@@ -110,6 +110,46 @@ fn elf64_demo_pair_sections_entropy_mitigations_symbols_and_iocs() {
     assert!(added_ioc_values.contains(&"185.220.101.42"));
     assert!(added_ioc_values.contains(&"/etc/passwd"));
 
+    // Shared / identical imports, exports, strings, and IOCs exposed for Same-Only views
+    assert!(
+        report
+            .imports_diff
+            .shared_imports
+            .iter()
+            .any(|i| i.symbol == "malloc")
+    );
+    assert_eq!(
+        report.imports_diff.shared_imports.len(),
+        report.imports_diff.shared_import_count
+    );
+    assert!(
+        report
+            .symbols_diff
+            .shared_exports
+            .iter()
+            .any(|s| s.name == "telemetry_init")
+    );
+    assert_eq!(
+        report.symbols_diff.shared_exports.len(),
+        report.symbols_diff.shared_export_count
+    );
+    assert!(
+        report
+            .strings_diff
+            .shared_iocs
+            .iter()
+            .any(|s| s.value == "https://metrics.lovelycompare.dev/v1/health")
+    );
+    assert!(
+        report
+            .strings_diff
+            .shared
+            .first()
+            .is_some_and(|s| s.ioc_kind.is_some()),
+        "shared IOCs must be prioritized at the front of StringsDiff::shared"
+    );
+    assert!(report.strings_diff.shared.len() <= lc_binary::MAX_SHARED_STRINGS);
+
     // Verdict & Jaccard similarity
     assert_eq!(report.verdict.risk_level, ForensicRiskLevel::Critical);
     assert!(!report.verdict.packing_alerts.is_empty());
@@ -641,4 +681,46 @@ fn ipa_and_jar_reports_and_cross_format_comparison() {
     );
     let cross_json = export_binary_json(&cross).expect("cross-format JSON");
     assert!(cross_json.contains("format_changed"));
+}
+
+#[test]
+fn shared_strings_prioritize_iocs_under_cap_and_jar_tracks_unchanged_classes() {
+    use lc_binary::{MAX_SHARED_STRINGS, diff_strings};
+
+    // Build payload with > MAX_SHARED_STRINGS identical non-IOC strings plus 2 shared IOCs
+    let mut payload = Vec::new();
+    for idx in 0..(MAX_SHARED_STRINGS + 120) {
+        let s = format!("common_string_entry_{idx:05}");
+        payload.extend_from_slice(s.as_bytes());
+        payload.push(0);
+    }
+    payload.extend_from_slice(b"https://shared-ioc.example/v1\x00198.51.100.22\x00");
+
+    let summary = extract_strings(&payload, &StringsConfig::default());
+    let diff = diff_strings(&summary, &summary);
+    assert_eq!(diff.shared_count, summary.total_unique);
+    assert!(diff.shared_count > MAX_SHARED_STRINGS);
+    assert_eq!(diff.shared.len(), MAX_SHARED_STRINGS);
+    assert_eq!(diff.shared_iocs.len(), 2);
+    assert!(
+        diff.shared
+            .iter()
+            .take(2)
+            .all(|entry| entry.ioc_kind.is_some()),
+        "shared IOCs must be prioritized before ordinary shared strings when capped"
+    );
+
+    // Self-comparing a JAR exposes all classes under `unchanged_classes`
+    let (jar_bytes, _) = build_demo_jar_pair();
+    let self_jar = compare_binary_bytes("a.war", &jar_bytes, "b.war", &jar_bytes)
+        .expect("self JAR compare");
+    let jar_diff = self_jar.metadata_diff.jar_diff.as_ref().expect("jar_diff");
+    assert_eq!(jar_diff.unchanged_classes.len(), jar_diff.unchanged_class_count);
+    assert!(jar_diff.unchanged_class_count >= 3);
+    assert!(
+        jar_diff
+            .unchanged_classes
+            .iter()
+            .all(|c| c.status == DiffKind::Unchanged)
+    );
 }

@@ -153,6 +153,10 @@ pub struct DexClassDiff {
     pub removed_fields: Vec<String>,
 }
 
+/// Hard upper bound on identical DEX class names retained in [`DexDiff::unchanged_classes`]
+/// (exact uncapped total is always kept in [`DexDiff::unchanged_class_count`]).
+pub const MAX_UNCHANGED_DEX_CLASSES: usize = 1_000;
+
 /// Forensic DEX comparison summary including structural deltas and repackaging similarity scores.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DexDiff {
@@ -169,6 +173,9 @@ pub struct DexDiff {
     pub added_classes: Vec<String>,
     pub removed_classes: Vec<String>,
     pub modified_classes: Vec<DexClassDiff>,
+    /// Bounded identical DEX class names present on both sides (capped at [`MAX_UNCHANGED_DEX_CLASSES`]).
+    #[serde(default)]
+    pub unchanged_classes: Vec<String>,
     pub unchanged_class_count: usize,
     pub added_methods_total: usize,
     pub removed_methods_total: usize,
@@ -678,6 +685,7 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
     let mut added_classes = Vec::new();
     let mut removed_classes = Vec::new();
     let mut modified_classes = Vec::new();
+    let mut unchanged_classes = Vec::new();
     let mut method_diffs = Vec::new();
     let mut unchanged_class_count = 0usize;
 
@@ -838,6 +846,9 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                     && !superclass_changed
                 {
                     unchanged_class_count += 1;
+                    if unchanged_classes.len() < MAX_UNCHANGED_DEX_CLASSES {
+                        unchanged_classes.push(class_name.to_string());
+                    }
                 } else {
                     added_methods_total += added_m.len();
                     removed_methods_total += removed_m.len();
@@ -888,6 +899,7 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
         added_classes,
         removed_classes,
         modified_classes,
+        unchanged_classes,
         unchanged_class_count,
         added_methods_total,
         removed_methods_total,

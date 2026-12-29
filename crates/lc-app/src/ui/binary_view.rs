@@ -106,6 +106,7 @@ impl DemoKind {
 enum SectionFilter {
     All,
     DiffsOnly,
+    SameOnly,
     PackedOnly,
 }
 
@@ -120,6 +121,8 @@ enum SymbolKindFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SymbolChangeFilter {
     All,
+    DiffsOnly,
+    SameOnly,
     Added,
     Removed,
     Modified,
@@ -128,6 +131,8 @@ enum SymbolChangeFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StringFilter {
     All,
+    DiffsOnly,
+    SameOnly,
     IocsOnly,
     Added,
     Removed,
@@ -718,6 +723,7 @@ impl BinaryView {
             .filter(|(_, s)| match self.section_filter {
                 SectionFilter::All => true,
                 SectionFilter::DiffsOnly => s.status != DiffKind::Unchanged,
+                SectionFilter::SameOnly => s.status == DiffKind::Unchanged,
                 SectionFilter::PackedOnly => {
                     s.packing_alert
                         || s.right_entropy.unwrap_or(0.0) >= HIGH_ENTROPY_THRESHOLD
@@ -747,6 +753,8 @@ impl BinaryView {
                 }
                 let change_ok = match self.symbol_change_filter {
                     SymbolChangeFilter::All => true,
+                    SymbolChangeFilter::DiffsOnly => row.status != DiffKind::Unchanged,
+                    SymbolChangeFilter::SameOnly => row.status == DiffKind::Unchanged,
                     SymbolChangeFilter::Added => row.status == DiffKind::Added,
                     SymbolChangeFilter::Removed => row.status == DiffKind::Removed,
                     SymbolChangeFilter::Modified => row.status == DiffKind::Modified,
@@ -777,6 +785,8 @@ impl BinaryView {
             .filter(|(_, row)| {
                 let filter_ok = match self.string_filter {
                     StringFilter::All => true,
+                    StringFilter::DiffsOnly => row.status != DiffKind::Unchanged,
+                    StringFilter::SameOnly => row.status == DiffKind::Unchanged,
                     StringFilter::IocsOnly => row.entry.ioc_kind.is_some(),
                     StringFilter::Added => row.status == DiffKind::Added,
                     StringFilter::Removed => row.status == DiffKind::Removed,
@@ -2169,6 +2179,12 @@ impl BinaryView {
                                 cx,
                             ))
                             .child(self.render_section_filter_pill(
+                                "binary-sec-f-same",
+                                SectionFilter::SameOnly,
+                                i18n.pick("仅相同", "Same Only"),
+                                cx,
+                            ))
+                            .child(self.render_section_filter_pill(
                                 "binary-sec-f-packed",
                                 SectionFilter::PackedOnly,
                                 i18n.pick("高熵告警 (>= 7.0)", "High Entropy (>= 7.0)"),
@@ -2512,7 +2528,7 @@ impl BinaryView {
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .bg(c.surface_panel)
                     .items_center()
                     .child(self.render_symbol_kind_pill(
@@ -2536,39 +2552,51 @@ impl BinaryView {
                     .child(self.render_symbol_kind_pill(
                         "binary-sym-k-exp",
                         SymbolKindFilter::Exports,
-                        i18n.pick("导出 / 类", "Exports / Classes"),
+                        i18n.pick("导出/类", "Exports"),
                         cx,
                     ))
                     .child(hairline_v(&c))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-all",
                         SymbolChangeFilter::All,
-                        i18n.pick("全部状态", "Any"),
+                        i18n.pick("全部", "Any"),
+                        cx,
+                    ))
+                    .child(self.render_symbol_change_pill(
+                        "binary-sym-c-diff",
+                        SymbolChangeFilter::DiffsOnly,
+                        i18n.pick("仅差异", "Diffs"),
+                        cx,
+                    ))
+                    .child(self.render_symbol_change_pill(
+                        "binary-sym-c-same",
+                        SymbolChangeFilter::SameOnly,
+                        i18n.pick("仅相同", "Same"),
                         cx,
                     ))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-add",
                         SymbolChangeFilter::Added,
-                        i18n.pick("新增", "+Added"),
+                        i18n.pick("新增", "+Add"),
                         cx,
                     ))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-del",
                         SymbolChangeFilter::Removed,
-                        i18n.pick("删除", "-Removed"),
+                        i18n.pick("删除", "-Del"),
                         cx,
                     ))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-mod",
                         SymbolChangeFilter::Modified,
-                        i18n.pick("修改", "~Modified"),
+                        i18n.pick("修改", "~Mod"),
                         cx,
                     ))
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w_0()
-                            .max_w(px(320.))
+                            .min_w(px(120.))
+                            .max_w(px(280.))
                             .gap(px(5.))
                             .items_center()
                             .child(icon_14(IconName::Search, c.text_muted))
@@ -2581,6 +2609,8 @@ impl BinaryView {
                     )
                     .child(
                         div()
+                            .ml_auto()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(c.text_muted)
                             .child(format!(
@@ -2805,7 +2835,7 @@ impl BinaryView {
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .bg(c.surface_panel)
                     .items_center()
                     .child(self.render_string_filter_pill(
@@ -2815,9 +2845,21 @@ impl BinaryView {
                         cx,
                     ))
                     .child(self.render_string_filter_pill(
+                        "binary-str-f-diff",
+                        StringFilter::DiffsOnly,
+                        i18n.pick("仅差异", "Diffs"),
+                        cx,
+                    ))
+                    .child(self.render_string_filter_pill(
+                        "binary-str-f-same",
+                        StringFilter::SameOnly,
+                        i18n.pick("仅相同", "Same"),
+                        cx,
+                    ))
+                    .child(self.render_string_filter_pill(
                         "binary-str-f-ioc",
                         StringFilter::IocsOnly,
-                        i18n.pick("仅 IOC (URL/IP/注册表/路径)", "IOCs Only (URL/IP/Reg/Path)"),
+                        i18n.pick("仅 IOC", "IOCs Only"),
                         cx,
                     ))
                     .child(self.render_string_filter_pill(
@@ -2835,8 +2877,8 @@ impl BinaryView {
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w_0()
-                            .max_w(px(360.))
+                            .min_w(px(140.))
+                            .max_w(px(340.))
                             .gap(px(5.))
                             .items_center()
                             .child(icon_14(IconName::Search, c.text_muted))
@@ -2849,14 +2891,17 @@ impl BinaryView {
                     )
                     .child(
                         div()
+                            .ml_auto()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(c.text_muted)
                             .child(format!(
-                                "{} / {} | IOC +{} -{}",
+                                "{} / {} | IOC +{} -{} ={}",
                                 self.filtered_string_indices.len(),
                                 self.all_string_rows.len(),
                                 sd.added_iocs.len(),
-                                sd.removed_iocs.len()
+                                sd.removed_iocs.len(),
+                                sd.shared_iocs.len()
                             )),
                     ),
             )
@@ -3183,7 +3228,9 @@ impl Render for BinaryView {
 
 fn build_symbol_rows(report: &BinaryCompareReport) -> Vec<SymbolDisplayRow> {
     let mut rows = Vec::new();
+    let has_jar_diff = report.metadata_diff.jar_diff.is_some();
 
+    // 1. Changed dependencies / exports / JAR classes / imports first
     for dep in &report.imports_diff.added_dependencies {
         rows.push(SymbolDisplayRow {
             kind: SymbolKindFilter::Dependencies,
@@ -3205,25 +3252,27 @@ fn build_symbol_rows(report: &BinaryCompareReport) -> Vec<SymbolDisplayRow> {
         });
     }
 
-    for exp in &report.symbols_diff.added_exports {
-        rows.push(SymbolDisplayRow {
-            kind: SymbolKindFilter::Exports,
-            kind_label: "Export",
-            status: DiffKind::Added,
-            target: exp.kind.clone(),
-            name: exp.name.clone(),
-            detail: format!("addr {:#x}", exp.address),
-        });
-    }
-    for exp in &report.symbols_diff.removed_exports {
-        rows.push(SymbolDisplayRow {
-            kind: SymbolKindFilter::Exports,
-            kind_label: "Export",
-            status: DiffKind::Removed,
-            target: exp.kind.clone(),
-            name: exp.name.clone(),
-            detail: format!("addr {:#x}", exp.address),
-        });
+    if !has_jar_diff {
+        for exp in &report.symbols_diff.added_exports {
+            rows.push(SymbolDisplayRow {
+                kind: SymbolKindFilter::Exports,
+                kind_label: "Export",
+                status: DiffKind::Added,
+                target: exp.kind.clone(),
+                name: exp.name.clone(),
+                detail: format!("addr {:#x}", exp.address),
+            });
+        }
+        for exp in &report.symbols_diff.removed_exports {
+            rows.push(SymbolDisplayRow {
+                kind: SymbolKindFilter::Exports,
+                kind_label: "Export",
+                status: DiffKind::Removed,
+                target: exp.kind.clone(),
+                name: exp.name.clone(),
+                detail: format!("addr {:#x}", exp.address),
+            });
+        }
     }
 
     if let Some(jar) = &report.metadata_diff.jar_diff {
@@ -3284,6 +3333,7 @@ fn build_symbol_rows(report: &BinaryCompareReport) -> Vec<SymbolDisplayRow> {
         });
     }
 
+    // 2. Shared / unchanged dependencies, exports, JAR classes, and imports
     for dep in &report.imports_diff.shared_dependencies {
         rows.push(SymbolDisplayRow {
             kind: SymbolKindFilter::Dependencies,
@@ -3295,14 +3345,53 @@ fn build_symbol_rows(report: &BinaryCompareReport) -> Vec<SymbolDisplayRow> {
         });
     }
 
+    if !has_jar_diff {
+        for exp in &report.symbols_diff.shared_exports {
+            rows.push(SymbolDisplayRow {
+                kind: SymbolKindFilter::Exports,
+                kind_label: "Export",
+                status: DiffKind::Unchanged,
+                target: exp.kind.clone(),
+                name: exp.name.clone(),
+                detail: format!("addr {:#x}", exp.address),
+            });
+        }
+    }
+
+    if let Some(jar) = &report.metadata_diff.jar_diff {
+        for cls in &jar.unchanged_classes {
+            rows.push(SymbolDisplayRow {
+                kind: SymbolKindFilter::Exports,
+                kind_label: "JAR Class",
+                status: DiffKind::Unchanged,
+                target: cls.right_jdk.clone().unwrap_or_else(|| "JVM".into()),
+                name: cls.class_name.clone(),
+                detail: format_bytes(cls.right_size.unwrap_or(0)),
+            });
+        }
+    }
+
+    for imp in &report.imports_diff.shared_imports {
+        rows.push(SymbolDisplayRow {
+            kind: SymbolKindFilter::Imports,
+            kind_label: "Import",
+            status: DiffKind::Unchanged,
+            target: imp.library.clone(),
+            name: imp.symbol.clone(),
+            detail: "Shared import".into(),
+        });
+    }
+
     rows
 }
 
 fn build_string_rows(report: &BinaryCompareReport) -> Vec<StringDisplayRow> {
     let mut rows = Vec::with_capacity(
-        report.strings_diff.added.len() + report.strings_diff.removed.len(),
+        report.strings_diff.added.len()
+            + report.strings_diff.removed.len()
+            + report.strings_diff.shared.len(),
     );
-    // Prioritize forensic IOCs at the very top of the virtualized list
+    // Prioritize forensic IOCs (added, removed, then shared) at the very top of the virtualized list
     for item in &report.strings_diff.added_iocs {
         rows.push(StringDisplayRow {
             status: DiffKind::Added,
@@ -3312,6 +3401,12 @@ fn build_string_rows(report: &BinaryCompareReport) -> Vec<StringDisplayRow> {
     for item in &report.strings_diff.removed_iocs {
         rows.push(StringDisplayRow {
             status: DiffKind::Removed,
+            entry: item.clone(),
+        });
+    }
+    for item in &report.strings_diff.shared_iocs {
+        rows.push(StringDisplayRow {
+            status: DiffKind::Unchanged,
             entry: item.clone(),
         });
     }
@@ -3334,6 +3429,17 @@ fn build_string_rows(report: &BinaryCompareReport) -> Vec<StringDisplayRow> {
     {
         rows.push(StringDisplayRow {
             status: DiffKind::Removed,
+            entry: item.clone(),
+        });
+    }
+    for item in report
+        .strings_diff
+        .shared
+        .iter()
+        .filter(|s| s.ioc_kind.is_none())
+    {
+        rows.push(StringDisplayRow {
+            status: DiffKind::Unchanged,
             entry: item.clone(),
         });
     }
@@ -3560,6 +3666,7 @@ fn filter_pill(
         .h(px(24.))
         .px(px(8.))
         .flex()
+        .flex_shrink_0()
         .items_center()
         .rounded(px(4.))
         .bg(if active { c.accent_subtle } else { c.surface_window })
@@ -3776,9 +3883,38 @@ mod tests {
                 && r.status == DiffKind::Added
                 && r.name == "telemetry_exfil_beacon"
         }));
+        assert!(sym_rows.iter().any(|r| {
+            r.kind == SymbolKindFilter::Dependencies
+                && r.status == DiffKind::Unchanged
+                && r.name == "libc.so.6"
+        }));
+        assert!(sym_rows.iter().any(|r| {
+            r.kind == SymbolKindFilter::Imports
+                && r.status == DiffKind::Unchanged
+                && r.name == "malloc"
+        }));
+        assert!(sym_rows.iter().any(|r| {
+            r.kind == SymbolKindFilter::Exports
+                && r.status == DiffKind::Unchanged
+                && r.name == "telemetry_init"
+        }));
 
         let str_rows = build_string_rows(&elf_rep);
         assert!(str_rows.first().is_some_and(|r| r.entry.ioc_kind.is_some()));
+        assert!(str_rows.iter().any(|r| {
+            r.status == DiffKind::Unchanged
+                && r.entry.ioc_kind.is_some()
+                && r.entry.value == "https://metrics.lovelycompare.dev/v1/health"
+        }));
+        assert!(str_rows.iter().any(|r| {
+            r.status == DiffKind::Unchanged && r.entry.ioc_kind.is_none()
+        }));
+        assert!(
+            elf_rep
+                .section_diffs
+                .iter()
+                .any(|s| s.status == DiffKind::Unchanged && s.name == ".text")
+        );
 
         let ai_ctx = build_ai_forensic_summary(&elf_rep);
         assert!(ai_ctx.contains("Binary Forensic Comparison"));

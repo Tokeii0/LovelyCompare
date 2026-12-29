@@ -66,6 +66,8 @@ enum ApkSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DexStatusFilter {
     All,
+    DiffsOnly,
+    SameOnly,
     Added,
     Removed,
     Modified,
@@ -75,6 +77,7 @@ enum DexStatusFilter {
 enum FileStatusFilter {
     All,
     DiffsOnly,
+    SameOnly,
     Added,
     Removed,
     Modified,
@@ -734,6 +737,7 @@ impl ApkView {
                 let status_ok = match self.file_status_filter {
                     FileStatusFilter::All => true,
                     FileStatusFilter::DiffsOnly => e.status != DiffKind::Unchanged,
+                    FileStatusFilter::SameOnly => e.status == DiffKind::Unchanged,
                     FileStatusFilter::Added => e.status == DiffKind::Added,
                     FileStatusFilter::Removed => e.status == DiffKind::Removed,
                     FileStatusFilter::Modified => e.status == DiffKind::Modified,
@@ -2111,13 +2115,25 @@ impl ApkView {
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .bg(c.surface_panel)
                     .items_center()
                     .child(self.render_dex_filter_pill(
                         "apk-dex-f-all",
                         DexStatusFilter::All,
                         i18n.pick("全部", "All"),
+                        cx,
+                    ))
+                    .child(self.render_dex_filter_pill(
+                        "apk-dex-f-diff",
+                        DexStatusFilter::DiffsOnly,
+                        i18n.pick("仅差异", "Diffs"),
+                        cx,
+                    ))
+                    .child(self.render_dex_filter_pill(
+                        "apk-dex-f-same",
+                        DexStatusFilter::SameOnly,
+                        i18n.pick("仅相同", "Same"),
                         cx,
                     ))
                     .child(self.render_dex_filter_pill(
@@ -2141,8 +2157,8 @@ impl ApkView {
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w_0()
-                            .max_w(px(360.))
+                            .min_w(px(140.))
+                            .max_w(px(340.))
                             .gap(px(6.))
                             .items_center()
                             .child(icon_14(IconName::Search, c.text_muted))
@@ -2151,6 +2167,7 @@ impl ApkView {
                     .child(
                         div()
                             .ml_auto()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(c.text_muted)
                             .child(format!("{} rows", self.filtered_dex_rows.len())),
@@ -2684,6 +2701,7 @@ impl ApkView {
             .id(id)
             .h(px(24.))
             .px(px(8.))
+            .flex_shrink_0()
             .rounded(px(4.))
             .flex()
             .items_center()
@@ -3029,7 +3047,7 @@ impl ApkView {
                     .h(px(36.))
                     .w_full()
                     .px(px(10.))
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .bg(c.surface_panel)
                     .items_center()
                     .child(self.render_file_status_pill(
@@ -3042,6 +3060,12 @@ impl ApkView {
                         "apk-fs-diff",
                         FileStatusFilter::DiffsOnly,
                         i18n.pick("仅差异", "Diffs"),
+                        cx,
+                    ))
+                    .child(self.render_file_status_pill(
+                        "apk-fs-same",
+                        FileStatusFilter::SameOnly,
+                        i18n.pick("仅相同", "Same"),
                         cx,
                     ))
                     .child(self.render_file_status_pill(
@@ -3071,8 +3095,8 @@ impl ApkView {
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w(px(140.))
-                            .max_w(px(280.))
+                            .min_w(px(120.))
+                            .max_w(px(260.))
                             .gap(px(4.))
                             .items_center()
                             .child(icon_14(IconName::Search, c.text_muted))
@@ -3081,6 +3105,7 @@ impl ApkView {
                     .child(
                         div()
                             .ml_auto()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(c.text_muted)
                             .child(format!("{} files", self.filtered_file_indices.len())),
@@ -3143,6 +3168,7 @@ impl ApkView {
             .id(id)
             .h(px(22.))
             .px(px(7.))
+            .flex_shrink_0()
             .rounded(px(4.))
             .flex()
             .items_center()
@@ -3176,6 +3202,7 @@ impl ApkView {
             .id(id)
             .h(px(22.))
             .px(px(7.))
+            .flex_shrink_0()
             .rounded(px(4.))
             .flex()
             .items_center()
@@ -3568,7 +3595,10 @@ fn flatten_dex_rows(
     let q = query.trim().to_ascii_lowercase();
     let matches_q = |s: &str| q.is_empty() || s.to_ascii_lowercase().contains(&q);
 
-    if matches!(filter, DexStatusFilter::All | DexStatusFilter::Added) {
+    if matches!(
+        filter,
+        DexStatusFilter::All | DexStatusFilter::DiffsOnly | DexStatusFilter::Added
+    ) {
         for cls in &dex_diff.added_classes {
             let class_hit = matches_q(cls);
             let matching_method_idx = dex_diff
@@ -3601,7 +3631,10 @@ fn flatten_dex_rows(
         }
     }
 
-    if matches!(filter, DexStatusFilter::All | DexStatusFilter::Modified) {
+    if matches!(
+        filter,
+        DexStatusFilter::All | DexStatusFilter::DiffsOnly | DexStatusFilter::Modified
+    ) {
         for mc in &dex_diff.modified_classes {
             let class_hit = matches_q(&mc.class_name);
             let matching_added: Vec<&String> = mc
@@ -3717,7 +3750,10 @@ fn flatten_dex_rows(
         }
     }
 
-    if matches!(filter, DexStatusFilter::All | DexStatusFilter::Removed) {
+    if matches!(
+        filter,
+        DexStatusFilter::All | DexStatusFilter::DiffsOnly | DexStatusFilter::Removed
+    ) {
         for cls in &dex_diff.removed_classes {
             let class_hit = matches_q(cls);
             let matching_method_idx = dex_diff
@@ -3745,6 +3781,19 @@ fn flatten_dex_rows(
                     kind: DiffKind::Removed,
                     summary,
                     method_diff_idx: target_idx,
+                });
+            }
+        }
+    }
+
+    if matches!(filter, DexStatusFilter::All | DexStatusFilter::SameOnly) {
+        for cls in &dex_diff.unchanged_classes {
+            if matches_q(cls) {
+                rows.push(DexDisplayRow::ClassHeader {
+                    class_name: cls.clone(),
+                    kind: DiffKind::Unchanged,
+                    summary: "Unchanged class".to_string(),
+                    method_diff_idx: None,
                 });
             }
         }
@@ -4450,6 +4499,32 @@ mod tests {
 
         let all_rows = flatten_dex_rows(&prepared.report.dex_diff, DexStatusFilter::All, "");
         assert!(!all_rows.is_empty());
+
+        let same_rows =
+            flatten_dex_rows(&prepared.report.dex_diff, DexStatusFilter::SameOnly, "");
+        assert!(!same_rows.is_empty());
+        assert!(same_rows.iter().all(|r| matches!(
+            r,
+            DexDisplayRow::ClassHeader {
+                kind: DiffKind::Unchanged,
+                ..
+            }
+        )));
+        assert!(same_rows.iter().any(|r| matches!(
+            r,
+            DexDisplayRow::ClassHeader { class_name, .. } if class_name.contains("MainActivity")
+        )));
+
+        let diff_rows =
+            flatten_dex_rows(&prepared.report.dex_diff, DexStatusFilter::DiffsOnly, "");
+        assert!(!diff_rows.is_empty());
+        assert!(diff_rows.iter().all(|r| !matches!(
+            r,
+            DexDisplayRow::ClassHeader {
+                kind: DiffKind::Unchanged,
+                ..
+            }
+        )));
 
         let filtered =
             flatten_dex_rows(&prepared.report.dex_diff, DexStatusFilter::All, "AdInjector");

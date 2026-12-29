@@ -130,6 +130,11 @@ impl StringsSummary {
     }
 }
 
+/// Hard upper bound on identical strings retained in [`StringsDiff::shared`] /
+/// [`StringsDiff::shared_iocs`] to keep forensic reports bounded on large binaries
+/// (exact uncapped totals are always reported in [`StringsDiff::shared_count`]).
+pub const MAX_SHARED_STRINGS: usize = 1_000;
+
 /// Diff of extracted printable strings and forensic IOCs between left and right artifacts.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StringsDiff {
@@ -138,8 +143,16 @@ pub struct StringsDiff {
     pub shared_count: usize,
     pub added: Vec<ExtractedString>,
     pub removed: Vec<ExtractedString>,
+    /// Bounded identical strings present in both artifacts (IOCs prioritized first,
+    /// capped at [`MAX_SHARED_STRINGS`]; exact total is in `shared_count`).
+    #[serde(default)]
+    pub shared: Vec<ExtractedString>,
     pub added_iocs: Vec<ExtractedString>,
     pub removed_iocs: Vec<ExtractedString>,
+    /// Bounded identical forensic IOC strings present in both artifacts
+    /// (capped at [`MAX_SHARED_STRINGS`]).
+    #[serde(default)]
+    pub shared_iocs: Vec<ExtractedString>,
     /// Jaccard similarity (`|A ∩ B| / |A ∪ B|`) in `0.0..=1.0` (`1.0` when both sides have 0 strings).
     pub jaccard_similarity: f64,
 }
@@ -260,11 +273,20 @@ pub fn diff_strings(left: &StringsSummary, right: &StringsSummary) -> StringsDif
     let mut removed = Vec::new();
     let mut added_iocs = Vec::new();
     let mut removed_iocs = Vec::new();
+    let mut shared_iocs = Vec::new();
+    let mut shared_non_iocs = Vec::new();
     let mut shared_count = 0usize;
 
     for (val, entry) in &right_map {
         if left_map.contains_key(val) {
             shared_count += 1;
+            if entry.ioc_kind.is_some() {
+                if shared_iocs.len() < MAX_SHARED_STRINGS {
+                    shared_iocs.push((*entry).clone());
+                }
+            } else if shared_non_iocs.len() < MAX_SHARED_STRINGS {
+                shared_non_iocs.push((*entry).clone());
+            }
         } else {
             added.push((*entry).clone());
             if entry.ioc_kind.is_some() {
@@ -282,6 +304,13 @@ pub fn diff_strings(left: &StringsSummary, right: &StringsSummary) -> StringsDif
         }
     }
 
+    // Prioritize forensic IOCs at the front of `shared`, then fill up to `MAX_SHARED_STRINGS`.
+    let mut shared =
+        Vec::with_capacity((shared_iocs.len() + shared_non_iocs.len()).min(MAX_SHARED_STRINGS));
+    shared.extend(shared_iocs.iter().cloned());
+    let remaining = MAX_SHARED_STRINGS.saturating_sub(shared.len());
+    shared.extend(shared_non_iocs.into_iter().take(remaining));
+
     let union_count = left_map.len() + right_map.len() - shared_count;
     let jaccard_similarity = if union_count == 0 {
         1.0
@@ -295,8 +324,10 @@ pub fn diff_strings(left: &StringsSummary, right: &StringsSummary) -> StringsDif
         shared_count,
         added,
         removed,
+        shared,
         added_iocs,
         removed_iocs,
+        shared_iocs,
         jaccard_similarity,
     }
 }

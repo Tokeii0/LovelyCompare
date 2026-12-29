@@ -60,6 +60,11 @@ pub struct SectionDiff {
     pub right_flags: Option<String>,
 }
 
+/// Hard upper bound on identical imports/exports retained in [`ImportsDiff::shared_imports`] and
+/// [`SymbolsDiff::shared_exports`] (exact uncapped totals are always kept in
+/// `shared_import_count` / `shared_export_count`).
+pub const MAX_SHARED_SYMBOLS: usize = 1_000;
+
 /// Diff of library dependencies (`DLLs`, `DT_NEEDED`, linked dylibs, embedded JARs) and imported symbols.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportsDiff {
@@ -68,6 +73,9 @@ pub struct ImportsDiff {
     pub shared_dependencies: Vec<String>,
     pub added_imports: Vec<ImportEntry>,
     pub removed_imports: Vec<ImportEntry>,
+    /// Bounded identical imported symbols present on both sides (capped at [`MAX_SHARED_SYMBOLS`]).
+    #[serde(default)]
+    pub shared_imports: Vec<ImportEntry>,
     pub shared_import_count: usize,
 }
 
@@ -76,6 +84,9 @@ pub struct ImportsDiff {
 pub struct SymbolsDiff {
     pub added_exports: Vec<SymbolInfo>,
     pub removed_exports: Vec<SymbolInfo>,
+    /// Bounded identical exported symbols present on both sides (capped at [`MAX_SHARED_SYMBOLS`]).
+    #[serde(default)]
+    pub shared_exports: Vec<SymbolInfo>,
     pub shared_export_count: usize,
     /// Combined symbol (exports + imports) Jaccard similarity in `0.0..=1.0`.
     pub jaccard_similarity: f64,
@@ -347,7 +358,14 @@ fn diff_imports(left: &BinaryAnalysis, right: &BinaryAnalysis) -> ImportsDiff {
     let added_imports: Vec<ImportEntry> = r_imps.difference(&l_imps).map(|e| (*e).clone()).collect();
     let removed_imports: Vec<ImportEntry> =
         l_imps.difference(&r_imps).map(|e| (*e).clone()).collect();
-    let shared_import_count = l_imps.intersection(&r_imps).count();
+    let mut shared_imports = Vec::new();
+    let mut shared_import_count = 0usize;
+    for entry in l_imps.intersection(&r_imps) {
+        shared_import_count += 1;
+        if shared_imports.len() < MAX_SHARED_SYMBOLS {
+            shared_imports.push((*entry).clone());
+        }
+    }
 
     ImportsDiff {
         added_dependencies,
@@ -355,6 +373,7 @@ fn diff_imports(left: &BinaryAnalysis, right: &BinaryAnalysis) -> ImportsDiff {
         shared_dependencies,
         added_imports,
         removed_imports,
+        shared_imports,
         shared_import_count,
     }
 }
@@ -367,11 +386,15 @@ fn diff_symbols(left: &BinaryAnalysis, right: &BinaryAnalysis) -> SymbolsDiff {
 
     let mut added_exports = Vec::new();
     let mut removed_exports = Vec::new();
+    let mut shared_exports = Vec::new();
     let mut shared_export_count = 0usize;
 
     for (name, sym) in &r_exp {
         if l_exp.contains_key(name) {
             shared_export_count += 1;
+            if shared_exports.len() < MAX_SHARED_SYMBOLS {
+                shared_exports.push((*sym).clone());
+            }
         } else {
             added_exports.push((*sym).clone());
         }
@@ -417,6 +440,7 @@ fn diff_symbols(left: &BinaryAnalysis, right: &BinaryAnalysis) -> SymbolsDiff {
     SymbolsDiff {
         added_exports,
         removed_exports,
+        shared_exports,
         shared_export_count,
         jaccard_similarity,
     }

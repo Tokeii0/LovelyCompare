@@ -70,6 +70,7 @@ enum SqliteSubTab {
 enum RowStatusFilter {
     All,
     DiffsOnly,
+    SameOnly,
     Added,
     Removed,
     Modified,
@@ -647,6 +648,7 @@ impl SqliteView {
             let status_ok = match self.row_filter {
                 RowStatusFilter::All => true,
                 RowStatusFilter::DiffsOnly => row.status != RowDiffStatus::Unchanged,
+                RowStatusFilter::SameOnly => row.status == RowDiffStatus::Unchanged,
                 RowStatusFilter::Added => row.status == RowDiffStatus::Added,
                 RowStatusFilter::Removed => row.status == RowDiffStatus::Removed,
                 RowStatusFilter::Modified => row.status == RowDiffStatus::Modified,
@@ -1600,6 +1602,8 @@ impl SqliteView {
                     .justify_between()
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .overflow_hidden()
                             .gap(px(6.))
                             .items_center()
                             .child(
@@ -1607,6 +1611,7 @@ impl SqliteView {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
+                                    .truncate()
                                     .child(td.table_name.clone()),
                             )
                             .child(
@@ -1659,6 +1664,13 @@ impl SqliteView {
                                 cx,
                             ))
                             .child(self.render_row_filter_pill(
+                                "sqlite-rf-same",
+                                RowStatusFilter::SameOnly,
+                                i18n.pick("仅相同", "Same"),
+                                td.unchanged_rows,
+                                cx,
+                            ))
+                            .child(self.render_row_filter_pill(
                                 "sqlite-rf-add",
                                 RowStatusFilter::Added,
                                 i18n.pick("新增", "Add"),
@@ -1681,7 +1693,8 @@ impl SqliteView {
                             ))
                             .child(
                                 div()
-                                    .w(px(170.))
+                                    .w(px(155.))
+                                    .flex_shrink_0()
                                     .child(Input::new(&self.row_search_input).small().cleanable(true)),
                             ),
                     ),
@@ -1786,6 +1799,7 @@ impl SqliteView {
             .h(px(22.))
             .px(px(6.))
             .gap(px(4.))
+            .flex_shrink_0()
             .rounded(px(4.))
             .bg(if active { c.accent_subtle } else { c.surface_editor })
             .border_1()

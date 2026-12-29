@@ -67,8 +67,8 @@ pub use demo::{
 };
 pub use diff::{
     ArchiveEntriesDiff, ArchiveEntryDiff, BinaryCompareReport, BinaryForensicVerdict,
-    ForensicRiskLevel, FormatMetadataDiff, ImportsDiff, MetadataDiffRow, SectionDiff, SymbolsDiff,
-    compare_binary_analyses, compare_binary_bytes, compare_binary_files,
+    ForensicRiskLevel, FormatMetadataDiff, ImportsDiff, MAX_SHARED_SYMBOLS, MetadataDiffRow,
+    SectionDiff, SymbolsDiff, compare_binary_analyses, compare_binary_bytes, compare_binary_files,
 };
 pub use ipa::{
     IpaDiff, IpaInfoPlist, IpaKeyValueDiff, IpaMetadata, MobileProvisionInfo, diff_ipa,
@@ -76,13 +76,13 @@ pub use ipa::{
 };
 pub use jar::{
     JAVA_CLASS_MAGIC, JarClassDiff, JarClassInfo, JarDiff, JarEmbeddedLib, JarLibDiff,
-    JarManifestAttrDiff, JarMetadata, diff_jar, jvm_major_to_java_version, parse_classfile_version,
-    parse_manifest_mf,
+    JarManifestAttrDiff, JarMetadata, MAX_UNCHANGED_JAR_CLASSES, diff_jar,
+    jvm_major_to_java_version, parse_classfile_version, parse_manifest_mf,
 };
 pub use report::{export_binary_html, export_binary_json, export_binary_markdown};
 pub use strings::{
-    ExtractedString, IocKind, StringEncoding, StringsConfig, StringsDiff, StringsSummary,
-    classify_ioc, diff_strings, extract_strings,
+    ExtractedString, IocKind, MAX_SHARED_STRINGS, StringEncoding, StringsConfig, StringsDiff,
+    StringsSummary, classify_ioc, diff_strings, extract_strings,
 };
 
 #[cfg(test)]
