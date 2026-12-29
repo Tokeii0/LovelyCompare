@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use memmap2::Mmap;
@@ -76,7 +77,7 @@ enum HexSource {
     /// In-memory byte buffer (e.g., from VFS streams, archives, or unit tests).
     Memory {
         file_path: Option<PathBuf>,
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
     },
 }
 
@@ -212,10 +213,42 @@ impl HexDocument {
         Self {
             source: HexSource::Memory {
                 file_path: None,
-                data,
+                data: Arc::new(data),
             },
             patches: BTreeMap::new(),
             override_len: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    fn snapshot_source(&self) -> HexSnapshotSource {
+        match &self.source {
+            HexSource::Empty { .. } => HexSnapshotSource::Empty,
+            HexSource::Mmap { file_path, .. } => HexSnapshotSource::File(file_path.clone()),
+            HexSource::Memory { data, .. } => HexSnapshotSource::Memory(Arc::clone(data)),
+        }
+    }
+
+    fn from_snapshot_parts(
+        src: &HexSnapshotSource,
+        patches: &BTreeMap<u64, u8>,
+        override_len: Option<u64>,
+    ) -> Self {
+        let source = match src {
+            HexSnapshotSource::Empty => HexSource::Empty { file_path: None },
+            HexSnapshotSource::File(path) => HexSource::open_file(path).unwrap_or(HexSource::Empty {
+                file_path: Some(path.clone()),
+            }),
+            HexSnapshotSource::Memory(data) => HexSource::Memory {
+                file_path: None,
+                data: Arc::clone(data),
+            },
+        };
+        Self {
+            source,
+            patches: patches.clone(),
+            override_len,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -273,14 +306,38 @@ impl HexDocument {
         }
         let actual_len = (total - offset).min(len as u64) as usize;
         let mut buf = vec![0u8; actual_len];
-        self.source.copy_base_slice(offset, &mut buf);
-
-        let end = offset.saturating_add(actual_len as u64);
-        for (&patch_off, &val) in self.patches.range(offset..end) {
-            let rel = (patch_off - offset) as usize;
-            buf[rel] = val;
-        }
+        let _ = self.read_slice_into(offset, &mut buf);
         buf
+    }
+
+    /// Read up to `out.len()` bytes starting at `offset` into a reusable caller buffer,
+    /// returning the number of valid bytes written.
+    pub fn read_slice_into(&self, offset: u64, out: &mut [u8]) -> usize {
+        let total = self.len();
+        if offset >= total || out.is_empty() {
+            return 0;
+        }
+        let actual_len = (total - offset).min(out.len() as u64) as usize;
+        let target = &mut out[..actual_len];
+        let base_len = self.source.len();
+        if offset < base_len {
+            let base_avail = (base_len - offset).min(actual_len as u64) as usize;
+            self.source.copy_base_slice(offset, &mut target[..base_avail]);
+            if base_avail < actual_len {
+                target[base_avail..].fill(0);
+            }
+        } else {
+            target.fill(0);
+        }
+
+        if !self.patches.is_empty() {
+            let end = offset.saturating_add(actual_len as u64);
+            for (&patch_off, &val) in self.patches.range(offset..end) {
+                let rel = (patch_off - offset) as usize;
+                target[rel] = val;
+            }
+        }
+        actual_len
     }
 
     /// Edit a single byte at `offset` in the sparse overlay (extending length if `offset >= len`).
@@ -501,6 +558,67 @@ pub struct HexRow {
     pub left_ascii: String,
     pub right_ascii: String,
     pub has_diff: bool,
+}
+
+/// Summarized binary diff presence within one proportional slice of a hex comparison,
+/// powering the wide diff-overview scrollbar without loading full files into RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct HexOverviewBucket {
+    pub has_removed: bool,
+    pub has_added: bool,
+    pub has_modified: bool,
+    /// Fraction of scanned bytes/positions in this bucket that differ (`0.0..=1.0`).
+    pub diff_ratio: f32,
+}
+
+impl HexOverviewBucket {
+    /// True if any removed, added, or modified bytes exist in this bucket.
+    #[inline]
+    pub const fn has_diff(self) -> bool {
+        self.has_removed || self.has_added || self.has_modified
+    }
+}
+
+#[derive(Debug, Clone)]
+enum HexSnapshotSource {
+    Empty,
+    File(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
+
+/// Lightweight, `Send + Sync` snapshot of a [`HexCompareSession`] suitable for computing
+/// overview buckets on a background thread without blocking the UI thread or holding
+/// long-lived Windows file mappings.
+#[derive(Debug, Clone)]
+pub struct HexOverviewSnapshot {
+    left_source: HexSnapshotSource,
+    right_source: HexSnapshotSource,
+    left_patches: BTreeMap<u64, u8>,
+    right_patches: BTreeMap<u64, u8>,
+    left_override_len: Option<u64>,
+    right_override_len: Option<u64>,
+    bytes_per_row: BytesPerRow,
+    mode: HexDiffMode,
+}
+
+impl HexOverviewSnapshot {
+    /// Compute overview buckets for this snapshot on any thread.
+    pub fn compute_overview_buckets(&self, num_buckets: usize) -> Vec<HexOverviewBucket> {
+        let left = HexDocument::from_snapshot_parts(
+            &self.left_source,
+            &self.left_patches,
+            self.left_override_len,
+        );
+        let right = HexDocument::from_snapshot_parts(
+            &self.right_source,
+            &self.right_patches,
+            self.right_override_len,
+        );
+        let mut session = HexCompareSession::new(left, right);
+        session.set_bytes_per_row(self.bytes_per_row);
+        session.set_mode(self.mode);
+        session.compute_overview_buckets(num_buckets)
+    }
 }
 
 /// Comparison mode for hex diffing.
@@ -1243,6 +1361,376 @@ impl HexCompareSession {
         }
     }
 
+    /// Capture a thread-safe [`HexOverviewSnapshot`] for background overview scanning.
+    pub fn overview_snapshot(&self) -> HexOverviewSnapshot {
+        HexOverviewSnapshot {
+            left_source: self.left.snapshot_source(),
+            right_source: self.right.snapshot_source(),
+            left_patches: self.left.patches.clone(),
+            right_patches: self.right.patches.clone(),
+            left_override_len: self.left.override_len,
+            right_override_len: self.right.override_len,
+            bytes_per_row: self.bytes_per_row,
+            mode: self.mode,
+        }
+    }
+
+    /// Compute `num_buckets` proportional diff-overview buckets across the entire binary comparison.
+    ///
+    /// - In [`HexDiffMode::ByteByByte`]:
+    ///   - Files up to `64 MiB` are scanned exhaustively in reusable 256 KiB chunks (with sparse
+    ///     patches applied and fast SIMD slice equality skip) so zero byte diffs are missed.
+    ///   - Files larger than `64 MiB` sample an evenly distributed 4 KiB window per bucket,
+    ///     classify full length-tail differences exactly, and fold in every sparse patch offset.
+    /// - In [`HexDiffMode::Resync`]:
+    ///   - Scans aligned windows across all rows when `total_rows <= 65_536`, or samples per
+    ///     bucket on larger files, mapping Deleted/LeftOnly -> `has_removed`,
+    ///     Inserted/RightOnly -> `has_added`, and Modified -> `has_modified`.
+    pub fn compute_overview_buckets(&self, num_buckets: usize) -> Vec<HexOverviewBucket> {
+        const FULL_BYTE_SCAN_LIMIT: u64 = 64 * 1024 * 1024;
+        const FULL_RESYNC_ROW_LIMIT: u64 = 65_536;
+
+        if num_buckets == 0 {
+            return Vec::new();
+        }
+        let max_len = self.left.len().max(self.right.len());
+        if max_len == 0 {
+            return vec![HexOverviewBucket::default(); num_buckets];
+        }
+
+        match self.mode {
+            HexDiffMode::ByteByByte => {
+                self.compute_overview_byte_by_byte(num_buckets, FULL_BYTE_SCAN_LIMIT)
+            }
+            HexDiffMode::Resync {
+                lookahead,
+                min_sync_bytes,
+            } => self.compute_overview_resync(
+                num_buckets,
+                lookahead,
+                min_sync_bytes,
+                FULL_RESYNC_ROW_LIMIT,
+            ),
+        }
+    }
+
+    fn compute_overview_byte_by_byte(
+        &self,
+        num_buckets: usize,
+        full_scan_limit: u64,
+    ) -> Vec<HexOverviewBucket> {
+        let left_len = self.left.len();
+        let right_len = self.right.len();
+        let max_len = left_len.max(right_len);
+        let mut buckets = vec![HexOverviewBucket::default(); num_buckets];
+        if max_len == 0 {
+            return buckets;
+        }
+
+        let nb = num_buckets as u128;
+        let ml = max_len as u128;
+
+        if max_len <= full_scan_limit {
+            const CHUNK_CAP: usize = 256 * 1024;
+            let mut l_buf = vec![0u8; CHUNK_CAP];
+            let mut r_buf = vec![0u8; CHUNK_CAP];
+
+            for (b_idx, bucket) in buckets.iter_mut().enumerate() {
+                let raw_start = ((b_idx as u128) * ml / nb) as u64;
+                let raw_end = (((b_idx as u128) + 1) * ml / nb) as u64;
+                let (b_start, b_end) = if raw_end > raw_start {
+                    (raw_start, raw_end)
+                } else {
+                    (raw_start, (raw_start + 1).min(max_len))
+                };
+                let span = b_end.saturating_sub(b_start);
+                if span == 0 {
+                    continue;
+                }
+
+                let mut diff_bytes = 0u64;
+
+                // Overlapping byte range [b_start .. overlap_end)
+                let overlap_end = b_end.min(left_len).min(right_len);
+                let mut pos = b_start;
+                while pos < overlap_end {
+                    let n = (overlap_end - pos).min(CHUNK_CAP as u64) as usize;
+                    let ln = self.left.read_slice_into(pos, &mut l_buf[..n]);
+                    let rn = self.right.read_slice_into(pos, &mut r_buf[..n]);
+                    let common = ln.min(rn);
+                    if l_buf[..common] != r_buf[..common] {
+                        let mut mods = 0u64;
+                        for i in 0..common {
+                            if l_buf[i] != r_buf[i] {
+                                mods += 1;
+                            }
+                        }
+                        if mods > 0 {
+                            bucket.has_modified = true;
+                            diff_bytes += mods;
+                        }
+                    }
+                    pos += n as u64;
+                }
+
+                // Left-only tail inside this bucket
+                let lo_start = b_start.max(right_len);
+                let lo_end = b_end.min(left_len);
+                if lo_start < lo_end {
+                    bucket.has_removed = true;
+                    diff_bytes += lo_end - lo_start;
+                }
+
+                // Right-only tail inside this bucket
+                let ro_start = b_start.max(left_len);
+                let ro_end = b_end.min(right_len);
+                if ro_start < ro_end {
+                    bucket.has_added = true;
+                    diff_bytes += ro_end - ro_start;
+                }
+
+                bucket.diff_ratio = ((diff_bytes as f64) / (span as f64)).clamp(0.0, 1.0) as f32;
+            }
+        } else {
+            // Multi-GB fast path: evenly distributed 4 KiB window per bucket + exact length tails
+            // + every sparse patch offset folded in.
+            const SAMPLE_WINDOW: usize = 4096;
+            let mut l_buf = vec![0u8; SAMPLE_WINDOW];
+            let mut r_buf = vec![0u8; SAMPLE_WINDOW];
+
+            for (b_idx, bucket) in buckets.iter_mut().enumerate() {
+                let raw_start = ((b_idx as u128) * ml / nb) as u64;
+                let raw_end = (((b_idx as u128) + 1) * ml / nb) as u64;
+                let (b_start, b_end) = if raw_end > raw_start {
+                    (raw_start, raw_end)
+                } else {
+                    (raw_start, (raw_start + 1).min(max_len))
+                };
+                let span = b_end.saturating_sub(b_start);
+                if span == 0 {
+                    continue;
+                }
+
+                // Exact length-tail presence across the entire bucket span
+                let lo_start = b_start.max(right_len);
+                let lo_end = b_end.min(left_len);
+                let removed_bytes = lo_end.saturating_sub(lo_start);
+                if removed_bytes > 0 {
+                    bucket.has_removed = true;
+                }
+
+                let ro_start = b_start.max(left_len);
+                let ro_end = b_end.min(right_len);
+                let added_bytes = ro_end.saturating_sub(ro_start);
+                if added_bytes > 0 {
+                    bucket.has_added = true;
+                }
+
+                // Sample 4 KiB window inside the overlapping portion of this bucket
+                let overlap_end = b_end.min(left_len).min(right_len);
+                let mut sampled_total = 0u64;
+                let mut sampled_mods = 0u64;
+                if b_start < overlap_end {
+                    let overlap_span = overlap_end - b_start;
+                    let sample_len = overlap_span.min(SAMPLE_WINDOW as u64) as usize;
+                    let sample_start = b_start + (overlap_span - sample_len as u64) / 2;
+                    let ln = self.left.read_slice_into(sample_start, &mut l_buf[..sample_len]);
+                    let rn = self.right.read_slice_into(sample_start, &mut r_buf[..sample_len]);
+                    let common = ln.min(rn);
+                    sampled_total = common as u64;
+                    if l_buf[..common] != r_buf[..common] {
+                        for i in 0..common {
+                            if l_buf[i] != r_buf[i] {
+                                sampled_mods += 1;
+                            }
+                        }
+                        if sampled_mods > 0 {
+                            bucket.has_modified = true;
+                        }
+                    }
+                }
+
+                let tail_ratio = ((removed_bytes + added_bytes) as f64) / (span as f64);
+                let overlap_weight =
+                    (overlap_end.saturating_sub(b_start) as f64) / (span as f64);
+                let mod_ratio = if sampled_total > 0 {
+                    (sampled_mods as f64 / sampled_total as f64) * overlap_weight
+                } else {
+                    0.0
+                };
+                bucket.diff_ratio = (tail_ratio + mod_ratio).clamp(0.0, 1.0) as f32;
+            }
+
+            self.fold_sparse_patches_into_buckets(&mut buckets, max_len);
+        }
+
+        buckets
+    }
+
+    fn compute_overview_resync(
+        &self,
+        num_buckets: usize,
+        lookahead: usize,
+        min_sync_bytes: usize,
+        full_row_limit: u64,
+    ) -> Vec<HexOverviewBucket> {
+        let total_rows = self.total_rows();
+        let mut buckets = vec![HexOverviewBucket::default(); num_buckets];
+        if total_rows == 0 {
+            return buckets;
+        }
+
+        let bpr = self.bytes_per_row.as_usize();
+        let nb = num_buckets as u128;
+        let tr = total_rows as u128;
+
+        if total_rows <= full_row_limit {
+            let mut total_counts = vec![0u64; num_buckets];
+            let mut diff_counts = vec![0u64; num_buckets];
+
+            const WINDOW_ROWS: usize = 256;
+            let mut start_row = 0u64;
+            while start_row < total_rows {
+                let rows_this = (total_rows - start_row).min(WINDOW_ROWS as u64) as usize;
+                let byte_start = start_row.saturating_mul(bpr as u64);
+                let max_bytes = rows_this.saturating_mul(bpr);
+                let chunks = self.resync_diff_window(
+                    byte_start,
+                    byte_start,
+                    max_bytes,
+                    lookahead,
+                    min_sync_bytes,
+                );
+
+                let mut emitted = 0usize;
+                for chunk in chunks {
+                    let count = chunk.left_len.max(chunk.right_len);
+                    if count == 0 {
+                        continue;
+                    }
+                    // Map each row touched by this chunk into its proportional bucket(s)
+                    let mut rem = count;
+                    while rem > 0 {
+                        let row_rel = emitted / bpr;
+                        let row_rem_in_row = bpr - (emitted % bpr);
+                        let step = rem.min(row_rem_in_row);
+                        let row_idx = (start_row + row_rel as u64).min(total_rows - 1);
+
+                        let b0 = ((row_idx as u128) * nb / tr) as usize;
+                        let b1_raw = (((row_idx as u128) + 1) * nb / tr) as usize;
+                        let b1 = b1_raw.max(b0 + 1).min(num_buckets);
+
+                        for b in b0..b1 {
+                            total_counts[b] += step as u64;
+                            match chunk.status {
+                                HexByteStatus::Equal => {}
+                                HexByteStatus::LeftOnly | HexByteStatus::Deleted => {
+                                    buckets[b].has_removed = true;
+                                    diff_counts[b] += step as u64;
+                                }
+                                HexByteStatus::RightOnly | HexByteStatus::Inserted => {
+                                    buckets[b].has_added = true;
+                                    diff_counts[b] += step as u64;
+                                }
+                                HexByteStatus::Modified => {
+                                    buckets[b].has_modified = true;
+                                    diff_counts[b] += step as u64;
+                                }
+                            }
+                        }
+
+                        emitted += step;
+                        rem -= step;
+                    }
+                }
+
+                start_row += rows_this as u64;
+            }
+
+            for b in 0..num_buckets {
+                if total_counts[b] > 0 {
+                    buckets[b].diff_ratio =
+                        ((diff_counts[b] as f64) / (total_counts[b] as f64)).clamp(0.0, 1.0) as f32;
+                }
+            }
+        } else {
+            let sample_bytes = (16 * bpr).min(4096);
+            for (b_idx, bucket) in buckets.iter_mut().enumerate() {
+                let sample_row = ((b_idx as u128) * tr / nb) as u64;
+                let byte_start = sample_row.saturating_mul(bpr as u64);
+                let chunks = self.resync_diff_window(
+                    byte_start,
+                    byte_start,
+                    sample_bytes,
+                    lookahead,
+                    min_sync_bytes,
+                );
+                let mut total_units = 0u64;
+                let mut diff_units = 0u64;
+                for chunk in chunks {
+                    let count = chunk.left_len.max(chunk.right_len) as u64;
+                    total_units += count;
+                    match chunk.status {
+                        HexByteStatus::Equal => {}
+                        HexByteStatus::LeftOnly | HexByteStatus::Deleted => {
+                            bucket.has_removed = true;
+                            diff_units += count;
+                        }
+                        HexByteStatus::RightOnly | HexByteStatus::Inserted => {
+                            bucket.has_added = true;
+                            diff_units += count;
+                        }
+                        HexByteStatus::Modified => {
+                            bucket.has_modified = true;
+                            diff_units += count;
+                        }
+                    }
+                }
+                if total_units > 0 {
+                    bucket.diff_ratio =
+                        ((diff_units as f64) / (total_units as f64)).clamp(0.0, 1.0) as f32;
+                }
+            }
+            let max_len = self.left.len().max(self.right.len());
+            self.fold_sparse_patches_into_buckets(&mut buckets, max_len);
+        }
+
+        buckets
+    }
+
+    fn fold_sparse_patches_into_buckets(&self, buckets: &mut [HexOverviewBucket], max_len: u64) {
+        if buckets.is_empty() || max_len == 0 {
+            return;
+        }
+        let nb = buckets.len() as u128;
+        let ml = max_len as u128;
+        let min_ratio = (1.0 / (max_len / (buckets.len() as u64).max(1)).max(1) as f32)
+            .clamp(1e-4, 1.0);
+
+        for &off in self.left.patches.keys().chain(self.right.patches.keys()) {
+            if off >= max_len {
+                continue;
+            }
+            let b_idx = (((off as u128) * nb) / ml).min(nb - 1) as usize;
+            let bucket = &mut buckets[b_idx];
+            match (self.left.byte_at(off), self.right.byte_at(off)) {
+                (Some(a), Some(b)) if a != b => {
+                    bucket.has_modified = true;
+                    bucket.diff_ratio = bucket.diff_ratio.max(min_ratio);
+                }
+                (Some(_), None) => {
+                    bucket.has_removed = true;
+                    bucket.diff_ratio = bucket.diff_ratio.max(min_ratio);
+                }
+                (None, Some(_)) => {
+                    bucket.has_added = true;
+                    bucket.diff_ratio = bucket.diff_ratio.max(min_ratio);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn is_diff_at(&self, offset: u64) -> bool {
         self.left.byte_at(offset) != self.right.byte_at(offset)
     }
@@ -1638,5 +2126,110 @@ mod tests {
         assert!(parse_hex_pattern("").is_err());
         assert!(parse_hex_pattern("ABC").is_err());
         assert!(parse_hex_pattern("ZZ").is_err());
+    }
+
+    #[test]
+    fn overview_buckets_identical_modified_removed_added_and_sparse_patches() {
+        // 1. Identical files -> all buckets zero
+        let data = vec![0x42u8; 4096];
+        let identical = HexCompareSession::new(
+            HexDocument::from_bytes(data.clone()),
+            HexDocument::from_bytes(data.clone()),
+        );
+        let id_buckets = identical.compute_overview_buckets(64);
+        assert_eq!(id_buckets.len(), 64);
+        assert!(id_buckets.iter().all(|b| !b.has_diff() && b.diff_ratio == 0.0));
+
+        // 2. Removed-only tail (left longer than right)
+        let left_longer = HexCompareSession::new(
+            HexDocument::from_bytes(vec![0x11u8; 4096]),
+            HexDocument::from_bytes(vec![0x11u8; 2048]),
+        );
+        let rem_buckets = left_longer.compute_overview_buckets(64);
+        assert!(rem_buckets[..32].iter().all(|b| !b.has_diff()));
+        assert!(
+            rem_buckets[32..]
+                .iter()
+                .all(|b| b.has_removed && !b.has_added && !b.has_modified && b.diff_ratio == 1.0)
+        );
+
+        // 3. Added-only tail (right longer than left)
+        let right_longer = HexCompareSession::new(
+            HexDocument::from_bytes(vec![0x22u8; 2048]),
+            HexDocument::from_bytes(vec![0x22u8; 4096]),
+        );
+        let add_buckets = right_longer.compute_overview_buckets(64);
+        assert!(add_buckets[..32].iter().all(|b| !b.has_diff()));
+        assert!(
+            add_buckets[32..]
+                .iter()
+                .all(|b| b.has_added && !b.has_removed && !b.has_modified && b.diff_ratio == 1.0)
+        );
+
+        // 4. Mid-file modified bytes + sparse patch overlay + snapshot parity
+        let mut right_mid = vec![0x33u8; 4096];
+        right_mid[2048] = 0xFF;
+        right_mid[2049] = 0xFE;
+        let mut mid_session = HexCompareSession::new(
+            HexDocument::from_bytes(vec![0x33u8; 4096]),
+            HexDocument::from_bytes(right_mid),
+        );
+        let mid_buckets = mid_session.compute_overview_buckets(64);
+        assert!(mid_buckets[32].has_modified);
+        assert!(!mid_buckets[32].has_removed && !mid_buckets[32].has_added);
+        assert!(mid_buckets[32].diff_ratio > 0.0 && mid_buckets[32].diff_ratio < 0.1);
+        assert!(!mid_buckets[0].has_diff());
+
+        // Apply sparse patch at offset 16 (bucket 0) and verify both direct and sampled paths detect it
+        mid_session.left.set_byte(16, 0x99).unwrap();
+        let patched_buckets = mid_session.compute_overview_buckets(64);
+        assert!(patched_buckets[0].has_modified);
+        assert_eq!(
+            mid_session.overview_snapshot().compute_overview_buckets(64),
+            patched_buckets
+        );
+
+        // Force sampled path (`full_scan_limit = 512`) and confirm sparse patch at offset 16 is still folded in
+        let sampled_buckets = mid_session.compute_overview_byte_by_byte(64, 512);
+        assert!(sampled_buckets[0].has_modified);
+        assert!(sampled_buckets[0].diff_ratio > 0.0);
+
+        // Undo clears the sparse patch from bucket 0
+        assert!(mid_session.left.undo());
+        let undone_buckets = mid_session.compute_overview_buckets(64);
+        assert!(!undone_buckets[0].has_diff());
+    }
+
+    #[test]
+    fn overview_buckets_resync_mode_classifies_inserted_deleted_and_modified() {
+        // Left: 64 bytes of 'A', then "DEL_ME", then 64 bytes of 'B', then "OLD!", then 64 bytes of 'C'
+        let mut left = vec![b'A'; 64];
+        left.extend_from_slice(b"DEL_ME");
+        left.extend_from_slice(&[b'B'; 64]);
+        left.extend_from_slice(b"OLD!");
+        left.extend_from_slice(&[b'C'; 64]);
+
+        // Right: 64 bytes of 'A', (deleted "DEL_ME"), 64 bytes of 'B', "NEW!" (modified), 64 bytes of 'C', "ADDED_TAIL"
+        let mut right = vec![b'A'; 64];
+        right.extend_from_slice(&[b'B'; 64]);
+        right.extend_from_slice(b"NEW!");
+        right.extend_from_slice(&[b'C'; 64]);
+        right.extend_from_slice(b"ADDED_TAIL");
+
+        let mut session = HexCompareSession::new(
+            HexDocument::from_bytes(left),
+            HexDocument::from_bytes(right),
+        );
+        session.set_mode(HexDiffMode::Resync {
+            lookahead: 64,
+            min_sync_bytes: 4,
+        });
+
+        let buckets = session.compute_overview_buckets(32);
+        assert_eq!(buckets.len(), 32);
+        assert!(buckets.iter().any(|b| b.has_removed), "expected deleted bytes");
+        assert!(buckets.iter().any(|b| b.has_added), "expected inserted/right-only bytes");
+        assert!(buckets.iter().any(|b| b.has_modified), "expected modified bytes");
+        assert!(!buckets[0].has_diff(), "identical header should remain clean");
     }
 }

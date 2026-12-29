@@ -31,6 +31,10 @@ use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
+    segments_from_statuses,
+};
 use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -156,6 +160,7 @@ pub struct TableView {
     filtered_table_rows: Vec<usize>,
     selected_cell: Option<SelectedTableCell>,
     table_scroll: UniformListScrollHandle,
+    table_scrollbar_state: DiffScrollbarState,
     parquet_schema_diff: Option<ParquetSchemaDiff>,
     parquet_schema_expanded: bool,
     parquet_truncated: (bool, bool),
@@ -173,7 +178,9 @@ pub struct TableView {
     raw_left_syntax: Vec<Vec<SyntaxSpan>>,
     raw_right_syntax: Vec<Vec<SyntaxSpan>>,
     structured_scroll: UniformListScrollHandle,
+    structured_scrollbar_state: DiffScrollbarState,
     raw_scroll: UniformListScrollHandle,
+    raw_scrollbar_state: DiffScrollbarState,
 
     status_error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -279,6 +286,7 @@ impl TableView {
             filtered_table_rows: Vec::new(),
             selected_cell: None,
             table_scroll: UniformListScrollHandle::new(),
+            table_scrollbar_state: DiffScrollbarState::new(),
             parquet_schema_diff: None,
             parquet_schema_expanded: true,
             parquet_truncated: (false, false),
@@ -298,7 +306,9 @@ impl TableView {
             raw_left_syntax: Vec::new(),
             raw_right_syntax: Vec::new(),
             structured_scroll: UniformListScrollHandle::new(),
+            structured_scrollbar_state: DiffScrollbarState::new(),
             raw_scroll: UniformListScrollHandle::new(),
+            raw_scrollbar_state: DiffScrollbarState::new(),
             status_error: None,
             _subscriptions: vec![sub_left, sub_right, sub_cell],
         };
@@ -1751,23 +1761,66 @@ impl TableView {
                                         ),
                                 )
                         },
-                    )),
+                    ))
+                    .child(diff_scrollbar_header_cap(&c)),
             )
             .child(hairline_h(&c))
-            // Virtualized rows via uniform_list
-            .child(
-                div().flex_1().w_full().overflow_hidden().child(
-                    uniform_list(
-                        "lc-table-grid",
-                        row_count,
-                        cx.processor(|this, range: Range<usize>, _window, cx| {
-                            this.render_table_rows_range(range, cx)
-                        }),
+            // Virtualized rows via uniform_list + wide diff-overview scrollbar
+            .child({
+                let table_segments = segments_from_statuses(
+                    row_count,
+                    self.filtered_table_rows.iter().map(|&aligned_idx| {
+                        self.last_table_diff
+                            .as_ref()
+                            .and_then(|d| d.rows.get(aligned_idx))
+                            .and_then(|r| match r.status {
+                                RowDiffStatus::LeftOnly => Some(DiffTrackKind::Removed),
+                                RowDiffStatus::RightOnly => Some(DiffTrackKind::Added),
+                                RowDiffStatus::Changed => Some(DiffTrackKind::Modified),
+                                RowDiffStatus::Equal => None,
+                            })
+                    }),
+                );
+                let cursor_ratio = self.selected_cell.as_ref().and_then(|sel| {
+                    (row_count > 0)
+                        .then(|| {
+                            self.filtered_table_rows
+                                .iter()
+                                .position(|&r| r == sel.aligned_row_idx)
+                                .map(|pos| ((pos as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0))
+                        })
+                        .flatten()
+                });
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                            uniform_list(
+                                "lc-table-grid",
+                                row_count,
+                                cx.processor(|this, range: Range<usize>, _window, cx| {
+                                    this.render_table_rows_range(range, cx)
+                                }),
+                            )
+                            .track_scroll(&self.table_scroll)
+                            .size_full(),
+                        ),
                     )
-                    .track_scroll(&self.table_scroll)
-                    .size_full(),
-                ),
-            )
+                    .child(render_diff_scrollbar(
+                        "table-diff-scrollbar",
+                        &self.table_scroll,
+                        &self.table_scrollbar_state,
+                        row_count,
+                        28.0,
+                        table_segments,
+                        cursor_ratio,
+                        &c,
+                        cx,
+                    ))
+            })
             .child(hairline_h(&c))
             // Inline Cell Edit Bar + Stats
             .child(
@@ -2109,26 +2162,80 @@ impl TableView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c.text_secondary)
                                     .child(i18n.pick("右侧值", "Right Value")),
-                            ),
+                            )
+                            .child(diff_scrollbar_header_cap(&c)),
                     )
                     .child(hairline_h(&c))
-                    .child(
-                        div().flex_1().w_full().overflow_hidden().child(
-                            uniform_list(
-                                "lc-structured-tree",
-                                count,
-                                cx.processor(|this, range: Range<usize>, _window, _cx| {
-                                    this.render_structured_rows_range(range)
-                                }),
+                    .child({
+                        let structured_segments = segments_from_statuses(
+                            count,
+                            self.filtered_structured_rows.iter().map(|&flat_ix| {
+                                self.last_structured_diff
+                                    .as_ref()
+                                    .and_then(|d| d.flat_rows.get(flat_ix))
+                                    .and_then(|r| match r.status {
+                                        StructuredNodeStatus::Removed => {
+                                            Some(DiffTrackKind::Removed)
+                                        }
+                                        StructuredNodeStatus::Added => Some(DiffTrackKind::Added),
+                                        StructuredNodeStatus::Modified => {
+                                            Some(DiffTrackKind::Modified)
+                                        }
+                                        StructuredNodeStatus::TypeChanged => {
+                                            Some(DiffTrackKind::Conflict)
+                                        }
+                                        StructuredNodeStatus::Equal => None,
+                                    })
+                            }),
+                        );
+                        h_flex()
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "lc-structured-tree",
+                                        count,
+                                        cx.processor(|this, range: Range<usize>, _window, _cx| {
+                                            this.render_structured_rows_range(range)
+                                        }),
+                                    )
+                                    .track_scroll(&self.structured_scroll)
+                                    .size_full(),
+                                ),
                             )
-                            .track_scroll(&self.structured_scroll)
-                            .size_full(),
-                        ),
-                    )
+                            .child(render_diff_scrollbar(
+                                "structured-diff-scrollbar",
+                                &self.structured_scroll,
+                                &self.structured_scrollbar_state,
+                                count,
+                                28.0,
+                                structured_segments,
+                                None,
+                                &c,
+                                cx,
+                            ))
+                    })
                     .into_any_element()
             }
             StructuredViewMode::Raw => {
                 let raw_count = self.raw_left_lines.len().max(self.raw_right_lines.len());
+                let raw_segments = segments_from_statuses(
+                    raw_count,
+                    (0..raw_count).map(|ix| {
+                        match (
+                            self.raw_left_lines.get(ix).map(String::as_str),
+                            self.raw_right_lines.get(ix).map(String::as_str),
+                        ) {
+                            (Some(a), Some(b)) if a != b => Some(DiffTrackKind::Modified),
+                            (Some(_), None) => Some(DiffTrackKind::Removed),
+                            (None, Some(_)) => Some(DiffTrackKind::Added),
+                            _ => None,
+                        }
+                    }),
+                );
                 v_flex()
                     .flex_1()
                     .w_full()
@@ -2165,21 +2272,40 @@ impl TableView {
                                         i18n.pick("右侧格式化原文", "Right Pretty Raw"),
                                         self.structured_format
                                     )),
-                            ),
+                            )
+                            .child(diff_scrollbar_header_cap(&c)),
                     )
                     .child(hairline_h(&c))
                     .child(
-                        div().flex_1().w_full().overflow_hidden().child(
-                            uniform_list(
-                                "lc-structured-raw",
-                                raw_count,
-                                cx.processor(|this, range: Range<usize>, _window, _cx| {
-                                    this.render_structured_raw_range(range)
-                                }),
+                        h_flex()
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "lc-structured-raw",
+                                        raw_count,
+                                        cx.processor(|this, range: Range<usize>, _window, _cx| {
+                                            this.render_structured_raw_range(range)
+                                        }),
+                                    )
+                                    .track_scroll(&self.raw_scroll)
+                                    .size_full(),
+                                ),
                             )
-                            .track_scroll(&self.raw_scroll)
-                            .size_full(),
-                        ),
+                            .child(render_diff_scrollbar(
+                                "structured-raw-diff-scrollbar",
+                                &self.raw_scroll,
+                                &self.raw_scrollbar_state,
+                                raw_count,
+                                22.0,
+                                raw_segments,
+                                None,
+                                &c,
+                                cx,
+                            )),
                     )
                     .into_any_element()
             }

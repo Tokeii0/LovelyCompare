@@ -43,6 +43,10 @@ use uuid::Uuid;
 
 use crate::state::FocusedLineDetail;
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
+    render_diff_scrollbar, segments_from_statuses,
+};
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
@@ -197,8 +201,11 @@ pub struct BinaryView {
     filtered_string_indices: Vec<usize>,
 
     sections_scroll: UniformListScrollHandle,
+    sections_scrollbar_state: DiffScrollbarState,
     symbols_scroll: UniformListScrollHandle,
+    symbols_scrollbar_state: DiffScrollbarState,
     strings_scroll: UniformListScrollHandle,
+    strings_scrollbar_state: DiffScrollbarState,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -312,8 +319,11 @@ impl BinaryView {
             all_string_rows: Vec::new(),
             filtered_string_indices: Vec::new(),
             sections_scroll: UniformListScrollHandle::new(),
+            sections_scrollbar_state: DiffScrollbarState::new(),
             symbols_scroll: UniformListScrollHandle::new(),
+            symbols_scrollbar_state: DiffScrollbarState::new(),
             strings_scroll: UniformListScrollHandle::new(),
+            strings_scrollbar_state: DiffScrollbarState::new(),
             _subscriptions: vec![sub_left, sub_right, sub_sym_search, sub_str_search],
         };
 
@@ -2244,10 +2254,11 @@ impl BinaryView {
                             .flex_1()
                             .min_w_0()
                             .child(i18n.pick("香农熵值 (0.0 – 8.0，>=7.0 疑似加壳)", "Shannon Entropy (0.0 – 8.0, >=7.0 PACKED)")),
-                    ),
+                    )
+                    .child(diff_scrollbar_header_cap(&c)),
             )
             .child(hairline_h(&c))
-            // Virtualized section list
+            // Virtualized section list + wide diff-overview scrollbar
             .child(
                 div()
                     .flex_1()
@@ -2276,18 +2287,59 @@ impl BinaryView {
                             .child(empty_msg)
                             .into_any_element()
                     } else {
-                        uniform_list(
-                            "binary-sections-list",
-                            self.filtered_section_indices.len(),
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|ix| this.render_section_row(ix, cx))
-                                    .collect::<Vec<_>>()
+                        let sec_count = self.filtered_section_indices.len();
+                        let mut sec_segments = segments_from_statuses(
+                            sec_count,
+                            self.filtered_section_indices.iter().map(|&idx| {
+                                report
+                                    .section_diffs
+                                    .get(idx)
+                                    .and_then(|s| DiffTrackKind::from_diff_kind(s.status))
                             }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.sections_scroll)
-                        .into_any_element()
+                        );
+                        for (pos, &idx) in self.filtered_section_indices.iter().enumerate() {
+                            if report
+                                .section_diffs
+                                .get(idx)
+                                .is_some_and(|s| s.packing_alert)
+                            {
+                                sec_segments.push(DiffTrackSegment::point_at(
+                                    pos,
+                                    sec_count,
+                                    DiffTrackKind::Warning,
+                                ));
+                            }
+                        }
+                        h_flex()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "binary-sections-list",
+                                        sec_count,
+                                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                                            range
+                                                .map(|ix| this.render_section_row(ix, cx))
+                                                .collect::<Vec<_>>()
+                                        }),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&self.sections_scroll),
+                                ),
+                            )
+                            .child(render_diff_scrollbar(
+                                "binary-sections-scrollbar",
+                                &self.sections_scroll,
+                                &self.sections_scrollbar_state,
+                                sec_count,
+                                SECTION_ROW_HEIGHT_PX,
+                                sec_segments,
+                                None,
+                                &c,
+                                cx,
+                            ))
+                            .into_any_element()
                     }),
             )
     }
@@ -2638,10 +2690,11 @@ impl BinaryView {
                     .child(div().w(px(74.)).child(i18n.pick("变更", "Change")))
                     .child(div().w(px(190.)).child(i18n.pick("库 / 目标", "Library / Target")))
                     .child(div().flex_1().min_w_0().child(i18n.pick("符号 / 类名", "Symbol / Class")))
-                    .child(div().w(px(180.)).child(i18n.pick("详情", "Detail"))),
+                    .child(div().w(px(180.)).child(i18n.pick("详情", "Detail")))
+                    .child(diff_scrollbar_header_cap(&c)),
             )
             .child(hairline_h(&c))
-            // Virtualized list
+            // Virtualized list + wide diff-overview scrollbar
             .child(
                 div()
                     .flex_1()
@@ -2661,18 +2714,45 @@ impl BinaryView {
                             ))
                             .into_any_element()
                     } else {
-                        uniform_list(
-                            "binary-symbols-list",
-                            self.filtered_symbol_indices.len(),
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|ix| this.render_symbol_row(ix, cx))
-                                    .collect::<Vec<_>>()
+                        let sym_count = self.filtered_symbol_indices.len();
+                        let sym_segments = segments_from_statuses(
+                            sym_count,
+                            self.filtered_symbol_indices.iter().map(|&idx| {
+                                self.all_symbol_rows
+                                    .get(idx)
+                                    .and_then(|r| DiffTrackKind::from_diff_kind(r.status))
                             }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.symbols_scroll)
-                        .into_any_element()
+                        );
+                        h_flex()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "binary-symbols-list",
+                                        sym_count,
+                                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                                            range
+                                                .map(|ix| this.render_symbol_row(ix, cx))
+                                                .collect::<Vec<_>>()
+                                        }),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&self.symbols_scroll),
+                                ),
+                            )
+                            .child(render_diff_scrollbar(
+                                "binary-symbols-scrollbar",
+                                &self.symbols_scroll,
+                                &self.symbols_scrollbar_state,
+                                sym_count,
+                                SYMBOL_ROW_HEIGHT_PX,
+                                sym_segments,
+                                None,
+                                &c,
+                                cx,
+                            ))
+                            .into_any_element()
                     }),
             )
     }
@@ -2927,10 +3007,11 @@ impl BinaryView {
                             .flex_1()
                             .min_w_0()
                             .child(i18n.pick("可打印字符串内容", "Extracted String Value")),
-                    ),
+                    )
+                    .child(diff_scrollbar_header_cap(&c)),
             )
             .child(hairline_h(&c))
-            // Virtualized string list
+            // Virtualized string list + wide diff-overview scrollbar
             .child(
                 div()
                     .flex_1()
@@ -2950,18 +3031,49 @@ impl BinaryView {
                             ))
                             .into_any_element()
                     } else {
-                        uniform_list(
-                            "binary-strings-list",
-                            self.filtered_string_indices.len(),
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|ix| this.render_string_row(ix, cx))
-                                    .collect::<Vec<_>>()
+                        let str_count = self.filtered_string_indices.len();
+                        let str_segments = segments_from_statuses(
+                            str_count,
+                            self.filtered_string_indices.iter().map(|&idx| {
+                                self.all_string_rows.get(idx).and_then(|r| {
+                                    if r.entry.ioc_kind.is_some() && r.status == DiffKind::Unchanged {
+                                        Some(DiffTrackKind::Warning)
+                                    } else {
+                                        DiffTrackKind::from_diff_kind(r.status)
+                                    }
+                                })
                             }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.strings_scroll)
-                        .into_any_element()
+                        );
+                        h_flex()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "binary-strings-list",
+                                        str_count,
+                                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                                            range
+                                                .map(|ix| this.render_string_row(ix, cx))
+                                                .collect::<Vec<_>>()
+                                        }),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&self.strings_scroll),
+                                ),
+                            )
+                            .child(render_diff_scrollbar(
+                                "binary-strings-scrollbar",
+                                &self.strings_scroll,
+                                &self.strings_scrollbar_state,
+                                str_count,
+                                STRING_ROW_HEIGHT_PX,
+                                str_segments,
+                                None,
+                                &c,
+                                cx,
+                            ))
+                            .into_any_element()
                     }),
             )
     }

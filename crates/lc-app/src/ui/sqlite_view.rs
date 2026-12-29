@@ -40,6 +40,10 @@ use uuid::Uuid;
 
 use crate::state::FocusedLineDetail;
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
+    segments_from_diff_kinds, segments_from_statuses,
+};
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -133,8 +137,11 @@ pub struct SqliteView {
     migration_syntax: Vec<Vec<SyntaxSpan>>,
 
     rows_scroll: UniformListScrollHandle,
+    rows_scrollbar_state: DiffScrollbarState,
     ddl_scroll: UniformListScrollHandle,
+    ddl_scrollbar_state: DiffScrollbarState,
     patch_scroll: UniformListScrollHandle,
+    patch_scrollbar_state: DiffScrollbarState,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -236,8 +243,11 @@ impl SqliteView {
             migration_lines: Vec::new(),
             migration_syntax: Vec::new(),
             rows_scroll: UniformListScrollHandle::new(),
+            rows_scrollbar_state: DiffScrollbarState::new(),
             ddl_scroll: UniformListScrollHandle::new(),
+            ddl_scrollbar_state: DiffScrollbarState::new(),
             patch_scroll: UniformListScrollHandle::new(),
+            patch_scrollbar_state: DiffScrollbarState::new(),
             _subscriptions: vec![sub_left, sub_right, sub_search],
         };
 
@@ -1745,10 +1755,11 @@ impl SqliteView {
                             .text_color(if is_pk { c.accent } else { c.text_secondary })
                             .truncate()
                             .child(col_name.clone())
-                    })),
+                    }))
+                    .child(diff_scrollbar_header_cap(&c)),
             )
             .child(hairline_h(&c))
-            // Virtualized PK-aligned row grid
+            // Virtualized PK-aligned row grid + wide diff-overview scrollbar
             .child(if row_count == 0 {
                 v_flex()
                     .flex_1()
@@ -1762,24 +1773,51 @@ impl SqliteView {
                     )
                     .into_any_element()
             } else {
-                div()
+                let row_segments = segments_from_statuses(
+                    row_count,
+                    self.filtered_row_indices.iter().map(|&r_idx| {
+                        td.rows.get(r_idx).and_then(|r| match r.status {
+                            RowDiffStatus::Added => Some(DiffTrackKind::Added),
+                            RowDiffStatus::Removed => Some(DiffTrackKind::Removed),
+                            RowDiffStatus::Modified => Some(DiffTrackKind::Modified),
+                            RowDiffStatus::Unchanged => None,
+                        })
+                    }),
+                );
+                let cursor_ratio = self
+                    .selected_row_pos
+                    .map(|pos| ((pos as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0));
+                h_flex()
                     .flex_1()
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
                     .child(
-                        uniform_list(
-                            "sqlite-row-grid-list",
-                            row_count,
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|pos| this.render_table_data_row(pos, cx))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.rows_scroll),
+                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                            uniform_list(
+                                "sqlite-row-grid-list",
+                                row_count,
+                                cx.processor(|this, range: Range<usize>, _window, cx| {
+                                    range
+                                        .map(|pos| this.render_table_data_row(pos, cx))
+                                        .collect::<Vec<_>>()
+                                }),
+                            )
+                            .size_full()
+                            .track_scroll(&self.rows_scroll),
+                        ),
                     )
+                    .child(render_diff_scrollbar(
+                        "sqlite-rows-scrollbar",
+                        &self.rows_scroll,
+                        &self.rows_scrollbar_state,
+                        row_count,
+                        ROW_GRID_HEIGHT_PX,
+                        row_segments,
+                        cursor_ratio,
+                        &c,
+                        cx,
+                    ))
                     .into_any_element()
             })
     }
@@ -2216,10 +2254,11 @@ impl SqliteView {
                                                 i18n.pick("右侧", "Right")
                                             )),
                                     ),
-                            ),
+                            )
+                            .child(diff_scrollbar_header_cap(&c)),
                     )
                     .child(hairline_h(&c))
-                    // Side-by-side SQL syntax-highlighted DDL uniform_list
+                    // Side-by-side SQL syntax-highlighted DDL uniform_list + wide diff scrollbar
                     .child(if ddl_row_count == 0 {
                         v_flex()
                             .flex_1()
@@ -2233,24 +2272,50 @@ impl SqliteView {
                             )
                             .into_any_element()
                     } else {
-                        div()
+                        let ddl_segments = self
+                            .ddl_diff_result
+                            .as_ref()
+                            .map(|d| {
+                                segments_from_diff_kinds(
+                                    ddl_row_count,
+                                    d.rows.iter().map(|r| (r.kind, false)),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let cursor_ratio = self
+                            .selected_ddl_row
+                            .map(|ix| ((ix as f32 + 0.5) / ddl_row_count as f32).clamp(0.0, 1.0));
+                        h_flex()
                             .flex_1()
                             .w_full()
                             .min_h_0()
                             .overflow_hidden()
                             .child(
-                                uniform_list(
-                                    "sqlite-ddl-diff-list",
-                                    ddl_row_count,
-                                    cx.processor(|this, range: Range<usize>, _window, cx| {
-                                        range
-                                            .map(|ix| this.render_ddl_diff_row(ix, cx))
-                                            .collect::<Vec<_>>()
-                                    }),
-                                )
-                                .size_full()
-                                .track_scroll(&self.ddl_scroll),
+                                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "sqlite-ddl-diff-list",
+                                        ddl_row_count,
+                                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                                            range
+                                                .map(|ix| this.render_ddl_diff_row(ix, cx))
+                                                .collect::<Vec<_>>()
+                                        }),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&self.ddl_scroll),
+                                ),
                             )
+                            .child(render_diff_scrollbar(
+                                "sqlite-ddl-scrollbar",
+                                &self.ddl_scroll,
+                                &self.ddl_scrollbar_state,
+                                ddl_row_count,
+                                DDL_ROW_HEIGHT_PX,
+                                ddl_segments,
+                                cursor_ratio,
+                                &c,
+                                cx,
+                            ))
                             .into_any_element()
                     }),
             )
@@ -2594,26 +2659,54 @@ impl SqliteView {
                     ),
             )
             .child(hairline_h(&c))
-            .child(
-                div()
+            .child({
+                let patch_segments = segments_from_statuses(
+                    line_count,
+                    self.migration_lines.iter().map(|line| {
+                        let trimmed = line.trim_start();
+                        if trimmed.starts_with("INSERT") || trimmed.starts_with("CREATE") {
+                            Some(DiffTrackKind::Added)
+                        } else if trimmed.starts_with("DELETE") || trimmed.starts_with("DROP") {
+                            Some(DiffTrackKind::Removed)
+                        } else if trimmed.starts_with("UPDATE") || trimmed.starts_with("ALTER") {
+                            Some(DiffTrackKind::Modified)
+                        } else {
+                            None
+                        }
+                    }),
+                );
+                h_flex()
                     .flex_1()
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
                     .child(
-                        uniform_list(
-                            "sqlite-patch-sql-list",
-                            line_count,
-                            cx.processor(|this, range: Range<usize>, _window, _cx| {
-                                range
-                                    .map(|ix| this.render_patch_sql_line(ix))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.patch_scroll),
-                    ),
-            )
+                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                            uniform_list(
+                                "sqlite-patch-sql-list",
+                                line_count,
+                                cx.processor(|this, range: Range<usize>, _window, _cx| {
+                                    range
+                                        .map(|ix| this.render_patch_sql_line(ix))
+                                        .collect::<Vec<_>>()
+                                }),
+                            )
+                            .size_full()
+                            .track_scroll(&self.patch_scroll),
+                        ),
+                    )
+                    .child(render_diff_scrollbar(
+                        "sqlite-patch-scrollbar",
+                        &self.patch_scroll,
+                        &self.patch_scrollbar_state,
+                        line_count,
+                        SQL_PATCH_ROW_HEIGHT_PX,
+                        patch_segments,
+                        None,
+                        &c,
+                        cx,
+                    ))
+            })
     }
 
     fn render_patch_sql_line(&self, line_ix: usize) -> AnyElement {

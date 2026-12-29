@@ -39,6 +39,9 @@ use uuid::Uuid;
 
 use crate::state::{FocusedLineDetail, TabKind};
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, render_diff_scrollbar, segments_from_statuses,
+};
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
@@ -148,6 +151,7 @@ pub struct DocView {
     selected_block_idx: Option<usize>,
 
     blocks_scroll: UniformListScrollHandle,
+    blocks_scrollbar_state: DiffScrollbarState,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -228,6 +232,7 @@ impl DocView {
             filtered_block_indices: Vec::new(),
             selected_block_idx: None,
             blocks_scroll: UniformListScrollHandle::new(),
+            blocks_scrollbar_state: DiffScrollbarState::new(),
             _subscriptions: vec![sub_left, sub_right],
         };
 
@@ -1382,24 +1387,58 @@ impl DocView {
                     )
                     .into_any_element()
             } else {
-                div()
+                let block_segments = segments_from_statuses(
+                    row_count,
+                    self.filtered_block_indices.iter().map(|&idx| {
+                        self.report
+                            .as_ref()
+                            .and_then(|r| r.block_diffs.get(idx))
+                            .and_then(|bd| match bd.status {
+                                DocBlockStatus::Added => Some(DiffTrackKind::Added),
+                                DocBlockStatus::Removed => Some(DiffTrackKind::Removed),
+                                DocBlockStatus::Modified => Some(DiffTrackKind::Modified),
+                                DocBlockStatus::Equal => None,
+                            })
+                    }),
+                );
+                let cursor_ratio = self.selected_block_idx.and_then(|sel| {
+                    self.filtered_block_indices
+                        .iter()
+                        .position(|&idx| idx == sel)
+                        .map(|pos| ((pos as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0))
+                });
+                h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
                     .bg(c.surface_editor)
                     .child(
-                        uniform_list(
-                            "doc-blocks-uniform-list",
-                            row_count,
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|vis_ix| this.render_block_diff_card(vis_ix, cx))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.blocks_scroll),
+                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                            uniform_list(
+                                "doc-blocks-uniform-list",
+                                row_count,
+                                cx.processor(|this, range: Range<usize>, _window, cx| {
+                                    range
+                                        .map(|vis_ix| this.render_block_diff_card(vis_ix, cx))
+                                        .collect::<Vec<_>>()
+                                }),
+                            )
+                            .size_full()
+                            .track_scroll(&self.blocks_scroll),
+                        ),
                     )
+                    .child(render_diff_scrollbar(
+                        "doc-blocks-scrollbar",
+                        &self.blocks_scroll,
+                        &self.blocks_scrollbar_state,
+                        row_count,
+                        BLOCK_CARD_HEIGHT_PX,
+                        block_segments,
+                        cursor_ratio,
+                        &c,
+                        cx,
+                    ))
                     .into_any_element()
             })
     }

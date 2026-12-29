@@ -13,11 +13,9 @@
 //!   character-level Line Detail Alignment Strip (`build_line_detail_strip`).
 //! - Manual Line Alignment anchors, hunk navigation, HTML & Unified Patch report export.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -42,16 +40,19 @@ use uuid::Uuid;
 
 use crate::state::{AstOutlineItem, FocusedLineDetail};
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
+    render_diff_scrollbar_with_click,
+};
 use crate::ui::file_picker::pick_file_async;
 use crate::ui::syntax_render::{
     build_styled_code_line, cached_supported_languages, language_display_name,
 };
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+use crate::ui::{hairline_h, icon_14, status_dot};
 
 const DIFF_ROW_HEIGHT_PX: f32 = 22.0;
 const CENTER_GUTTER_WIDTH_PX: f32 = 48.0;
-const MINIMAP_WIDTH_PX: f32 = 14.0;
 /// Collapse runs of strictly more than 7 consecutive unchanged rows when Fold Unchanged is active.
 const FOLD_MIN_UNCHANGED_RUN: usize = 8;
 /// Preserve ±3 context lines around every diff hunk when folding unchanged runs.
@@ -98,14 +99,6 @@ struct RibbonSegment {
     right_vis_end: usize,
     left_empty: bool,
     right_empty: bool,
-}
-
-#[derive(Debug, Clone)]
-struct MinimapTick {
-    vis_start: usize,
-    vis_end: usize,
-    kind: DiffKind,
-    unimportant: bool,
 }
 
 pub struct TextDiffView {
@@ -170,7 +163,7 @@ pub struct TextDiffView {
     ast_noise_hidden: usize,
 
     list_scroll: UniformListScrollHandle,
-    minimap_bounds: Rc<Cell<Bounds<Pixels>>>,
+    minimap_state: DiffScrollbarState,
     is_sample: bool,
     sample_filename: String,
 
@@ -384,7 +377,7 @@ impl TextDiffView {
             last_ast: None,
             ast_noise_hidden: 0,
             list_scroll: UniformListScrollHandle::new(),
-            minimap_bounds: Rc::new(Cell::new(Bounds::default())),
+            minimap_state: DiffScrollbarState::new(),
             is_sample,
             sample_filename: "auth_engine.rs".into(),
             _subscriptions: vec![
@@ -1913,22 +1906,51 @@ impl TextDiffView {
         segs
     }
 
-    fn collect_minimap_ticks(&self) -> Vec<MinimapTick> {
-        let Some(diff) = &self.last_diff else {
+    fn collect_minimap_segments(&self) -> Vec<DiffTrackSegment> {
+        let total_vis = self.visible_items.len();
+        if total_vis == 0 {
             return Vec::new();
-        };
-        diff.hunks
-            .iter()
-            .filter_map(|h| {
-                let (vs, ve) = self.visible_span_for_rows(h.row_range.clone())?;
-                Some(MinimapTick {
-                    vis_start: vs,
-                    vis_end: ve,
-                    kind: h.kind,
-                    unimportant: h.importance == DiffImportance::Unimportant,
-                })
-            })
-            .collect()
+        }
+        let total_f = total_vis as f32;
+        let mut segments = Vec::new();
+
+        if let Some(diff) = &self.last_diff {
+            for h in &diff.hunks {
+                let Some(kind) = DiffTrackKind::from_diff_kind(h.kind) else {
+                    continue;
+                };
+                if let Some((vs, ve)) = self.visible_span_for_rows(h.row_range.clone()) {
+                    segments.push(DiffTrackSegment::new(
+                        vs as f32 / total_f,
+                        ve as f32 / total_f,
+                        kind,
+                        h.importance == DiffImportance::Unimportant,
+                    ));
+                }
+            }
+        }
+
+        for hit in &self.search_matches {
+            if let Some(vis_ix) = self.row_to_visible.get(hit.row_ix).copied().flatten() {
+                segments.push(DiffTrackSegment::point_at(
+                    vis_ix,
+                    total_vis,
+                    DiffTrackKind::Warning,
+                ));
+            }
+        }
+
+        for &row_ix in self.bookmarks.keys() {
+            if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
+                segments.push(DiffTrackSegment::point_at(
+                    vis_ix,
+                    total_vis,
+                    DiffTrackKind::Bookmark,
+                ));
+            }
+        }
+
+        segments
     }
 
     fn visible_span_for_rows(&self, row_range: Range<usize>) -> Option<(usize, usize)> {
@@ -2946,7 +2968,7 @@ impl TextDiffView {
                     ),
             )
             .when(self.rt.show_minimap, |el| {
-                el.child(div().w(px(MINIMAP_WIDTH_PX + 1.0)).flex_shrink_0())
+                el.child(diff_scrollbar_header_cap(&c))
             })
     }
 
@@ -3384,126 +3406,34 @@ impl TextDiffView {
 
     fn render_minimap(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
-        let ticks = self.collect_minimap_ticks();
-        let search_ticks: Vec<usize> = self
-            .search_matches
-            .iter()
-            .filter_map(|hit| self.row_to_visible.get(hit.row_ix).copied().flatten())
-            .collect();
-        let bookmark_ticks: Vec<usize> = self
-            .bookmarks
-            .keys()
-            .filter_map(|&row_ix| self.row_to_visible.get(row_ix).copied().flatten())
-            .collect();
-        let total_vis = self.visible_items.len().max(1);
-        let scroll_handle = self.list_scroll.clone();
-        let bounds_cell = self.minimap_bounds.clone();
-        let click_bounds_cell = self.minimap_bounds.clone();
+        let segments = self.collect_minimap_segments();
+        let total_vis = self.visible_items.len();
+        let cursor_ratio = self.selected_row.and_then(|row_ix| {
+            let vis_ix = self.row_to_visible.get(row_ix).copied().flatten()?;
+            (total_vis > 0).then(|| ((vis_ix as f32 + 0.5) / total_vis as f32).clamp(0.0, 1.0))
+        });
 
-        div()
-            .id("global-diff-minimap")
-            .w(px(MINIMAP_WIDTH_PX))
-            .h_full()
-            .flex_shrink_0()
-            .bg(c.minimap_bg)
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    let b = click_bounds_cell.get();
-                    let h = f32::from(b.size.height);
-                    if h > 1.0 && !this.visible_items.is_empty() {
-                        let rel = ((f32::from(ev.position.y) - f32::from(b.top())) / h)
-                            .clamp(0.0, 1.0);
-                        let target_vis =
-                            ((rel * this.visible_items.len() as f32) as usize)
-                                .min(this.visible_items.len() - 1);
-                        this.list_scroll
-                            .scroll_to_item(target_vis, ScrollStrategy::Center);
-                        if let Some(VisibleRowItem::Row(row_ix)) = this.visible_items.get(target_vis) {
-                            this.selected_row = Some(*row_ix);
-                            this.emit_selected_line_detail(cx);
-                        }
-                        cx.notify();
+        render_diff_scrollbar_with_click(
+            "global-diff-minimap",
+            &self.list_scroll,
+            &self.minimap_state,
+            total_vis,
+            DIFF_ROW_HEIGHT_PX,
+            segments,
+            cursor_ratio,
+            &c,
+            Some(|this: &mut Self, click_ratio: f32, _window: &mut Window, cx: &mut Context<Self>| {
+                if !this.visible_items.is_empty() {
+                    let target_vis = ((click_ratio * this.visible_items.len() as f32) as usize)
+                        .min(this.visible_items.len() - 1);
+                    if let Some(VisibleRowItem::Row(row_ix)) = this.visible_items.get(target_vis) {
+                        this.selected_row = Some(*row_ix);
+                        this.emit_selected_line_detail(cx);
                     }
-                }),
-            )
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        bounds_cell.set(bounds);
-                        bounds
-                    },
-                    move |bounds, _, window, _| {
-                        let h = f32::from(bounds.size.height);
-                        let w = bounds.size.width;
-                        let total_f = total_vis as f32;
-
-                        // Paint every diff hunk / move block proportionally.
-                        for tick in &ticks {
-                            let y0 = (tick.vis_start as f32 / total_f) * h;
-                            let y1 = ((tick.vis_end as f32 / total_f) * h).max(y0 + 2.0);
-                            let mut color = match tick.kind {
-                                DiffKind::Added => c.add_gutter,
-                                DiffKind::Removed => c.del_gutter,
-                                DiffKind::Modified => c.mod_gutter,
-                                DiffKind::Moved => c.move_gutter,
-                                DiffKind::Conflict => c.conflict_border,
-                                DiffKind::Unchanged => continue,
-                            };
-                            if tick.unimportant {
-                                color = color.opacity(0.4);
-                            }
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(bounds.left() + px(1.), bounds.top() + px(y0)),
-                                    size(w - px(2.), px((y1 - y0).min(h - y0).max(2.0))),
-                                ),
-                                color,
-                            ));
-                        }
-
-                        // Paint golden/warning search-hit ticks on the minimap.
-                        for &vis_ix in &search_ticks {
-                            let y0 = (vis_ix as f32 / total_f) * h;
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(bounds.left(), bounds.top() + px(y0)),
-                                    size(w, px(2.5)),
-                                ),
-                                c.warning,
-                            ));
-                        }
-
-                        // Paint accent bookmark ticks on the minimap.
-                        for &vis_ix in &bookmark_ticks {
-                            let y0 = (vis_ix as f32 / total_f) * h;
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(bounds.left() + px(2.), bounds.top() + px(y0)),
-                                    size(w - px(4.), px(2.5)),
-                                ),
-                                c.accent,
-                            ));
-                        }
-
-                        // Paint live viewport thumb.
-                        let scroll_y =
-                            (-f32::from(scroll_handle.0.borrow().base_handle.offset().y)).max(0.0);
-                        let content_h = (total_f * DIFF_ROW_HEIGHT_PX).max(h);
-                        let thumb_y = (scroll_y / content_h) * h;
-                        let thumb_h = ((h / content_h) * h).clamp(14.0, h);
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(bounds.left(), bounds.top() + px(thumb_y.min(h - thumb_h))),
-                                size(w, px(thumb_h)),
-                            ),
-                            c.minimap_viewport,
-                        ));
-                    },
-                )
-                .size_full(),
-            )
+                }
+            }),
+            cx,
+        )
     }
 
     /// Scheme B stacked character-level Line Detail Alignment Strip anchored at the bottom of the view.
@@ -3846,7 +3776,7 @@ impl Render for TextDiffView {
                             ),
                     )
                     .when(self.rt.show_minimap, |el| {
-                        el.child(hairline_v(&c)).child(self.render_minimap(cx))
+                        el.child(self.render_minimap(cx))
                     }),
             )
             // 7. Scheme B Stacked Character-Level Line Detail Alignment Strip

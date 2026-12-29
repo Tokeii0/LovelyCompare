@@ -4,6 +4,7 @@ pub mod apk_view;
 pub mod audio_view;
 pub mod binary_view;
 pub mod command_palette;
+pub mod diff_scrollbar;
 pub mod doc_view;
 pub mod file_picker;
 pub mod folder_view;

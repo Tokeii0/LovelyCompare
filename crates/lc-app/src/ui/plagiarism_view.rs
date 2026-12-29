@@ -35,6 +35,9 @@ use uuid::Uuid;
 use crate::i18n::I18n;
 use crate::state::TabKind;
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, render_diff_scrollbar, segments_from_statuses,
+};
 use crate::ui::file_picker::{FileFilter, pick_file_async, pick_folder_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -160,6 +163,7 @@ pub struct PlagiarismView {
 
     // Virtualized match list scroll handle
     matches_scroll: UniformListScrollHandle,
+    matches_scrollbar_state: DiffScrollbarState,
 
     // Async execution & cancellation state
     is_scanning: bool,
@@ -276,6 +280,7 @@ impl PlagiarismView {
             cached_passage_syntax: Vec::new(),
             is_demo_result: false,
             matches_scroll: UniformListScrollHandle::new(),
+            matches_scrollbar_state: DiffScrollbarState::new(),
             is_scanning: false,
             scan_generation: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -1768,58 +1773,86 @@ impl PlagiarismView {
                     )
                     .into_any_element()
             } else {
-                uniform_list(
-                    "plagiarism-matches-list",
-                    match_count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                        let c = this.rt.colors;
-                        let i18n = this.rt.i18n();
-                        let Some(report) = &this.last_report else {
-                            return Vec::new();
-                        };
-                        let mut items = Vec::with_capacity(range.len());
+                let match_segments = self
+                    .last_report
+                    .as_ref()
+                    .map(|rep| {
+                        segments_from_statuses(
+                            match_count,
+                            rep.matches.iter().map(|p| match p.risk {
+                                PlagiarismRisk::Critical => Some(DiffTrackKind::Removed),
+                                PlagiarismRisk::High => Some(DiffTrackKind::Warning),
+                                PlagiarismRisk::Moderate => Some(DiffTrackKind::Moved),
+                                PlagiarismRisk::Low => Some(DiffTrackKind::Added),
+                            }),
+                        )
+                    })
+                    .unwrap_or_default();
+                let cursor_ratio = self.selected_match_ix.and_then(|ix| {
+                    (match_count > 0)
+                        .then(|| ((ix as f32 + 0.5) / match_count as f32).clamp(0.0, 1.0))
+                });
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                            uniform_list(
+                                "plagiarism-matches-list",
+                                match_count,
+                                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                                    let c = this.rt.colors;
+                                    let i18n = this.rt.i18n();
+                                    let Some(report) = &this.last_report else {
+                                        return Vec::new();
+                                    };
+                                    let mut items = Vec::with_capacity(range.len());
 
-                        for idx in range {
-                            let Some(pair) = report.matches.get(idx) else {
-                                continue;
-                            };
-                            let selected = this.selected_match_ix == Some(idx);
-                            let (risk_lbl, risk_fg, risk_bg) = risk_style(pair.risk, i18n, &c);
-                            let can_open_diff =
-                                extract_local_path_for_diff(&pair.left_origin).is_some()
-                                    && extract_local_path_for_diff(&pair.right_origin).is_some();
-                            let pair_for_diff = pair.clone();
+                                    for idx in range {
+                                        let Some(pair) = report.matches.get(idx) else {
+                                            continue;
+                                        };
+                                        let selected = this.selected_match_ix == Some(idx);
+                                        let (risk_lbl, risk_fg, risk_bg) =
+                                            risk_style(pair.risk, i18n, &c);
+                                        let can_open_diff =
+                                            extract_local_path_for_diff(&pair.left_origin).is_some()
+                                                && extract_local_path_for_diff(&pair.right_origin)
+                                                    .is_some();
+                                        let pair_for_diff = pair.clone();
 
-                            let row_bg = if selected {
-                                c.accent_subtle
-                            } else if idx % 2 == 1 {
-                                c.surface_panel
-                            } else {
-                                c.surface_sidebar
-                            };
+                                        let row_bg = if selected {
+                                            c.accent_subtle
+                                        } else if idx % 2 == 1 {
+                                            c.surface_panel
+                                        } else {
+                                            c.surface_sidebar
+                                        };
 
-                            let item = v_flex()
-                                .id(("plag-match-row", idx))
-                                .h(px(76.))
-                                .w_full()
-                                .px(px(10.))
-                                .py(px(7.))
-                                .gap(px(4.))
-                                .justify_center()
-                                .bg(row_bg)
-                                .border_b_1()
-                                .border_color(c.border_subtle)
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    if selected {
-                                        s
-                                    } else {
-                                        s.bg(c.surface_hover)
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_match(idx, cx);
-                                }))
+                                        let item = v_flex()
+                                            .id(("plag-match-row", idx))
+                                            .h(px(76.))
+                                            .w_full()
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .gap(px(4.))
+                                            .justify_center()
+                                            .bg(row_bg)
+                                            .border_b_1()
+                                            .border_color(c.border_subtle)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if selected {
+                                                    s
+                                                } else {
+                                                    s.bg(c.surface_hover)
+                                                }
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_match(idx, cx);
+                                            }))
                                 // Row 1: Rank + Risk badge + Overall % + Text Compare button
                                 .child(
                                     h_flex()
@@ -1926,9 +1959,21 @@ impl PlagiarismView {
                     }),
                 )
                 .track_scroll(&self.matches_scroll)
-                .flex_1()
-                .w_full()
-                .into_any_element()
+                .size_full(),
+                        ),
+                    )
+                    .child(render_diff_scrollbar(
+                        "plagiarism-matches-scrollbar",
+                        &self.matches_scroll,
+                        &self.matches_scrollbar_state,
+                        match_count,
+                        76.0,
+                        match_segments,
+                        cursor_ratio,
+                        &c,
+                        cx,
+                    ))
+                    .into_any_element()
             })
     }
 

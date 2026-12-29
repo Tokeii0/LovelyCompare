@@ -35,6 +35,10 @@ use uuid::Uuid;
 use crate::i18n::I18n;
 use crate::state::TabKind;
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
+    segments_from_statuses,
+};
 use crate::ui::file_picker;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
@@ -105,7 +109,9 @@ pub struct FolderView {
     visible_rows: Vec<VisibleTreeRow>,
     selected_path: Option<String>,
     list_scroll: UniformListScrollHandle,
+    list_scrollbar_state: DiffScrollbarState,
     modal_scroll: UniformListScrollHandle,
+    modal_scrollbar_state: DiffScrollbarState,
 
     // Async execution state
     is_scanning: bool,
@@ -200,7 +206,9 @@ impl FolderView {
             visible_rows: Vec::new(),
             selected_path: None,
             list_scroll: UniformListScrollHandle::new(),
+            list_scrollbar_state: DiffScrollbarState::new(),
             modal_scroll: UniformListScrollHandle::new(),
+            modal_scrollbar_state: DiffScrollbarState::new(),
             is_scanning: false,
             is_syncing: false,
             scan_generation: 0,
@@ -1819,6 +1827,7 @@ impl FolderView {
                     .px(px(6.))
                     .child(i18n.pick("修改时间", "Modified")),
             )
+            .child(diff_scrollbar_header_cap(&c))
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1948,21 +1957,52 @@ impl FolderView {
                 .into_any_element();
         }
 
-        uniform_list(
-            "folder-diff-tree-list",
+        let segments = segments_from_statuses(
             row_count,
-            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                let c = this.rt.colors;
-                let mut items = Vec::with_capacity(range.len());
+            self.visible_rows.iter().map(|r| match r.status {
+                ItemStatus::LeftOnly => Some(DiffTrackKind::Removed),
+                ItemStatus::RightOnly => Some(DiffTrackKind::Added),
+                ItemStatus::LeftNewer
+                | ItemStatus::RightNewer
+                | ItemStatus::Different
+                | ItemStatus::BinaryDifferent => Some(DiffTrackKind::Modified),
+                ItemStatus::Error => Some(DiffTrackKind::Conflict),
+                ItemStatus::Equal
+                | ItemStatus::ContentEqual
+                | ItemStatus::Pending
+                | ItemStatus::Filtered => None,
+            }),
+        );
+        let cursor_ratio = self.selected_path.as_deref().and_then(|sel| {
+            self.visible_rows
+                .iter()
+                .position(|r| r.relative_path == sel)
+                .map(|ix| ((ix as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0))
+        });
 
-                for idx in range {
-                    let Some(row) = this.visible_rows.get(idx).cloned() else {
-                        continue;
-                    };
-                    let is_selected = this
-                        .selected_path
-                        .as_deref()
-                        .is_some_and(|s| s == row.relative_path);
+        h_flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(c.surface_editor)
+            .child(
+                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                    uniform_list(
+                        "folder-diff-tree-list",
+                        row_count,
+                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            let c = this.rt.colors;
+                            let mut items = Vec::with_capacity(range.len());
+
+                            for idx in range {
+                                let Some(row) = this.visible_rows.get(idx).cloned() else {
+                                    continue;
+                                };
+                                let is_selected = this
+                                    .selected_path
+                                    .as_deref()
+                                    .is_some_and(|s| s == row.relative_path);
                     let row_bg = row_background(&row, is_selected, idx, &c);
                     let (status_label, status_color) = status_badge_style(row.status, &c);
                     let indent = px(14. * row.depth as f32);
@@ -2300,10 +2340,21 @@ impl FolderView {
             }),
         )
         .track_scroll(&self.list_scroll)
-        .flex_1()
-        .w_full()
-        .bg(c.surface_editor)
-        .into_any_element()
+        .size_full(),
+                ),
+            )
+            .child(render_diff_scrollbar(
+                "folder-diff-scrollbar",
+                &self.list_scroll,
+                &self.list_scrollbar_state,
+                row_count,
+                28.0,
+                segments,
+                cursor_ratio,
+                &c,
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn render_dry_run_modal(&self, plan: &SyncPlan, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2490,10 +2541,33 @@ impl FolderView {
                             )
                             .into_any_element()
                     } else {
-                        uniform_list(
-                            "dry-run-actions-list",
+                        let modal_segments = segments_from_statuses(
                             action_count,
-                            cx.processor(|this, range: std::ops::Range<usize>, _window, _cx| {
+                            plan.actions.iter().map(|a| match a.kind {
+                                SyncActionKind::CopyToRight
+                                | SyncActionKind::CopyToLeft
+                                | SyncActionKind::CreateDirRight
+                                | SyncActionKind::CreateDirLeft => Some(DiffTrackKind::Added),
+                                SyncActionKind::UpdateRight | SyncActionKind::UpdateLeft => {
+                                    Some(DiffTrackKind::Modified)
+                                }
+                                SyncActionKind::DeleteRight | SyncActionKind::DeleteLeft => {
+                                    Some(DiffTrackKind::Removed)
+                                }
+                                SyncActionKind::Conflict => Some(DiffTrackKind::Conflict),
+                            }),
+                        );
+                        h_flex()
+                            .h(px(240.))
+                            .w_full()
+                            .overflow_hidden()
+                            .bg(c.surface_editor)
+                            .child(
+                                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "dry-run-actions-list",
+                                        action_count,
+                                        cx.processor(|this, range: std::ops::Range<usize>, _window, _cx| {
                                 let c = this.rt.colors;
                                 let i18n = this.rt.i18n();
                                 let mut rows = Vec::with_capacity(range.len());
@@ -2556,10 +2630,21 @@ impl FolderView {
                             }),
                         )
                         .track_scroll(&self.modal_scroll)
-                        .h(px(240.))
-                        .w_full()
-                        .bg(c.surface_editor)
-                        .into_any_element()
+                        .size_full(),
+                                ),
+                            )
+                            .child(render_diff_scrollbar(
+                                "folder-modal-scrollbar",
+                                &self.modal_scroll,
+                                &self.modal_scrollbar_state,
+                                action_count,
+                                28.0,
+                                modal_segments,
+                                None,
+                                &c,
+                                cx,
+                            ))
+                            .into_any_element()
                     })
                     .child(hairline_h(&c))
                     // Modal Footer

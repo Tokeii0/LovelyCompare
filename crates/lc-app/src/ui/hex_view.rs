@@ -14,14 +14,23 @@ use gpui_kit::*;
 use lc_core::{SessionProfile, VfsUri};
 use lc_data::{
     BytesPerRow, DataInspectorValues, HexByteStatus, HexCompareSession, HexDiffMode, HexDocument,
-    HexRow, HexSearchQuery, HexSide,
+    HexOverviewBucket, HexRow, HexSearchQuery, HexSide,
 };
 use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, SLIM_SCROLLBAR_WIDTH_PX,
+    diff_scrollbar_header_cap, render_diff_scrollbar, render_scroll_handle_bar,
+    segments_from_hex_buckets,
+};
 use crate::ui::file_picker::pick_file_async;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+
+const HEX_ROW_HEIGHT_PX: f32 = 24.0;
+const HEX_OVERVIEW_BUCKETS: usize = 512;
+const HEX_ASYNC_OVERVIEW_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchInputMode {
@@ -48,7 +57,12 @@ pub struct HexView {
     inspector_right: DataInspectorValues,
     search_mode: SearchInputMode,
     last_search_hit: Option<u64>,
+    overview_buckets: Vec<HexOverviewBucket>,
+    overview_generation: u64,
     scroll_handle: UniformListScrollHandle,
+    scrollbar_state: DiffScrollbarState,
+    inspector_scroll: ScrollHandle,
+    inspector_scrollbar_state: DiffScrollbarState,
     status_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -173,7 +187,12 @@ impl HexView {
             inspector_right,
             search_mode: SearchInputMode::HexPattern,
             last_search_hit: None,
+            overview_buckets: Vec::new(),
+            overview_generation: 0,
             scroll_handle: UniformListScrollHandle::new(),
+            scrollbar_state: DiffScrollbarState::new(),
+            inspector_scroll: ScrollHandle::new(),
+            inspector_scrollbar_state: DiffScrollbarState::new(),
             status_error: None,
             _subscriptions: vec![sub_left, sub_right, sub_off, sub_search, sub_byte],
         };
@@ -181,6 +200,7 @@ impl HexView {
         if view.profile.left.is_some() || view.profile.right.is_some() {
             view.load_from_inputs(window, cx);
         } else {
+            view.refresh_overview_buckets(cx);
             view.refresh_cursor_inspector(window, cx);
         }
 
@@ -263,6 +283,33 @@ impl HexView {
         self.load_from_inputs(window, cx);
     }
 
+    fn refresh_overview_buckets(&mut self, cx: &mut Context<Self>) {
+        self.overview_generation = self.overview_generation.wrapping_add(1);
+        let generation = self.overview_generation;
+        let max_len = self.session.left.len().max(self.session.right.len());
+
+        if max_len <= HEX_ASYNC_OVERVIEW_THRESHOLD_BYTES {
+            self.overview_buckets = self.session.compute_overview_buckets(HEX_OVERVIEW_BUCKETS);
+            return;
+        }
+
+        // Large files (> 4 MiB, e.g. 11.4 MB+ PE binaries): scan off the UI thread with zero stutter.
+        let snapshot = self.session.overview_snapshot();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { snapshot.compute_overview_buckets(HEX_OVERVIEW_BUCKETS) });
+        cx.spawn(async move |this, cx| {
+            let buckets = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.overview_generation == generation {
+                    view.overview_buckets = buckets;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn load_sample(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (l, r) = build_elf_sample_pair();
         self.session = HexCompareSession::new(
@@ -275,6 +322,7 @@ impl HexView {
             .update(cx, |s, cx| s.set_value("build_v2.elf (sample)", window, cx));
         self.cursor_offset = 0x18; // ELF entry point diff
         self.status_error = None;
+        self.refresh_overview_buckets(cx);
         self.refresh_cursor_inspector(window, cx);
         self.emit_status(cx);
         cx.notify();
@@ -288,6 +336,7 @@ impl HexView {
         self.right_path_input
             .update(cx, |s, cx| s.set_value(l, window, cx));
         std::mem::swap(&mut self.session.left, &mut self.session.right);
+        self.refresh_overview_buckets(cx);
         self.refresh_cursor_inspector(window, cx);
         self.emit_status(cx);
         cx.notify();
@@ -317,6 +366,8 @@ impl HexView {
                 self.session.set_mode(mode);
                 self.cursor_offset = self.session.first_diff_offset().unwrap_or(0);
                 self.status_error = None;
+                self.overview_buckets.clear();
+                self.refresh_overview_buckets(cx);
                 self.scroll_to_offset(self.cursor_offset);
                 self.refresh_cursor_inspector(window, cx);
                 self.emit_status(cx);
@@ -535,6 +586,7 @@ impl HexView {
             "Patched {:?} @ 0x{off:08X} = 0x{byte_val:02X}",
             side
         )));
+        self.refresh_overview_buckets(cx);
         self.refresh_cursor_inspector(window, cx);
         self.emit_status(cx);
         cx.notify();
@@ -555,6 +607,7 @@ impl HexView {
             from,
             from.opposite()
         )));
+        self.refresh_overview_buckets(cx);
         self.refresh_cursor_inspector(window, cx);
         self.emit_status(cx);
         cx.notify();
@@ -773,6 +826,9 @@ impl HexView {
                                 .label(format!("{}B", w.as_usize()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.session.set_bytes_per_row(w);
+                                    if matches!(this.session.mode, HexDiffMode::Resync { .. }) {
+                                        this.refresh_overview_buckets(cx);
+                                    }
                                     this.emit_status(cx);
                                     cx.notify();
                                 }))
@@ -796,6 +852,7 @@ impl HexView {
                                     }
                                 };
                                 this.session.set_mode(next);
+                                this.refresh_overview_buckets(cx);
                                 this.emit_status(cx);
                                 cx.notify();
                             })),
@@ -922,6 +979,7 @@ impl HexView {
                             .disabled(!can_undo)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.session.document_mut(this.cursor_side).undo() {
+                                    this.refresh_overview_buckets(cx);
                                     this.refresh_cursor_inspector(window, cx);
                                     this.emit_status(cx);
                                     cx.notify();
@@ -936,6 +994,7 @@ impl HexView {
                             .disabled(!can_redo)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.session.document_mut(this.cursor_side).redo() {
+                                    this.refresh_overview_buckets(cx);
                                     this.refresh_cursor_inspector(window, cx);
                                     this.emit_status(cx);
                                     cx.notify();
@@ -1026,7 +1085,7 @@ impl HexView {
                 elems.push(
                     div()
                         .id(("hex-b", elem_id))
-                        .w(px(18.))
+                        .w(px(17.5))
                         .h(px(20.))
                         .mr(mid_gap)
                         .flex_shrink_0()
@@ -1039,7 +1098,7 @@ impl HexView {
                         .when(is_patched && !is_cursor, |d| {
                             d.border_1().border_color(c.accent)
                         })
-                        .text_size(px(11.))
+                        .text_size(px(10.5))
                         .font_family("Cascadia Code")
                         .text_color(fg)
                         .child(label)
@@ -1052,25 +1111,25 @@ impl HexView {
         };
 
         h_flex()
-            .h(px(24.))
+            .h(px(HEX_ROW_HEIGHT_PX))
             .w_full()
             .items_center()
             .bg(row_bg)
             .border_b_1()
             .border_color(c.border_subtle)
-            // Offset gutter (compact 68px for 8 hex digits)
+            // Offset gutter (compact 66px for 8 hex digits)
             .child(
                 div()
-                    .w(px(68.))
+                    .w(px(66.))
                     .h_full()
-                    .px(px(6.))
+                    .px(px(5.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .bg(c.surface_gutter)
                     .border_r_1()
                     .border_color(c.border_default)
-                    .text_size(px(11.))
+                    .text_size(px(10.5))
                     .font_family("Cascadia Code")
                     .text_color(if row.has_diff { c.mod_fg } else { c.text_muted })
                     .child(format!("{base_off:08X}")),
@@ -1081,7 +1140,7 @@ impl HexView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .px(px(4.))
+                    .px(px(3.))
                     .items_center()
                     .overflow_hidden()
                     .children(render_byte_strip(
@@ -1093,8 +1152,8 @@ impl HexView {
                     ))
                     .child(
                         div()
-                            .ml(px(4.))
-                            .pl(px(5.))
+                            .ml(px(3.))
+                            .pl(px(4.))
                             .flex_1()
                             .min_w_0()
                             .border_l_1()
@@ -1113,7 +1172,7 @@ impl HexView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .px(px(4.))
+                    .px(px(3.))
                     .items_center()
                     .overflow_hidden()
                     .children(render_byte_strip(
@@ -1125,8 +1184,8 @@ impl HexView {
                     ))
                     .child(
                         div()
-                            .ml(px(4.))
-                            .pl(px(5.))
+                            .ml(px(3.))
+                            .pl(px(4.))
                             .flex_1()
                             .min_w_0()
                             .border_l_1()
@@ -1141,7 +1200,7 @@ impl HexView {
             .into_any_element()
     }
 
-    fn render_data_inspector(&self) -> impl IntoElement {
+    fn render_data_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
         let l = &self.inspector_left;
@@ -1175,7 +1234,7 @@ impl HexView {
         ];
 
         v_flex()
-            .w(px(236.))
+            .w(px(224.))
             .h_full()
             .flex_shrink_0()
             .bg(c.surface_sidebar)
@@ -1213,61 +1272,87 @@ impl HexView {
                 h_flex()
                     .h(px(24.))
                     .w_full()
-                    .px(px(6.))
+                    .pl(px(6.))
                     .items_center()
                     .bg(c.surface_toolbar)
-                    .child(div().w(px(62.)).text_xs().text_color(c.text_muted).child("Type"))
+                    .child(div().w(px(58.)).text_xs().text_color(c.text_muted).child("Type"))
                     .child(div().flex_1().min_w_0().text_xs().text_color(c.del_fg).child("Left"))
-                    .child(div().flex_1().min_w_0().text_xs().text_color(c.add_fg).child("Right")),
+                    .child(div().flex_1().min_w_0().text_xs().text_color(c.add_fg).child("Right"))
+                    .child(div().w(px(SLIM_SCROLLBAR_WIDTH_PX)).flex_shrink_0()),
             )
             .child(hairline_h(&c))
             .child(
-                v_flex()
-                    .id("hex-inspector-scroll")
+                h_flex()
                     .flex_1()
-                    .overflow_y_scroll()
-                    .children(rows.into_iter().map(|(label, lv, rv)| {
-                        let differs = lv != rv;
-                        h_flex()
-                            .min_h(px(24.))
-                            .w_full()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .gap(px(4.))
-                            .items_center()
-                            .bg(if differs { c.mod_bg } else { c.surface_sidebar })
-                            .border_b_1()
-                            .border_color(c.border_subtle)
-                            .child(
-                                div()
-                                    .w(px(62.))
-                                    .flex_shrink_0()
-                                    .text_size(px(11.))
-                                    .font_family("Cascadia Code")
-                                    .text_color(c.text_secondary)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.))
-                                    .font_family("Cascadia Code")
-                                    .text_color(if differs { c.del_fg } else { c.text_primary })
-                                    .truncate()
-                                    .child(lv),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.))
-                                    .font_family("Cascadia Code")
-                                    .text_color(if differs { c.add_fg } else { c.text_primary })
-                                    .truncate()
-                                    .child(rv),
-                            )
-                    })),
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("hex-inspector-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inspector_scroll)
+                            .children(rows.into_iter().map(|(label, lv, rv)| {
+                                let differs = lv != rv;
+                                h_flex()
+                                    .min_h(px(24.))
+                                    .w_full()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .bg(if differs { c.mod_bg } else { c.surface_sidebar })
+                                    .border_b_1()
+                                    .border_color(c.border_subtle)
+                                    .child(
+                                        div()
+                                            .w(px(58.))
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .font_family("Cascadia Code")
+                                            .text_color(c.text_secondary)
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(10.5))
+                                            .font_family("Cascadia Code")
+                                            .text_color(if differs {
+                                                c.del_fg
+                                            } else {
+                                                c.text_primary
+                                            })
+                                            .truncate()
+                                            .child(lv),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(10.5))
+                                            .font_family("Cascadia Code")
+                                            .text_color(if differs {
+                                                c.add_fg
+                                            } else {
+                                                c.text_primary
+                                            })
+                                            .truncate()
+                                            .child(rv),
+                                    )
+                            })),
+                    )
+                    .child(render_scroll_handle_bar(
+                        "hex-inspector-scrollbar",
+                        &self.inspector_scroll,
+                        &self.inspector_scrollbar_state,
+                        &c,
+                        cx,
+                    )),
             )
     }
 }
@@ -1277,13 +1362,29 @@ impl Render for HexView {
         let c = self.rt.colors;
         let total_rows = self.session.total_rows().min(usize::MAX as u64) as usize;
         let bpr = self.session.bytes_per_row.as_usize();
+        let max_len = self.session.left.len().max(self.session.right.len());
+
+        let mut scrollbar_segments = segments_from_hex_buckets(&self.overview_buckets);
+        if let Some(hit) = self.last_search_hit {
+            if max_len > 0 {
+                let ratio = (hit as f64 / max_len as f64).clamp(0.0, 1.0) as f32;
+                scrollbar_segments.push(DiffTrackSegment::new(
+                    ratio,
+                    ratio,
+                    DiffTrackKind::Warning,
+                    false,
+                ));
+            }
+        }
+        let cursor_ratio = (max_len > 0)
+            .then(|| (self.cursor_offset as f64 / max_len as f64).clamp(0.0, 1.0) as f32);
 
         let render_col_header = |side_dot: Hsla, ascii_label: &'static str| {
             h_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .px(px(4.))
+                .px(px(3.))
                 .items_center()
                 .overflow_hidden()
                 .children((0..bpr).map(|col| {
@@ -1293,19 +1394,19 @@ impl Render for HexView {
                         px(0.)
                     };
                     div()
-                        .w(px(18.))
+                        .w(px(17.5))
                         .mr(mid_gap)
                         .flex_shrink_0()
                         .text_center()
-                        .text_size(px(11.))
+                        .text_size(px(10.5))
                         .font_family("Cascadia Code")
                         .text_color(c.text_muted)
                         .child(format!("{col:02X}"))
                 }))
                 .child(
                     h_flex()
-                        .ml(px(4.))
-                        .pl(px(5.))
+                        .ml(px(3.))
+                        .pl(px(4.))
                         .flex_1()
                         .min_w_0()
                         .gap(px(4.))
@@ -1351,8 +1452,9 @@ impl Render for HexView {
                 h_flex()
                     .flex_1()
                     .w_full()
+                    .min_h_0()
                     .overflow_hidden()
-                    // Left/Center Virtualized Hex + ASCII Pane
+                    // Left/Center Virtualized Hex + ASCII Pane + Wide Diff-Overview Scrollbar
                     .child(
                         v_flex()
                             .flex_1()
@@ -1367,37 +1469,62 @@ impl Render for HexView {
                                     .items_center()
                                     .child(
                                         div()
-                                            .w(px(68.))
-                                            .px(px(6.))
+                                            .w(px(66.))
+                                            .h_full()
+                                            .px(px(5.))
                                             .flex_shrink_0()
-                                            .text_size(px(11.))
+                                            .flex()
+                                            .items_center()
+                                            .border_r_1()
+                                            .border_color(c.border_default)
+                                            .text_size(px(10.5))
                                             .font_family("Cascadia Code")
                                             .text_color(c.text_muted)
                                             .child("Offset"),
                                     )
-                                    .child(hairline_v(&c))
                                     .child(render_col_header(c.del_gutter, "ASCII (L)"))
                                     .child(hairline_v(&c))
-                                    .child(render_col_header(c.add_gutter, "ASCII (R)")),
+                                    .child(render_col_header(c.add_gutter, "ASCII (R)"))
+                                    .child(diff_scrollbar_header_cap(&c)),
                             )
                             .child(hairline_h(&c))
                             .child(
-                                div().flex_1().w_full().overflow_hidden().child(
-                                    uniform_list(
-                                        "lc-hex-grid",
-                                        total_rows,
-                                        cx.processor(|this, range: Range<usize>, _window, cx| {
-                                            this.render_hex_rows_range(range, cx)
-                                        }),
+                                h_flex()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                            uniform_list(
+                                                "lc-hex-grid",
+                                                total_rows,
+                                                cx.processor(
+                                                    |this, range: Range<usize>, _window, cx| {
+                                                        this.render_hex_rows_range(range, cx)
+                                                    },
+                                                ),
+                                            )
+                                            .track_scroll(&self.scroll_handle)
+                                            .size_full(),
+                                        ),
                                     )
-                                    .track_scroll(&self.scroll_handle)
-                                    .size_full(),
-                                ),
+                                    .child(render_diff_scrollbar(
+                                        "hex-diff-scrollbar",
+                                        &self.scroll_handle,
+                                        &self.scrollbar_state,
+                                        total_rows,
+                                        HEX_ROW_HEIGHT_PX,
+                                        scrollbar_segments,
+                                        cursor_ratio,
+                                        &c,
+                                        cx,
+                                    )),
                             ),
                     )
                     .child(hairline_v(&c))
                     // Right Multi-Endian Data Inspector
-                    .child(self.render_data_inspector()),
+                    .child(self.render_data_inspector(cx)),
             )
     }
 }

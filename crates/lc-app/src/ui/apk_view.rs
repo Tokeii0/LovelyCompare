@@ -40,6 +40,10 @@ use uuid::Uuid;
 
 use crate::state::{FocusedLineDetail, TabKind};
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
+    segments_from_diff_kinds, segments_from_statuses,
+};
 use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -166,9 +170,13 @@ pub struct ApkView {
     selected_smali_row: Option<usize>,
 
     manifest_scroll: UniformListScrollHandle,
+    manifest_scrollbar_state: DiffScrollbarState,
     dex_scroll: UniformListScrollHandle,
+    dex_scrollbar_state: DiffScrollbarState,
     smali_scroll: UniformListScrollHandle,
+    smali_scrollbar_state: DiffScrollbarState,
     files_scroll: UniformListScrollHandle,
+    files_scrollbar_state: DiffScrollbarState,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -291,9 +299,13 @@ impl ApkView {
             right_smali_syntax: Vec::new(),
             selected_smali_row: None,
             manifest_scroll: UniformListScrollHandle::new(),
+            manifest_scrollbar_state: DiffScrollbarState::new(),
             dex_scroll: UniformListScrollHandle::new(),
+            dex_scrollbar_state: DiffScrollbarState::new(),
             smali_scroll: UniformListScrollHandle::new(),
+            smali_scrollbar_state: DiffScrollbarState::new(),
             files_scroll: UniformListScrollHandle::new(),
+            files_scrollbar_state: DiffScrollbarState::new(),
             _subscriptions: vec![sub_left, sub_right, sub_dex_search, sub_file_search],
         };
 
@@ -1839,27 +1851,55 @@ impl ApkView {
                     ),
             )
             .child(hairline_h(&c))
-            // Virtualized side-by-side XML diff pane
-            .child(
-                div()
+            // Virtualized side-by-side XML diff pane + wide diff-overview scrollbar
+            .child({
+                let manifest_segments = self
+                    .manifest_diff_result
+                    .as_ref()
+                    .map(|d| {
+                        segments_from_diff_kinds(
+                            xml_row_count,
+                            d.rows.iter().map(|r| (r.kind, false)),
+                        )
+                    })
+                    .unwrap_or_default();
+                let cursor_ratio = self.selected_manifest_row.and_then(|ix| {
+                    (xml_row_count > 0)
+                        .then(|| ((ix as f32 + 0.5) / xml_row_count as f32).clamp(0.0, 1.0))
+                });
+                h_flex()
                     .flex_1()
                     .w_full()
                     .min_h_0()
+                    .overflow_hidden()
                     .bg(c.surface_editor)
                     .child(
-                        uniform_list(
-                            "apk-manifest-xml-list",
-                            xml_row_count,
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|ix| this.render_manifest_xml_row(ix, cx))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.manifest_scroll),
-                    ),
-            )
+                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                            uniform_list(
+                                "apk-manifest-xml-list",
+                                xml_row_count,
+                                cx.processor(|this, range: Range<usize>, _window, cx| {
+                                    range
+                                        .map(|ix| this.render_manifest_xml_row(ix, cx))
+                                        .collect::<Vec<_>>()
+                                }),
+                            )
+                            .size_full()
+                            .track_scroll(&self.manifest_scroll),
+                        ),
+                    )
+                    .child(render_diff_scrollbar(
+                        "apk-manifest-scrollbar",
+                        &self.manifest_scroll,
+                        &self.manifest_scrollbar_state,
+                        xml_row_count,
+                        MANIFEST_ROW_HEIGHT_PX,
+                        manifest_segments,
+                        cursor_ratio,
+                        &c,
+                        cx,
+                    ))
+            })
     }
 
     fn render_manifest_xml_row(&self, row_ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2195,18 +2235,59 @@ impl ApkView {
                             ))
                             .into_any_element()
                     } else {
-                        uniform_list(
-                            "apk-dex-diff-list",
-                            self.filtered_dex_rows.len(),
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|ix| this.render_dex_row(ix, cx))
-                                    .collect::<Vec<_>>()
+                        let dex_count = self.filtered_dex_rows.len();
+                        let dex_segments = segments_from_statuses(
+                            dex_count,
+                            self.filtered_dex_rows.iter().map(|row| match row {
+                                DexDisplayRow::ClassHeader { kind, .. }
+                                | DexDisplayRow::MemberDelta { kind, .. } => {
+                                    DiffTrackKind::from_diff_kind(*kind)
+                                }
                             }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.dex_scroll)
-                        .into_any_element()
+                        );
+                        let cursor_ratio = self.selected_method_diff_idx.and_then(|sel| {
+                            self.filtered_dex_rows
+                                .iter()
+                                .position(|row| match row {
+                                    DexDisplayRow::ClassHeader {
+                                        method_diff_idx, ..
+                                    }
+                                    | DexDisplayRow::MemberDelta {
+                                        method_diff_idx, ..
+                                    } => *method_diff_idx == Some(sel),
+                                })
+                                .map(|ix| ((ix as f32 + 0.5) / dex_count as f32).clamp(0.0, 1.0))
+                        });
+                        h_flex()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "apk-dex-diff-list",
+                                        dex_count,
+                                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                                            range
+                                                .map(|ix| this.render_dex_row(ix, cx))
+                                                .collect::<Vec<_>>()
+                                        }),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&self.dex_scroll),
+                                ),
+                            )
+                            .child(render_diff_scrollbar(
+                                "apk-dex-scrollbar",
+                                &self.dex_scroll,
+                                &self.dex_scrollbar_state,
+                                dex_count,
+                                DEX_ROW_HEIGHT_PX,
+                                dex_segments,
+                                cursor_ratio,
+                                &c,
+                                cx,
+                            ))
+                            .into_any_element()
                     }),
             )
             // Bottom/Split Smali Disassembly Side-by-Side Diff Panel
@@ -2505,18 +2586,55 @@ impl ApkView {
                                     ))
                                     .into_any_element()
                             } else {
-                                uniform_list(
-                                    "apk-smali-diff-list",
-                                    smali_row_count,
-                                    cx.processor(|this, range: Range<usize>, _window, cx| {
-                                        range
-                                            .map(|ix| this.render_smali_diff_row(ix, cx))
-                                            .collect::<Vec<_>>()
-                                    }),
-                                )
-                                .size_full()
-                                .track_scroll(&self.smali_scroll)
-                                .into_any_element()
+                                let smali_segments = self
+                                    .smali_diff_result
+                                    .as_ref()
+                                    .map(|d| {
+                                        segments_from_diff_kinds(
+                                            smali_row_count,
+                                            d.rows.iter().map(|r| (r.kind, false)),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                let cursor_ratio = self.selected_smali_row.and_then(|ix| {
+                                    (smali_row_count > 0).then(|| {
+                                        ((ix as f32 + 0.5) / smali_row_count as f32).clamp(0.0, 1.0)
+                                    })
+                                });
+                                h_flex()
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                                            uniform_list(
+                                                "apk-smali-diff-list",
+                                                smali_row_count,
+                                                cx.processor(
+                                                    |this, range: Range<usize>, _window, cx| {
+                                                        range
+                                                            .map(|ix| {
+                                                                this.render_smali_diff_row(ix, cx)
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                    },
+                                                ),
+                                            )
+                                            .size_full()
+                                            .track_scroll(&self.smali_scroll),
+                                        ),
+                                    )
+                                    .child(render_diff_scrollbar(
+                                        "apk-smali-scrollbar",
+                                        &self.smali_scroll,
+                                        &self.smali_scrollbar_state,
+                                        smali_row_count,
+                                        SMALI_ROW_HEIGHT_PX,
+                                        smali_segments,
+                                        cursor_ratio,
+                                        &c,
+                                        cx,
+                                    ))
+                                    .into_any_element()
                             }),
                     )
             })
@@ -3129,30 +3247,55 @@ impl ApkView {
                     .child(div().w(px(96.)).flex_shrink_0().child(i18n.pick("左侧 (解压)", "Left Size")))
                     .child(div().w(px(96.)).flex_shrink_0().child(i18n.pick("右侧 (解压)", "Right Size")))
                     .child(div().w(px(78.)).flex_shrink_0().child(i18n.pick("体积变化", "Delta")))
-                    .child(div().w(px(78.)).flex_shrink_0().child(i18n.pick("操作", "Action"))),
+                    .child(div().w(px(78.)).flex_shrink_0().child(i18n.pick("操作", "Action")))
+                    .child(diff_scrollbar_header_cap(&c)),
             )
             .child(hairline_h(&c))
-            // Virtualized archive entries list
-            .child(
-                div()
+            // Virtualized archive entries list + wide diff-overview scrollbar
+            .child({
+                let file_count = self.filtered_file_indices.len();
+                let file_segments = segments_from_statuses(
+                    file_count,
+                    self.filtered_file_indices.iter().map(|&idx| {
+                        self.report
+                            .as_ref()
+                            .and_then(|r| r.entries.get(idx))
+                            .and_then(|e| DiffTrackKind::from_diff_kind(e.status))
+                    }),
+                );
+                h_flex()
                     .flex_1()
                     .w_full()
                     .min_h_0()
+                    .overflow_hidden()
                     .bg(c.surface_editor)
                     .child(
-                        uniform_list(
-                            "apk-entries-list",
-                            self.filtered_file_indices.len(),
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|vis_ix| this.render_file_entry_row(vis_ix, cx))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.files_scroll),
-                    ),
-            )
+                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                            uniform_list(
+                                "apk-entries-list",
+                                file_count,
+                                cx.processor(|this, range: Range<usize>, _window, cx| {
+                                    range
+                                        .map(|vis_ix| this.render_file_entry_row(vis_ix, cx))
+                                        .collect::<Vec<_>>()
+                                }),
+                            )
+                            .size_full()
+                            .track_scroll(&self.files_scroll),
+                        ),
+                    )
+                    .child(render_diff_scrollbar(
+                        "apk-files-scrollbar",
+                        &self.files_scroll,
+                        &self.files_scrollbar_state,
+                        file_count,
+                        FILE_ROW_HEIGHT_PX,
+                        file_segments,
+                        None,
+                        &c,
+                        cx,
+                    ))
+            })
     }
 
     fn render_file_status_pill(

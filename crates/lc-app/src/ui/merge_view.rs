@@ -29,6 +29,10 @@ use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
 
 use crate::theme::DiffThemeColors;
+use crate::ui::diff_scrollbar::{
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
+    render_scroll_handle_diff_bar,
+};
 use crate::ui::file_picker::{pick_file_async, save_file_async};
 use crate::ui::syntax_render::{build_styled_code_line, language_display_name};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -74,6 +78,8 @@ pub struct MergeView {
     pending_output_sync: Option<String>,
     suppress_editor_change: Rc<Cell<bool>>,
     is_sample: bool,
+    top_scroll: ScrollHandle,
+    top_scrollbar_state: DiffScrollbarState,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -198,6 +204,8 @@ impl MergeView {
             pending_output_sync: None,
             suppress_editor_change,
             is_sample,
+            top_scroll: ScrollHandle::new(),
+            top_scrollbar_state: DiffScrollbarState::new(),
             _subscriptions: vec![sub_output, sub_l, sub_b, sub_r],
         };
         view.recompute_syntax();
@@ -1155,6 +1163,7 @@ impl MergeView {
             .child(self.pane_header_cell(b_title, c.text_muted))
             .child(hairline_v(&c))
             .child(self.pane_header_cell(r_title, c.add_gutter))
+            .child(diff_scrollbar_header_cap(&c))
     }
 
     fn pane_header_cell(&self, title: String, dot: Hsla) -> impl IntoElement {
@@ -1184,36 +1193,126 @@ impl MergeView {
             .map(|m| m.regions.clone())
             .unwrap_or_default();
 
-        v_flex()
-            .id("merge-top-3pane-scroll")
+        // Build proportional diff-overview segments across clean auto-merged & conflict regions
+        let region_weights: Vec<usize> = regions
+            .iter()
+            .map(|r| match r {
+                MergeRegion::Clean {
+                    lines,
+                    base_range,
+                    left_range,
+                    right_range,
+                    ..
+                } => left_range
+                    .len()
+                    .max(base_range.len())
+                    .max(right_range.len())
+                    .max(lines.len())
+                    .max(1),
+                MergeRegion::Conflict(conf) => conf
+                    .left_lines
+                    .len()
+                    .max(conf.base_lines.len())
+                    .max(conf.right_lines.len())
+                    .max(1)
+                    + 2, // account for conflict header bar height
+            })
+            .collect();
+        let total_weight: usize = region_weights.iter().sum();
+        let mut segments = Vec::new();
+        let mut cursor_ratio = None;
+        if total_weight > 0 {
+            let total_f = total_weight as f32;
+            let mut acc = 0usize;
+            for (region, &w) in regions.iter().zip(region_weights.iter()) {
+                let start = acc as f32 / total_f;
+                let end = (acc + w) as f32 / total_f;
+                match region {
+                    MergeRegion::Clean { origin, .. } => match origin {
+                        MergeOrigin::Base => {}
+                        MergeOrigin::Left => segments.push(DiffTrackSegment::new(
+                            start,
+                            end,
+                            DiffTrackKind::Modified,
+                            false,
+                        )),
+                        MergeOrigin::Right | MergeOrigin::BothIdentical => segments.push(
+                            DiffTrackSegment::new(start, end, DiffTrackKind::Added, false),
+                        ),
+                    },
+                    MergeRegion::Conflict(conf) => {
+                        if self.active_conflict_id == Some(conf.id) {
+                            cursor_ratio = Some((start + end) * 0.5);
+                        }
+                        if conf.is_resolved() {
+                            segments.push(DiffTrackSegment::new(
+                                start,
+                                end,
+                                DiffTrackKind::Added,
+                                true,
+                            ));
+                        } else {
+                            segments.push(DiffTrackSegment::new(
+                                start,
+                                end,
+                                DiffTrackKind::Conflict,
+                                false,
+                            ));
+                        }
+                    }
+                }
+                acc += w;
+            }
+        }
+
+        h_flex()
             .flex_1()
             .w_full()
             .min_h(px(160.))
-            .overflow_y_scroll()
+            .overflow_hidden()
             .bg(c.surface_editor)
-            .children(regions.into_iter().enumerate().map(|(reg_ix, region)| {
-                match region {
-                    MergeRegion::Clean {
-                        origin,
-                        lines,
-                        base_range,
-                        left_range,
-                        right_range,
-                    } => self
-                        .render_clean_region(
-                            reg_ix,
-                            origin,
-                            &lines,
-                            base_range,
-                            left_range,
-                            right_range,
-                        )
-                        .into_any_element(),
-                    MergeRegion::Conflict(conflict) => self
-                        .render_conflict_region(conflict, cx)
-                        .into_any_element(),
-                }
-            }))
+            .child(
+                v_flex()
+                    .id("merge-top-3pane-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.top_scroll)
+                    .bg(c.surface_editor)
+                    .children(regions.into_iter().enumerate().map(|(reg_ix, region)| {
+                        match region {
+                            MergeRegion::Clean {
+                                origin,
+                                lines,
+                                base_range,
+                                left_range,
+                                right_range,
+                            } => self
+                                .render_clean_region(
+                                    reg_ix,
+                                    origin,
+                                    &lines,
+                                    base_range,
+                                    left_range,
+                                    right_range,
+                                )
+                                .into_any_element(),
+                            MergeRegion::Conflict(conflict) => self
+                                .render_conflict_region(conflict, cx)
+                                .into_any_element(),
+                        }
+                    })),
+            )
+            .child(render_scroll_handle_diff_bar(
+                "merge-top-scrollbar",
+                &self.top_scroll,
+                &self.top_scrollbar_state,
+                segments,
+                cursor_ratio,
+                &c,
+                cx,
+            ))
     }
 
     fn render_clean_region(

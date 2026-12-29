@@ -26,8 +26,8 @@ pub use lc_core::{ComparisonRules, DiffKind, SessionKind};
 
 pub use hex::{
     BytesPerRow, DataInspectorValues, HexByteStatus, HexCompareSession, HexDiffMode, HexDocument,
-    HexResyncChunk, HexRow, HexSearchQuery, HexSide, inspect_bytes, parse_hex_pattern,
-    search_document,
+    HexOverviewBucket, HexOverviewSnapshot, HexResyncChunk, HexRow, HexSearchQuery, HexSide,
+    inspect_bytes, parse_hex_pattern, search_document,
 };
 pub use image_cmp::{
     DiffBoundingBox, ImageCompareOptions, ImageCompareResult, ImageDiffMetrics, ImageDiffMode,
