@@ -47,12 +47,16 @@ use crate::ui::diff_scrollbar::{
 use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+use crate::ui::{
+    BTN_CHIP_H, BTN_SUBTAB_H, LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14,
+    icon_15, icon_16, icon_18, side_diff_badge, side_diff_badge_compact, side_diff_short,
+    status_dot,
+};
 
 const MANIFEST_ROW_HEIGHT_PX: f32 = 22.0;
 const SMALI_ROW_HEIGHT_PX: f32 = 22.0;
-const DEX_ROW_HEIGHT_PX: f32 = 26.0;
-const FILE_ROW_HEIGHT_PX: f32 = 28.0;
+const DEX_ROW_HEIGHT_PX: f32 = 28.0;
+const FILE_ROW_HEIGHT_PX: f32 = 34.0;
 
 const APK_PICK_FILTERS: &[FileFilter] = &[FileFilter::new(
     "Android Package (APK / AAB / XAPK)",
@@ -103,7 +107,6 @@ enum DexDisplayRow {
         method_diff_idx: Option<usize>,
     },
     MemberDelta {
-        prefix: &'static str,
         label: String,
         detail: String,
         kind: DiffKind,
@@ -671,7 +674,7 @@ impl ApkView {
 
         let summary = if i18n.locale() == Locale::ZhCn {
             format!(
-                "{pkg} · 体积 {} · DEX 相似度 {:.1}% · 危险权限 +{} · 文件 +{} -{} ~{}",
+                "{pkg} · 体积 {} · DEX 相似度 {:.1}% · 右增危险权限 +{} · 文件 右增+{} 左独-{} 改~{}",
                 format_signed_bytes(report.size_delta),
                 report.dex_diff.dex_similarity * 100.0,
                 report.manifest_diff.new_dangerous_permissions.len(),
@@ -681,7 +684,7 @@ impl ApkView {
             )
         } else {
             format!(
-                "{pkg} | Size {} | DEX {:.1}% | Dangerous +{} | Entries +{} -{} ~{}",
+                "{pkg} | Size {} | DEX {:.1}% | R+{} Dangerous | Entries R+{} L-{} ~{}",
                 format_signed_bytes(report.size_delta),
                 report.dex_diff.dex_similarity * 100.0,
                 report.manifest_diff.new_dangerous_permissions.len(),
@@ -926,7 +929,7 @@ impl ApkView {
     }
 
     // ========================================================================
-    // Rendering: Top Path Bar + 36px Toolbar
+    // Rendering: Top Path Bar + 40px Sub-Tab Toolbar
     // ========================================================================
 
     fn render_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -935,7 +938,7 @@ impl ApkView {
         let loading = self.is_loading;
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
@@ -960,7 +963,7 @@ impl ApkView {
                     .child(
                         Button::new("apk-browse-left")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -971,7 +974,7 @@ impl ApkView {
             .child(
                 Button::new("apk-swap-sides")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
                     .disabled(loading)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -996,7 +999,7 @@ impl ApkView {
                     .child(
                         Button::new("apk-browse-right")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1007,7 +1010,7 @@ impl ApkView {
             .child(
                 Button::new("apk-analyze-btn")
                     .primary()
-                    .small()
+                    .lc_action()
                     .icon(IconName::Play)
                     .label(i18n.t("apk.compare_now"))
                     .disabled(loading)
@@ -1018,7 +1021,7 @@ impl ApkView {
             .child(
                 Button::new("apk-demo-btn")
                     .secondary()
-                    .small()
+                    .lc_toolbar()
                     .icon(IconName::Smartphone)
                     .label(i18n.pick("加载示例", "Load Demo"))
                     .disabled(loading)
@@ -1031,6 +1034,7 @@ impl ApkView {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let has_report = self.report.is_some();
 
         let repack_alert = self
@@ -1060,7 +1064,7 @@ impl ApkView {
             .unwrap_or(0);
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
@@ -1070,7 +1074,7 @@ impl ApkView {
             .justify_between()
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(self.render_subtab_pill(
                         "apk-tab-overview",
@@ -1090,7 +1094,12 @@ impl ApkView {
                         IconName::FileDiff,
                         i18n.pick("Manifest & 权限", "Manifest & Permissions"),
                         if new_danger_cnt > 0 {
-                            Some((format!("+{new_danger_cnt}").into(), c.danger))
+                            let tag = if locale == Locale::ZhCn {
+                                format!("右+{new_danger_cnt}")
+                            } else {
+                                format!("R+{new_danger_cnt}")
+                            };
+                            Some((tag.into(), c.danger))
                         } else {
                             None
                         },
@@ -1123,31 +1132,37 @@ impl ApkView {
             )
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
+                    .flex_shrink_0()
                     .when(self.is_demo && has_report, |el| {
                         el.child(
                             div()
-                                .px(px(6.))
-                                .py(px(2.))
+                                .h(px(22.))
+                                .px(px(7.))
                                 .rounded(px(4.))
                                 .bg(c.accent_subtle)
-                                .text_xs()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.accent)
-                                .child(i18n.pick("内置二进制示例", "Built-in Binary Demo")),
+                                .whitespace_nowrap()
+                                .child(i18n.pick("内置示例", "Binary Demo")),
                         )
                     })
                     .child(
                         div()
                             .text_xs()
                             .text_color(c.text_muted)
-                            .px(px(4.))
+                            .px(px(2.))
+                            .whitespace_nowrap()
                             .child(i18n.pick("导出:", "Export:")),
                     )
                     .child(
                         Button::new("apk-export-html")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::Download)
                             .label("HTML")
                             .disabled(!has_report)
@@ -1158,7 +1173,7 @@ impl ApkView {
                     .child(
                         Button::new("apk-export-md")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label("MD")
                             .disabled(!has_report)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1168,7 +1183,7 @@ impl ApkView {
                     .child(
                         Button::new("apk-export-json")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label("JSON")
                             .disabled(!has_report)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1196,16 +1211,17 @@ impl ApkView {
 
         h_flex()
             .id(id)
-            .h(px(26.))
+            .h(px(BTN_SUBTAB_H))
             .px(px(10.))
             .gap(px(6.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .bg(bg)
             .border_1()
             .border_color(border)
             .hover(|s| s.bg(c.surface_hover))
             .cursor_pointer()
             .items_center()
+            .flex_shrink_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1213,28 +1229,34 @@ impl ApkView {
                     cx.notify();
                 }),
             )
-            .child(icon_14(icon, ic))
+            .child(icon_15(icon, ic))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.5))
+                    .line_height(relative(1.))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
                     .text_color(fg)
+                    .whitespace_nowrap()
                     .child(label),
             )
             .when_some(badge, |el, (txt, color)| {
                 el.child(
                     div()
+                        .h(px(18.))
                         .px(px(5.))
-                        .py(px(1.))
                         .rounded(px(4.))
                         .bg(color.opacity(0.18))
-                        .text_size(px(10.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .line_height(relative(1.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
+                        .whitespace_nowrap()
                         .child(txt),
                 )
             })
@@ -1305,10 +1327,10 @@ impl ApkView {
                                     h_flex()
                                         .gap(px(8.))
                                         .items_center()
-                                        .child(icon_16(IconName::TriangleAlert, c.danger))
+                                        .child(icon_18(IconName::TriangleAlert, c.danger))
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_size(px(16.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(c.del_fg)
                                                 .child(format!(
@@ -1323,10 +1345,12 @@ impl ApkView {
                                 )
                                 .child(
                                     div()
+                                        .h(px(22.))
                                         .px(px(8.))
-                                        .py(px(2.))
                                         .rounded(px(4.))
                                         .bg(c.danger)
+                                        .flex()
+                                        .items_center()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c.accent_fg)
@@ -1370,7 +1394,7 @@ impl ApkView {
                         i18n.t("apk.size_delta"),
                         format_signed_bytes(report.size_delta),
                         format!(
-                            "{} -> {}",
+                            "L {} -> R {}",
                             format_bytes(report.left.file_size),
                             format_bytes(report.right.file_size)
                         ),
@@ -1395,10 +1419,14 @@ impl ApkView {
                         &c,
                     ))
                     .child(kpi_card(
-                        i18n.pick("新增危险权限", "New Dangerous Perms"),
-                        format!("+{}", report.manifest_diff.new_dangerous_permissions.len()),
+                        i18n.pick("右侧新增危险权限", "New Dangerous Perms (R)"),
+                        if i18n.locale() == Locale::ZhCn {
+                            format!("右增 +{}", report.manifest_diff.new_dangerous_permissions.len())
+                        } else {
+                            format!("R+{}", report.manifest_diff.new_dangerous_permissions.len())
+                        },
                         format!(
-                            "Total: {} -> {}",
+                            "L {} -> R {}",
                             lm.map(|m| m.permissions.len()).unwrap_or(0),
                             rm.map(|m| m.permissions.len()).unwrap_or(0)
                         ),
@@ -1410,10 +1438,14 @@ impl ApkView {
                         &c,
                     ))
                     .child(kpi_card(
-                        i18n.pick("新增导出组件", "New Exported Comp."),
-                        format!("+{}", report.manifest_diff.new_exported_components.len()),
+                        i18n.pick("右侧新增导出组件", "New Exported Comp. (R)"),
+                        if i18n.locale() == Locale::ZhCn {
+                            format!("右增 +{}", report.manifest_diff.new_exported_components.len())
+                        } else {
+                            format!("R+{}", report.manifest_diff.new_exported_components.len())
+                        },
                         format!(
-                            "Total: {} -> {}",
+                            "L {} -> R {}",
                             lm.map(|m| m.components.len()).unwrap_or(0),
                             rm.map(|m| m.components.len()).unwrap_or(0)
                         ),
@@ -1426,18 +1458,26 @@ impl ApkView {
                     ))
                     .child(kpi_card(
                         i18n.pick("文件变更统计", "Archive Entry Diffs"),
-                        format!(
-                            "+{} / -{} / ~{}",
+                        format_side_pair(
                             report.entry_summary.added,
                             report.entry_summary.removed,
-                            report.entry_summary.modified
+                            i18n.locale(),
                         ),
-                        format!(
-                            "{} {} ({} =)",
-                            report.entry_summary.total,
-                            i18n.pick("总条目", "total"),
-                            report.entry_summary.unchanged
-                        ),
+                        if i18n.locale() == Locale::ZhCn {
+                            format!(
+                                "两侧修改 ~{} · 相同 {} (共 {})",
+                                report.entry_summary.modified,
+                                report.entry_summary.unchanged,
+                                report.entry_summary.total,
+                            )
+                        } else {
+                            format!(
+                                "Changed ~{} · Same {} ({} total)",
+                                report.entry_summary.modified,
+                                report.entry_summary.unchanged,
+                                report.entry_summary.total,
+                            )
+                        },
                         c.text_primary,
                         &c,
                     )),
@@ -1459,12 +1499,50 @@ impl ApkView {
                         &c,
                     ))
                     .child(hairline_h(&c))
+                    .child(
+                        h_flex()
+                            .h(px(26.))
+                            .w_full()
+                            .flex_shrink_0()
+                            .px(px(10.))
+                            .gap(px(10.))
+                            .bg(c.surface_gutter)
+                            .border_b_1()
+                            .border_color(c.border_subtle)
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text_muted)
+                            .child(div().w(px(156.)).flex_shrink_0().child(i18n.pick("属性", "Field")))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .w_0()
+                                    .min_w_0()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .child(status_dot(c.del_gutter))
+                                    .child(i18n.pick("左侧 (Baseline)", "Left (Baseline)")),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .w_0()
+                                    .min_w_0()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .child(status_dot(c.add_gutter))
+                                    .child(i18n.pick("右侧 (Target)", "Right (Target)")),
+                            )
+                            .child(div().w(px(124.)).flex_shrink_0().child(i18n.pick("状态", "Status"))),
+                    )
                     .child(meta_compare_row(
                         i18n.t("apk.package_id"),
                         lm.map(|m| m.package.as_str()).unwrap_or("-"),
                         rm.map(|m| m.package.as_str()).unwrap_or("-"),
                         report.manifest_diff.package_changed,
                         false,
+                        i18n.locale(),
                         &c,
                     ))
                     .child(meta_compare_row(
@@ -1474,6 +1552,7 @@ impl ApkView {
                         report.manifest_diff.version_code_changed
                             || report.manifest_diff.version_name_changed,
                         false,
+                        i18n.locale(),
                         &c,
                     ))
                     .child(meta_compare_row(
@@ -1484,6 +1563,7 @@ impl ApkView {
                             || report.manifest_diff.target_sdk_changed
                             || report.manifest_diff.compile_sdk_changed,
                         false,
+                        i18n.locale(),
                         &c,
                     ))
                     .child(meta_compare_row(
@@ -1493,6 +1573,7 @@ impl ApkView {
                         report.manifest_diff.debuggable_changed
                             || report.manifest_diff.allow_backup_changed,
                         rm.and_then(|m| m.debuggable) == Some(true),
+                        i18n.locale(),
                         &c,
                     ))
                     .child(meta_compare_row(
@@ -1501,6 +1582,7 @@ impl ApkView {
                         &report.right.sha256,
                         report.left.sha256 != report.right.sha256,
                         false,
+                        i18n.locale(),
                         &c,
                     ))
                     .child(meta_compare_row(
@@ -1509,6 +1591,7 @@ impl ApkView {
                         &report.right.blake3,
                         report.left.blake3 != report.right.blake3,
                         false,
+                        i18n.locale(),
                         &c,
                     )),
             )
@@ -1705,14 +1788,23 @@ impl ApkView {
                             .child(card_header(
                                 IconName::ShieldCheck,
                                 i18n.t("apk.permissions"),
-                                Some(format!(
-                                    "+{} / -{} / ={} ({} {})",
-                                    mdiff.added_permissions.len(),
-                                    mdiff.removed_permissions.len(),
-                                    mdiff.unchanged_permissions.len(),
-                                    mdiff.new_dangerous_permissions.len(),
-                                    i18n.pick("高危", "dangerous")
-                                )),
+                                Some(if i18n.locale() == Locale::ZhCn {
+                                    format!(
+                                        "右增 +{} / 左独 -{} / 相同 {} ({} 高危)",
+                                        mdiff.added_permissions.len(),
+                                        mdiff.removed_permissions.len(),
+                                        mdiff.unchanged_permissions.len(),
+                                        mdiff.new_dangerous_permissions.len(),
+                                    )
+                                } else {
+                                    format!(
+                                        "R+{} / L-{} / Same {} ({} dangerous)",
+                                        mdiff.added_permissions.len(),
+                                        mdiff.removed_permissions.len(),
+                                        mdiff.unchanged_permissions.len(),
+                                        mdiff.new_dangerous_permissions.len(),
+                                    )
+                                }),
                                 &c,
                             ))
                             .child(hairline_h(&c))
@@ -1755,13 +1847,23 @@ impl ApkView {
                             .child(card_header(
                                 IconName::Layers,
                                 i18n.t("apk.components"),
-                                Some(format!(
-                                    "+{} / -{} / ~{} / ={}",
-                                    mdiff.added_components.len(),
-                                    mdiff.removed_components.len(),
-                                    mdiff.modified_components.len(),
-                                    mdiff.unchanged_component_count
-                                )),
+                                Some(if i18n.locale() == Locale::ZhCn {
+                                    format!(
+                                        "右增 +{} / 左独 -{} / 改 ~{} / 相同 {}",
+                                        mdiff.added_components.len(),
+                                        mdiff.removed_components.len(),
+                                        mdiff.modified_components.len(),
+                                        mdiff.unchanged_component_count
+                                    )
+                                } else {
+                                    format!(
+                                        "R+{} / L-{} / ~{} / Same {}",
+                                        mdiff.added_components.len(),
+                                        mdiff.removed_components.len(),
+                                        mdiff.modified_components.len(),
+                                        mdiff.unchanged_component_count
+                                    )
+                                }),
                                 &c,
                             ))
                             .child(hairline_h(&c))
@@ -1784,6 +1886,7 @@ impl ApkView {
                                                     DiffKind::Added,
                                                     comp.is_effectively_exported(),
                                                     None,
+                                                    i18n.locale(),
                                                     &c,
                                                 )
                                             }))
@@ -1800,6 +1903,7 @@ impl ApkView {
                                                     DiffKind::Modified,
                                                     exp_changed,
                                                     Some(detail),
+                                                    i18n.locale(),
                                                     &c,
                                                 )
                                             }))
@@ -1810,6 +1914,7 @@ impl ApkView {
                                                     DiffKind::Removed,
                                                     false,
                                                     None,
+                                                    i18n.locale(),
                                                     &c,
                                                 )
                                             })),
@@ -1821,21 +1926,22 @@ impl ApkView {
             // Decoded AndroidManifest.xml side-by-side header
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(30.))
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(10.))
                     .bg(c.surface_panel)
                     .items_center()
                     .justify_between()
                     .child(
                         h_flex()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .items_center()
                             .child(icon_14(IconName::Code, c.accent))
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick(
                                         "解码后 AndroidManifest.xml 语法高亮并排对比",
@@ -1844,10 +1950,39 @@ impl ApkView {
                             ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(c.text_muted)
-                            .child(format!("{xml_row_count} lines")),
+                        h_flex()
+                            .gap(px(10.))
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .child(status_dot(c.del_gutter))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(c.text_muted)
+                                            .child(i18n.pick("左侧 (Baseline)", "Left")),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .child(status_dot(c.add_gutter))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(c.text_muted)
+                                            .child(i18n.pick("右侧 (Target)", "Right")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_muted)
+                                    .child(format!("{xml_row_count} lines")),
+                            ),
                     ),
             )
             .child(hairline_h(&c))
@@ -2096,31 +2231,31 @@ impl ApkView {
                     .items_stretch()
                     .child(kpi_card(
                         i18n.pick("DEX 文件数", "DEX Files"),
-                        format!("{} -> {}", d.left_dex_count, d.right_dex_count),
-                        format!("Strings: {} -> {}", d.left_string_count, d.right_string_count),
+                        format!("L {} -> R {}", d.left_dex_count, d.right_dex_count),
+                        format!("Strings: L {} -> R {}", d.left_string_count, d.right_string_count),
                         c.text_primary,
                         &c,
                     ))
                     .child(kpi_card(
                         i18n.pick("类总数", "Total Classes"),
-                        format!("{} -> {}", d.left_class_count, d.right_class_count),
-                        format!(
-                            "+{} / -{} / ~{}",
+                        format!("L {} -> R {}", d.left_class_count, d.right_class_count),
+                        format_side_counts_compact(
                             d.added_classes.len(),
                             d.removed_classes.len(),
-                            d.modified_classes.len()
+                            d.modified_classes.len(),
+                            i18n.locale(),
                         ),
                         c.text_primary,
                         &c,
                     ))
                     .child(kpi_card(
                         i18n.pick("方法总数", "Total Methods"),
-                        format!("{} -> {}", d.left_method_count, d.right_method_count),
-                        format!(
-                            "+{} / -{} / ~{}",
+                        format!("L {} -> R {}", d.left_method_count, d.right_method_count),
+                        format_side_counts_compact(
                             d.added_methods_total,
                             d.removed_methods_total,
-                            d.modified_methods_total
+                            d.modified_methods_total,
+                            i18n.locale(),
                         ),
                         c.text_primary,
                         &c,
@@ -2151,7 +2286,7 @@ impl ApkView {
             // Filter & Search bar
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(px(38.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
@@ -2162,36 +2297,42 @@ impl ApkView {
                         "apk-dex-f-all",
                         DexStatusFilter::All,
                         i18n.pick("全部", "All"),
+                        None,
                         cx,
                     ))
                     .child(self.render_dex_filter_pill(
                         "apk-dex-f-diff",
                         DexStatusFilter::DiffsOnly,
-                        i18n.pick("仅差异", "Diffs"),
+                        i18n.pick("仅差异", "Diffs Only"),
+                        None,
                         cx,
                     ))
                     .child(self.render_dex_filter_pill(
                         "apk-dex-f-same",
                         DexStatusFilter::SameOnly,
-                        i18n.pick("仅相同", "Same"),
+                        side_diff_short(SideDiffStatus::Same, i18n.locale()),
+                        None,
                         cx,
                     ))
                     .child(self.render_dex_filter_pill(
                         "apk-dex-f-add",
                         DexStatusFilter::Added,
-                        i18n.pick("新增", "Added"),
+                        side_diff_short(SideDiffStatus::RightOnly, i18n.locale()),
+                        Some(c.add_gutter),
                         cx,
                     ))
                     .child(self.render_dex_filter_pill(
                         "apk-dex-f-del",
                         DexStatusFilter::Removed,
-                        i18n.pick("删除", "Removed"),
+                        side_diff_short(SideDiffStatus::LeftOnly, i18n.locale()),
+                        Some(c.del_gutter),
                         cx,
                     ))
                     .child(self.render_dex_filter_pill(
                         "apk-dex-f-mod",
                         DexStatusFilter::Modified,
-                        i18n.pick("修改", "Modified"),
+                        side_diff_short(SideDiffStatus::Modified, i18n.locale()),
+                        Some(c.mod_gutter),
                         cx,
                     ))
                     .child(
@@ -2338,7 +2479,7 @@ impl ApkView {
             // Header bar: class + method signature, status badge, insns delta, Collapse/Expand toggle
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(36.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
@@ -2365,20 +2506,11 @@ impl ApkView {
                                     )),
                             )
                             .when_some(selected_method, |hdr, m| {
-                                let (badge_bg, badge_fg, badge_tag) =
-                                    kind_badge_colors(m.status, &c);
-                                hdr.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .bg(badge_bg)
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(badge_fg)
-                                        .child(badge_tag),
-                                )
+                                hdr.child(side_diff_badge_compact(
+                                    diff_kind_to_side_status(m.status),
+                                    i18n.locale(),
+                                    &c,
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
@@ -2399,12 +2531,14 @@ impl ApkView {
                             .when_some(selected_method, |rhs, m| {
                                 rhs.child(
                                     div()
+                                        .h(px(22.))
                                         .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
+                                        .rounded(px(4.))
                                         .bg(c.surface_panel)
                                         .border_1()
                                         .border_color(c.border_subtle)
+                                        .flex()
+                                        .items_center()
                                         .text_size(px(11.))
                                         .text_color(c.text_secondary)
                                         .child(format_insns_delta(
@@ -2422,7 +2556,7 @@ impl ApkView {
                             .child(
                                 Button::new("apk-smali-toggle")
                                     .ghost()
-                                    .xsmall()
+                                    .lc_chip()
                                     .icon(if expanded {
                                         IconName::ChevronDown
                                     } else {
@@ -2444,7 +2578,7 @@ impl ApkView {
             .when(expanded && class_sibling_indices.len() > 1, |el| {
                 el.child(hairline_h(&c)).child(
                     h_flex()
-                        .h(px(26.))
+                        .h(px(34.))
                         .w_full()
                         .flex_shrink_0()
                         .px(px(10.))
@@ -2455,7 +2589,7 @@ impl ApkView {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.))
+                                .text_xs()
                                 .text_color(c.text_muted)
                                 .child(i18n.pick("类内方法:", "Class methods:")),
                         )
@@ -2469,13 +2603,13 @@ impl ApkView {
                                 .get(m_idx)
                                 .map(|m| m.status)
                                 .unwrap_or(DiffKind::Unchanged);
-                            let (_, status_fg, _) = kind_badge_colors(status, &c);
+                            let (_, status_fg) = kind_row_colors(status, &c);
                             h_flex()
                                 .id(("apk-smali-method-pill", m_idx))
-                                .h(px(20.))
-                                .px(px(6.))
-                                .gap(px(4.))
-                                .rounded(px(3.))
+                                .h(px(BTN_CHIP_H))
+                                .px(px(9.))
+                                .gap(px(5.))
+                                .rounded(px(5.))
                                 .bg(if is_active {
                                     c.accent_subtle
                                 } else {
@@ -2487,7 +2621,9 @@ impl ApkView {
                                 } else {
                                     c.border_default
                                 })
+                                .hover(|s| s.bg(c.surface_hover))
                                 .items_center()
+                                .flex_shrink_0()
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2498,12 +2634,14 @@ impl ApkView {
                                 .child(status_dot(status_fg))
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_xs()
+                                        .line_height(relative(1.))
                                         .text_color(if is_active {
                                             c.accent
                                         } else {
                                             c.text_secondary
                                         })
+                                        .whitespace_nowrap()
                                         .child(label.to_string()),
                                 )
                         })),
@@ -2811,23 +2949,23 @@ impl ApkView {
         id: &'static str,
         filter: DexStatusFilter,
         label: &'static str,
+        dot: Option<Hsla>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = self.rt.colors;
         let active = self.dex_filter == filter;
-        div()
+        h_flex()
             .id(id)
-            .h(px(24.))
-            .px(px(8.))
+            .h(px(BTN_CHIP_H))
+            .px(px(9.))
+            .gap(px(5.))
             .flex_shrink_0()
-            .rounded(px(4.))
-            .flex()
+            .rounded(px(5.))
             .items_center()
             .bg(if active { c.accent_subtle } else { c.surface_editor })
             .border_1()
             .border_color(if active { c.accent } else { c.border_default })
-            .text_xs()
-            .text_color(if active { c.accent } else { c.text_secondary })
+            .hover(|s| s.bg(c.surface_hover))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -2837,11 +2975,25 @@ impl ApkView {
                     cx.notify();
                 }),
             )
-            .child(label)
+            .when_some(dot, |el, dot_color| el.child(status_dot(dot_color)))
+            .child(
+                div()
+                    .text_xs()
+                    .line_height(relative(1.))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { c.accent } else { c.text_secondary })
+                    .whitespace_nowrap()
+                    .child(label),
+            )
     }
 
     fn render_dex_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let c = self.rt.colors;
+        let locale = self.rt.i18n().locale();
         let Some(row) = self.filtered_dex_rows.get(ix) else {
             return div().h(px(DEX_ROW_HEIGHT_PX)).into_any_element();
         };
@@ -2853,7 +3005,7 @@ impl ApkView {
                 summary,
                 method_diff_idx,
             } => {
-                let (bg, fg, tag) = kind_badge_colors(*kind, &c);
+                let (bg, fg) = kind_row_colors(*kind, &c);
                 let target_idx = *method_diff_idx;
                 let is_selected = target_idx.is_some() && self.selected_method_diff_idx == target_idx;
                 h_flex()
@@ -2879,12 +3031,13 @@ impl ApkView {
                     })
                     .child(
                         div()
-                            .w(px(54.))
+                            .w(px(124.))
                             .flex_shrink_0()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(tag),
+                            .child(side_diff_badge(
+                                diff_kind_to_side_status(*kind),
+                                locale,
+                                &c,
+                            )),
                     )
                     .child(icon_14(IconName::Code, fg))
                     .child(
@@ -2907,20 +3060,18 @@ impl ApkView {
                     .into_any_element()
             }
             DexDisplayRow::MemberDelta {
-                prefix,
                 label,
                 detail,
                 kind,
                 method_diff_idx,
             } => {
-                let (_, fg, _) = kind_badge_colors(*kind, &c);
                 let target_idx = *method_diff_idx;
                 let is_selected = target_idx.is_some() && self.selected_method_diff_idx == target_idx;
                 h_flex()
                     .id(("apk-dex-member-row", ix))
                     .h(px(DEX_ROW_HEIGHT_PX))
                     .w_full()
-                    .pl(px(40.))
+                    .pl(px(30.))
                     .pr(px(12.))
                     .gap(px(8.))
                     .items_center()
@@ -2944,12 +3095,13 @@ impl ApkView {
                     })
                     .child(
                         div()
-                            .w(px(16.))
+                            .w(px(108.))
                             .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(*prefix),
+                            .child(side_diff_badge_compact(
+                                diff_kind_to_side_status(*kind),
+                                locale,
+                                &c,
+                            )),
                     )
                     .child(
                         div()
@@ -2973,15 +3125,17 @@ impl ApkView {
                         el.child(
                             div()
                                 .flex_shrink_0()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(3.))
+                                .h(px(18.))
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
                                 .bg(if is_selected {
                                     c.accent_subtle
                                 } else {
                                     c.surface_panel
                                 })
-                                .text_size(px(10.))
+                                .text_size(px(10.5))
                                 .text_color(if is_selected {
                                     c.accent
                                 } else {
@@ -3041,10 +3195,10 @@ impl ApkView {
                                 h_flex()
                                     .gap(px(6.))
                                     .items_center()
-                                    .child(icon_14(IconName::Binary, c.accent))
+                                    .child(icon_16(IconName::Binary, c.accent))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c.text_primary)
                                             .child(i18n.t("apk.abi_breakdown")),
@@ -3061,7 +3215,7 @@ impl ApkView {
                                     .flex_wrap()
                                     .gap(px(6.))
                                     .children(nld.abi_summaries.iter().map(|abi| {
-                                        let (bg, fg, tag) = kind_badge_colors(abi.status, &c);
+                                        let (bg, fg) = kind_row_colors(abi.status, &c);
                                         let arch_hint = nld
                                             .entries
                                             .iter()
@@ -3072,7 +3226,7 @@ impl ApkView {
                                             .px(px(8.))
                                             .py(px(4.))
                                             .gap(px(6.))
-                                            .rounded(px(4.))
+                                            .rounded(px(5.))
                                             .bg(bg)
                                             .border_1()
                                             .border_color(c.border_default)
@@ -3084,12 +3238,17 @@ impl ApkView {
                                                     .text_color(c.text_primary)
                                                     .child(abi.abi.clone()),
                                             )
+                                            .child(side_diff_badge_compact(
+                                                diff_kind_to_side_status(abi.status),
+                                                i18n.locale(),
+                                                &c,
+                                            ))
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(fg)
                                                     .child(format!(
-                                                        "{tag} {}->{} ({})",
+                                                        "L {}->R {} ({})",
                                                         abi.left_lib_count,
                                                         abi.right_lib_count,
                                                         format_signed_bytes(abi.uncompressed_delta)
@@ -3098,7 +3257,7 @@ impl ApkView {
                                             .when(!arch_hint.is_empty(), |el| {
                                                 el.child(
                                                     div()
-                                                        .text_size(px(10.))
+                                                        .text_size(px(10.5))
                                                         .text_color(c.text_muted)
                                                         .child(arch_hint.to_string()),
                                                 )
@@ -3121,10 +3280,10 @@ impl ApkView {
                                 h_flex()
                                     .gap(px(6.))
                                     .items_center()
-                                    .child(icon_14(IconName::FileArchive, c.accent))
+                                    .child(icon_16(IconName::FileArchive, c.accent))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c.text_primary)
                                             .child("resources.arsc"),
@@ -3162,8 +3321,9 @@ impl ApkView {
             // Category + Status + Search filter bar
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(px(38.))
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(10.))
                     .gap(px(5.))
                     .bg(c.surface_panel)
@@ -3172,36 +3332,42 @@ impl ApkView {
                         "apk-fs-all",
                         FileStatusFilter::All,
                         i18n.pick("全部", "All"),
+                        None,
                         cx,
                     ))
                     .child(self.render_file_status_pill(
                         "apk-fs-diff",
                         FileStatusFilter::DiffsOnly,
                         i18n.pick("仅差异", "Diffs"),
+                        None,
                         cx,
                     ))
                     .child(self.render_file_status_pill(
                         "apk-fs-same",
                         FileStatusFilter::SameOnly,
-                        i18n.pick("仅相同", "Same"),
+                        side_diff_short(SideDiffStatus::Same, i18n.locale()),
+                        None,
                         cx,
                     ))
                     .child(self.render_file_status_pill(
                         "apk-fs-add",
                         FileStatusFilter::Added,
-                        "+",
+                        side_diff_short(SideDiffStatus::RightOnly, i18n.locale()),
+                        Some(c.add_gutter),
                         cx,
                     ))
                     .child(self.render_file_status_pill(
                         "apk-fs-del",
                         FileStatusFilter::Removed,
-                        "-",
+                        side_diff_short(SideDiffStatus::LeftOnly, i18n.locale()),
+                        Some(c.del_gutter),
                         cx,
                     ))
                     .child(self.render_file_status_pill(
                         "apk-fs-mod",
                         FileStatusFilter::Modified,
-                        "~",
+                        side_diff_short(SideDiffStatus::Modified, i18n.locale()),
+                        Some(c.mod_gutter),
                         cx,
                     ))
                     .child(hairline_v(&c))
@@ -3213,9 +3379,9 @@ impl ApkView {
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w(px(120.))
-                            .max_w(px(260.))
-                            .gap(px(4.))
+                            .min_w(px(110.))
+                            .max_w(px(240.))
+                            .gap(px(5.))
                             .items_center()
                             .child(icon_14(IconName::Search, c.text_muted))
                             .child(div().flex_1().min_w_0().child(Input::new(&self.file_search_input).small().cleanable(true))),
@@ -3233,21 +3399,23 @@ impl ApkView {
             // Table header row
             .child(
                 h_flex()
-                    .h(px(24.))
+                    .h(px(28.))
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(10.))
                     .gap(px(8.))
                     .bg(c.surface_gutter)
                     .items_center()
-                    .text_size(px(11.))
+                    .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c.text_muted)
                     .child(div().flex_1().min_w_0().child(i18n.pick("归档路径", "Archive Path")))
+                    .child(div().w(px(124.)).flex_shrink_0().child(i18n.pick("状态", "Status")))
                     .child(div().w(px(84.)).flex_shrink_0().child(i18n.pick("分类", "Category")))
-                    .child(div().w(px(96.)).flex_shrink_0().child(i18n.pick("左侧 (解压)", "Left Size")))
-                    .child(div().w(px(96.)).flex_shrink_0().child(i18n.pick("右侧 (解压)", "Right Size")))
+                    .child(div().w(px(90.)).flex_shrink_0().child(i18n.pick("左侧 (解压)", "Left Size")))
+                    .child(div().w(px(90.)).flex_shrink_0().child(i18n.pick("右侧 (解压)", "Right Size")))
                     .child(div().w(px(78.)).flex_shrink_0().child(i18n.pick("体积变化", "Delta")))
-                    .child(div().w(px(78.)).flex_shrink_0().child(i18n.pick("操作", "Action")))
+                    .child(div().w(px(88.)).flex_shrink_0().child(i18n.pick("操作", "Action")))
                     .child(diff_scrollbar_header_cap(&c)),
             )
             .child(hairline_h(&c))
@@ -3303,23 +3471,23 @@ impl ApkView {
         id: &'static str,
         filter: FileStatusFilter,
         label: &'static str,
+        dot: Option<Hsla>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = self.rt.colors;
         let active = self.file_status_filter == filter;
-        div()
+        h_flex()
             .id(id)
-            .h(px(22.))
-            .px(px(7.))
+            .h(px(BTN_CHIP_H))
+            .px(px(9.))
+            .gap(px(5.))
             .flex_shrink_0()
-            .rounded(px(4.))
-            .flex()
+            .rounded(px(5.))
             .items_center()
             .bg(if active { c.accent_subtle } else { c.surface_editor })
             .border_1()
             .border_color(if active { c.accent } else { c.border_default })
-            .text_xs()
-            .text_color(if active { c.accent } else { c.text_secondary })
+            .hover(|s| s.bg(c.surface_hover))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -3329,7 +3497,20 @@ impl ApkView {
                     cx.notify();
                 }),
             )
-            .child(label)
+            .when_some(dot, |el, dot_color| el.child(status_dot(dot_color)))
+            .child(
+                div()
+                    .text_xs()
+                    .line_height(relative(1.))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { c.accent } else { c.text_secondary })
+                    .whitespace_nowrap()
+                    .child(label),
+            )
     }
 
     fn render_cat_pill(
@@ -3341,19 +3522,17 @@ impl ApkView {
     ) -> impl IntoElement {
         let c = self.rt.colors;
         let active = self.file_category_filter == cat;
-        div()
+        h_flex()
             .id(id)
-            .h(px(22.))
-            .px(px(7.))
+            .h(px(BTN_CHIP_H))
+            .px(px(9.))
             .flex_shrink_0()
-            .rounded(px(4.))
-            .flex()
+            .rounded(px(5.))
             .items_center()
             .bg(if active { c.accent_subtle } else { c.surface_editor })
             .border_1()
             .border_color(if active { c.accent } else { c.border_default })
-            .text_xs()
-            .text_color(if active { c.accent } else { c.text_secondary })
+            .hover(|s| s.bg(c.surface_hover))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -3363,7 +3542,19 @@ impl ApkView {
                     cx.notify();
                 }),
             )
-            .child(label)
+            .child(
+                div()
+                    .text_xs()
+                    .line_height(relative(1.))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { c.accent } else { c.text_secondary })
+                    .whitespace_nowrap()
+                    .child(label),
+            )
     }
 
     fn render_file_entry_row(&self, vis_ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -3376,7 +3567,7 @@ impl ApkView {
             return div().h(px(FILE_ROW_HEIGHT_PX)).into_any_element();
         };
 
-        let (row_bg, status_fg, _) = kind_badge_colors(entry.status, &c);
+        let (row_bg, status_fg) = kind_row_colors(entry.status, &c);
         let left_sz = entry
             .left_uncompressed
             .map(format_bytes)
@@ -3440,6 +3631,16 @@ impl ApkView {
             )
             .child(
                 div()
+                    .w(px(124.))
+                    .flex_shrink_0()
+                    .child(side_diff_badge(
+                        diff_kind_to_side_status(entry.status),
+                        i18n.locale(),
+                        &c,
+                    )),
+            )
+            .child(
+                div()
                     .w(px(84.))
                     .flex_shrink_0()
                     .text_size(px(11.))
@@ -3449,7 +3650,7 @@ impl ApkView {
             )
             .child(
                 div()
-                    .w(px(96.))
+                    .w(px(90.))
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(c.text_secondary)
@@ -3457,7 +3658,7 @@ impl ApkView {
             )
             .child(
                 div()
-                    .w(px(96.))
+                    .w(px(90.))
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(c.text_secondary)
@@ -3474,12 +3675,12 @@ impl ApkView {
             )
             .child(
                 div()
-                    .w(px(78.))
+                    .w(px(88.))
                     .flex_shrink_0()
                     .child(
                         Button::new(("apk-open-entry", vis_ix))
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .label(i18n.pick("打开对比", "Compare"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_inner_entry_compare(entry_idx, cx);
@@ -3525,7 +3726,7 @@ impl Render for ApkView {
                 .child(
                     div()
                         .max_w(px(560.))
-                        .text_xs()
+                        .text_sm()
                         .text_color(c.del_fg)
                         .child(err.clone()),
                 )
@@ -3755,9 +3956,9 @@ fn flatten_dex_rows(
                     .filter(|m| m.class_name == *cls)
                     .count();
                 let summary = if class_method_count > 0 {
-                    format!("New class ({class_method_count} methods)")
+                    format!("Right-only class ({class_method_count} methods)")
                 } else {
-                    "New class".to_string()
+                    "Right-only class".to_string()
                 };
                 let target_idx = if !class_hit {
                     matching_method_idx
@@ -3820,7 +4021,7 @@ fn flatten_dex_rows(
                 class_name: mc.class_name.clone(),
                 kind: DiffKind::Modified,
                 summary: format!(
-                    "+{} / -{} / ~{} methods",
+                    "R+{} / L-{} / ~{} methods",
                     mc.added_methods.len(),
                     mc.removed_methods.len(),
                     mc.modified_methods.len()
@@ -3830,9 +4031,8 @@ fn flatten_dex_rows(
 
             for m in matching_added {
                 rows.push(DexDisplayRow::MemberDelta {
-                    prefix: "+",
                     label: m.clone(),
-                    detail: "added method".to_string(),
+                    detail: "right-only method (+R)".to_string(),
                     kind: DiffKind::Added,
                     method_diff_idx: find_method_diff_index(dex_diff, &mc.class_name, m),
                 });
@@ -3840,19 +4040,18 @@ fn flatten_dex_rows(
             for m in matching_mod {
                 let tag = if m.opcode_changed {
                     format!(
-                        "opcode changed (insns {} -> {})",
+                        "opcode changed (insns L {} -> R {})",
                         m.left_insns_size, m.right_insns_size
                     )
                 } else if m.bytecode_changed {
                     format!(
-                        "operands changed (insns {} -> {})",
+                        "operands changed (insns L {} -> R {})",
                         m.left_insns_size, m.right_insns_size
                     )
                 } else {
                     "access flags changed".to_string()
                 };
                 rows.push(DexDisplayRow::MemberDelta {
-                    prefix: "~",
                     label: m.method_key.clone(),
                     detail: tag,
                     kind: DiffKind::Modified,
@@ -3865,27 +4064,24 @@ fn flatten_dex_rows(
             }
             for m in matching_removed {
                 rows.push(DexDisplayRow::MemberDelta {
-                    prefix: "-",
                     label: m.clone(),
-                    detail: "removed method".to_string(),
+                    detail: "left-only method (-R)".to_string(),
                     kind: DiffKind::Removed,
                     method_diff_idx: find_method_diff_index(dex_diff, &mc.class_name, m),
                 });
             }
             for f in matching_f_add {
                 rows.push(DexDisplayRow::MemberDelta {
-                    prefix: "+",
                     label: format!("field {f}"),
-                    detail: "added field".to_string(),
+                    detail: "right-only field (+R)".to_string(),
                     kind: DiffKind::Added,
                     method_diff_idx: None,
                 });
             }
             for f in matching_f_del {
                 rows.push(DexDisplayRow::MemberDelta {
-                    prefix: "-",
                     label: format!("field {f}"),
-                    detail: "removed field".to_string(),
+                    detail: "left-only field (-R)".to_string(),
                     kind: DiffKind::Removed,
                     method_diff_idx: None,
                 });
@@ -3910,9 +4106,9 @@ fn flatten_dex_rows(
                     .filter(|m| m.class_name == *cls)
                     .count();
                 let summary = if class_method_count > 0 {
-                    format!("Removed class ({class_method_count} methods)")
+                    format!("Left-only class ({class_method_count} methods)")
                 } else {
-                    "Removed class".to_string()
+                    "Left-only class".to_string()
                 };
                 let target_idx = if !class_hit {
                     matching_method_idx
@@ -3935,7 +4131,7 @@ fn flatten_dex_rows(
                 rows.push(DexDisplayRow::ClassHeader {
                     class_name: cls.clone(),
                     kind: DiffKind::Unchanged,
-                    summary: "Unchanged class".to_string(),
+                    summary: "Same (L=R)".to_string(),
                     method_diff_idx: None,
                 });
             }
@@ -4056,10 +4252,11 @@ fn card_header(
     c: &DiffThemeColors,
 ) -> impl IntoElement {
     h_flex()
-        .h(px(30.))
+        .h(px(34.))
         .w_full()
         .flex_shrink_0()
         .px(px(10.))
+        .gap(px(8.))
         .bg(c.surface_toolbar)
         .items_center()
         .justify_between()
@@ -4067,17 +4264,26 @@ fn card_header(
             h_flex()
                 .gap(px(6.))
                 .items_center()
-                .child(icon_14(icon, c.accent))
+                .min_w_0()
+                .child(icon_16(icon, c.accent))
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.text_primary)
+                        .truncate()
                         .child(title.to_string()),
                 ),
         )
         .when_some(trailing, |el, txt| {
-            el.child(div().text_xs().text_color(c.text_muted).child(txt))
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(c.text_muted)
+                    .whitespace_nowrap()
+                    .child(txt),
+            )
         })
 }
 
@@ -4087,6 +4293,7 @@ fn meta_compare_row(
     right: &str,
     changed: bool,
     danger_flag: bool,
+    locale: Locale,
     c: &DiffThemeColors,
 ) -> impl IntoElement {
     let row_bg = if danger_flag {
@@ -4102,6 +4309,11 @@ fn meta_compare_row(
         c.mod_fg
     } else {
         c.text_primary
+    };
+    let status = if changed {
+        SideDiffStatus::Modified
+    } else {
+        SideDiffStatus::Same
     };
 
     h_flex()
@@ -4147,6 +4359,12 @@ fn meta_compare_row(
                 .text_color(right_fg)
                 .child(right.to_string()),
         )
+        .child(
+            div()
+                .w(px(124.))
+                .flex_shrink_0()
+                .child(side_diff_badge(status, locale, c)),
+        )
 }
 
 fn render_signature_card(
@@ -4168,7 +4386,7 @@ fn render_signature_card(
         .overflow_hidden()
         .child(
             h_flex()
-                .h(px(30.))
+                .h(px(34.))
                 .w_full()
                 .px(px(10.))
                 .gap(px(6.))
@@ -4179,18 +4397,21 @@ fn render_signature_card(
                     h_flex()
                         .gap(px(6.))
                         .items_center()
+                        .min_w_0()
                         .child(status_dot(side_dot))
-                        .child(icon_14(IconName::KeyRound, c.accent))
+                        .child(icon_16(IconName::KeyRound, c.accent))
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c.text_primary)
+                                .truncate()
                                 .child(heading.to_string()),
                         ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(c.text_muted)
                         .truncate()
@@ -4232,13 +4453,16 @@ fn render_signature_card(
 
 fn scheme_pill(label: &'static str, active: bool, c: &DiffThemeColors) -> impl IntoElement {
     div()
+        .h(px(22.))
         .px(px(7.))
-        .py(px(2.))
         .rounded(px(4.))
+        .flex()
+        .items_center()
         .bg(if active { c.accent_subtle } else { c.surface_editor })
         .border_1()
         .border_color(if active { c.accent } else { c.border_default })
         .text_size(px(11.))
+        .line_height(relative(1.))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -4294,13 +4518,13 @@ fn permission_diff_row(
     locale: Locale,
     c: &DiffThemeColors,
 ) -> impl IntoElement {
-    let (bg, fg, tag) = kind_badge_colors(kind, c);
+    let (bg, _) = kind_row_colors(kind, c);
     h_flex()
         .w_full()
         .flex_shrink_0()
         .px(px(6.))
-        .py(px(3.))
-        .gap(px(6.))
+        .py(px(4.))
+        .gap(px(8.))
         .rounded(px(4.))
         .bg(if kind == DiffKind::Unchanged {
             c.surface_editor
@@ -4310,12 +4534,9 @@ fn permission_diff_row(
         .items_center()
         .child(
             div()
-                .w(px(44.))
+                .w(px(124.))
                 .flex_shrink_0()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .child(tag),
+                .child(side_diff_badge(diff_kind_to_side_status(kind), locale, c)),
         )
         .child(
             div()
@@ -4329,13 +4550,17 @@ fn permission_diff_row(
         .when(dangerous, |el| {
             el.child(
                 div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(3.))
+                    .h(px(20.))
+                    .px(px(6.))
+                    .rounded(px(4.))
                     .bg(c.del_bg)
                     .border_1()
                     .border_color(c.danger)
-                    .text_size(px(10.))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .line_height(relative(1.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.del_fg)
                     .child(if locale == Locale::ZhCn {
@@ -4353,34 +4578,40 @@ fn component_diff_row(
     diff_kind: DiffKind,
     exported_alert: bool,
     detail: Option<String>,
+    locale: Locale,
     c: &DiffThemeColors,
 ) -> impl IntoElement {
-    let (bg, fg, tag) = kind_badge_colors(diff_kind, c);
+    let (bg, _) = kind_row_colors(diff_kind, c);
     h_flex()
         .w_full()
         .flex_shrink_0()
         .px(px(6.))
-        .py(px(3.))
-        .gap(px(6.))
+        .py(px(4.))
+        .gap(px(8.))
         .rounded(px(4.))
         .bg(bg)
         .items_center()
         .child(
             div()
-                .w(px(44.))
+                .w(px(124.))
                 .flex_shrink_0()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .child(tag),
+                .child(side_diff_badge(
+                    diff_kind_to_side_status(diff_kind),
+                    locale,
+                    c,
+                )),
         )
         .child(
             div()
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(3.))
+                .h(px(20.))
+                .px(px(6.))
+                .rounded(px(4.))
                 .bg(c.surface_editor)
-                .text_size(px(10.))
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .line_height(relative(1.))
                 .text_color(c.text_secondary)
                 .child(comp_kind.to_string()),
         )
@@ -4396,7 +4627,8 @@ fn component_diff_row(
         .when_some(detail, |el, txt| {
             el.child(
                 div()
-                    .text_size(px(10.))
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
                     .text_color(c.text_muted)
                     .child(txt),
             )
@@ -4404,13 +4636,17 @@ fn component_diff_row(
         .when(exported_alert, |el| {
             el.child(
                 div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(3.))
+                    .h(px(20.))
+                    .px(px(6.))
+                    .rounded(px(4.))
                     .bg(c.mod_bg)
                     .border_1()
                     .border_color(c.warning)
-                    .text_size(px(10.))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .line_height(relative(1.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.mod_fg)
                     .child("exported=true"),
@@ -4469,12 +4705,44 @@ fn manifest_side_colors(
     (bg, gutter)
 }
 
-fn kind_badge_colors(kind: DiffKind, c: &DiffThemeColors) -> (Hsla, Hsla, &'static str) {
+fn diff_kind_to_side_status(kind: DiffKind) -> SideDiffStatus {
     match kind {
-        DiffKind::Added => (c.add_bg, c.add_fg, "+ ADD"),
-        DiffKind::Removed => (c.del_bg, c.del_fg, "- DEL"),
-        DiffKind::Modified => (c.mod_bg, c.mod_fg, "~ MOD"),
-        _ => (c.surface_panel, c.text_muted, "= EQ"),
+        DiffKind::Added => SideDiffStatus::RightOnly,
+        DiffKind::Removed => SideDiffStatus::LeftOnly,
+        DiffKind::Modified => SideDiffStatus::Modified,
+        DiffKind::Moved => SideDiffStatus::Moved,
+        DiffKind::Conflict => SideDiffStatus::Conflict,
+        DiffKind::Unchanged => SideDiffStatus::Same,
+    }
+}
+
+fn kind_row_colors(kind: DiffKind, c: &DiffThemeColors) -> (Hsla, Hsla) {
+    match kind {
+        DiffKind::Added => (c.add_bg, c.add_fg),
+        DiffKind::Removed => (c.del_bg, c.del_fg),
+        DiffKind::Modified => (c.mod_bg, c.mod_fg),
+        _ => (c.surface_panel, c.text_muted),
+    }
+}
+
+fn format_side_pair(right_added: usize, left_only: usize, locale: Locale) -> String {
+    if locale == Locale::ZhCn {
+        format!("右增 +{right_added} / 左独 -{left_only}")
+    } else {
+        format!("R+{right_added} / L-{left_only}")
+    }
+}
+
+fn format_side_counts_compact(
+    right_added: usize,
+    left_only: usize,
+    modified: usize,
+    locale: Locale,
+) -> String {
+    if locale == Locale::ZhCn {
+        format!("右增 +{right_added} / 左独 -{left_only} / 改 ~{modified}")
+    } else {
+        format!("R+{right_added} / L-{left_only} / ~{modified}")
     }
 }
 

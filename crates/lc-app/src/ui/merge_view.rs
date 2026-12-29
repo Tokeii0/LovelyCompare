@@ -36,7 +36,10 @@ use crate::ui::diff_scrollbar::{
 use crate::ui::file_picker::{pick_file_async, save_file_async};
 use crate::ui::syntax_render::{build_styled_code_line, language_display_name};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+use crate::ui::{
+    LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14, side_diff_badge_compact,
+    status_dot,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergePathSlot {
@@ -787,7 +790,7 @@ impl MergeView {
         let i18n = self.rt.i18n();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(8.))
             .gap(px(6.))
@@ -828,7 +831,7 @@ impl MergeView {
             .child(
                 Button::new("mv-load")
                     .secondary()
-                    .xsmall()
+                    .lc_action()
                     .icon(IconName::RefreshCw)
                     .label(i18n.pick("加载", "Load"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -851,7 +854,7 @@ impl MergeView {
         h_flex()
             .flex_1()
             .min_w_0()
-            .gap(px(4.))
+            .gap(px(5.))
             .items_center()
             .child(status_dot(dot))
             .child(
@@ -861,11 +864,11 @@ impl MergeView {
                     .text_color(c.text_secondary)
                     .child(tag),
             )
-            .child(div().flex_1().min_w_0().child(Input::new(input).xsmall()))
+            .child(div().flex_1().min_w_0().child(Input::new(input).small()))
             .child(
                 Button::new(browse_id)
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.t("file.browse"))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -889,7 +892,7 @@ impl MergeView {
             .is_some_and(|m| m.custom_output_override.is_some());
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(8.))
             .gap(px(6.))
@@ -903,11 +906,11 @@ impl MergeView {
                     // Unresolved conflict counter badge
                     .child(
                         h_flex()
-                            .px(px(8.))
-                            .h(px(22.))
+                            .px(px(9.))
+                            .h(px(26.))
                             .gap(px(5.))
                             .items_center()
-                            .rounded(px(4.))
+                            .rounded(px(5.))
                             .bg(if unresolved > 0 {
                                 c.conflict_bg
                             } else {
@@ -935,6 +938,7 @@ impl MergeView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
+                                    .whitespace_nowrap()
                                     .text_color(if unresolved > 0 {
                                         c.conflict_fg
                                     } else {
@@ -943,7 +947,7 @@ impl MergeView {
                                     .child(if unresolved > 0 {
                                         format!(
                                             "{}: {unresolved}/{}",
-                                            i18n.pick("未解决冲突", "Unresolved"),
+                                            i18n.pick("两侧冲突", "Conflicts"),
                                             stats.total_conflicts
                                         )
                                     } else {
@@ -960,20 +964,29 @@ impl MergeView {
                     .child(
                         div()
                             .text_xs()
+                            .whitespace_nowrap()
                             .text_color(c.text_muted)
-                            .child(format!(
-                                "{} L:{} R:{} =:{}",
-                                i18n.pick("自动合并", "Auto"),
-                                stats.auto_merged_from_left,
-                                stats.auto_merged_from_right,
-                                stats.auto_merged_both_identical
-                            )),
+                            .child(if i18n.locale() == lc_core::Locale::ZhCn {
+                                format!(
+                                    "自动合并 左:{} 右:{} 相同:{}",
+                                    stats.auto_merged_from_left,
+                                    stats.auto_merged_from_right,
+                                    stats.auto_merged_both_identical
+                                )
+                            } else {
+                                format!(
+                                    "Auto L:{} R:{} =:{}",
+                                    stats.auto_merged_from_left,
+                                    stats.auto_merged_from_right,
+                                    stats.auto_merged_both_identical
+                                )
+                            }),
                     )
                     .child(div().w(px(1.)).h(px(16.)).bg(c.border_default).mx(px(2.)))
                     .child(
                         Button::new("mv-prev-conflict")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::ChevronUp)
                             .label(i18n.pick("上一冲突", "Prev"))
                             .disabled(stats.total_conflicts == 0)
@@ -982,7 +995,7 @@ impl MergeView {
                     .child(
                         Button::new("mv-next-conflict")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::ChevronDown)
                             .label(i18n.pick("下一冲突", "Next"))
                             .disabled(stats.total_conflicts == 0)
@@ -992,7 +1005,7 @@ impl MergeView {
                     .child(
                         Button::new("mv-syntax-lang")
                             .map(|b| if self.syntax_enabled { b.secondary() } else { b.ghost() })
-                            .xsmall()
+                            .lc_chip()
                             .icon(IconName::Code)
                             .label(language_display_name(&self.language_id))
                             .tooltip(i18n.t("text.syntax_highlight"))
@@ -1005,12 +1018,12 @@ impl MergeView {
             )
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(
                         Button::new("mv-all-left")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label(i18n.pick("剩余全选左", "All Left"))
                             .disabled(unresolved == 0)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1020,7 +1033,7 @@ impl MergeView {
                     .child(
                         Button::new("mv-all-right")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label(i18n.pick("剩余全选右", "All Right"))
                             .disabled(unresolved == 0)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1031,7 +1044,7 @@ impl MergeView {
                         el.child(
                             Button::new("mv-reset-out")
                                 .ghost()
-                                .xsmall()
+                                .lc_toolbar()
                                 .label(i18n.pick("重置输出", "Reset Output"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.reset_output_to_merge(window, cx);
@@ -1041,7 +1054,7 @@ impl MergeView {
                     .child(
                         Button::new("mv-save-output")
                             .primary()
-                            .xsmall()
+                            .lc_action()
                             .icon(IconName::Save)
                             .label(i18n.pick("保存合并结果", "Save Output"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1060,7 +1073,7 @@ impl MergeView {
             .map_or(0, MergeResult::unresolved_conflict_count);
 
         h_flex()
-            .h(px(34.))
+            .h(px(40.))
             .w_full()
             .px(px(12.))
             .gap(px(8.))
@@ -1090,10 +1103,11 @@ impl MergeView {
             .child(
                 h_flex()
                     .gap(px(6.))
+                    .items_center()
                     .child(
                         Button::new("mv-warn-jump")
                             .secondary()
-                            .xsmall()
+                            .lc_toolbar()
                             .label(i18n.pick("跳转未解决冲突", "Jump to Conflict"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_save_with_conflicts = false;
@@ -1103,7 +1117,7 @@ impl MergeView {
                     .child(
                         Button::new("mv-warn-force-save")
                             .danger()
-                            .xsmall()
+                            .lc_toolbar()
                             .label(i18n.pick("仍带标记保存", "Save with Markers"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.attempt_save_output(true, cx);
@@ -1112,7 +1126,7 @@ impl MergeView {
                     .child(
                         Button::new("mv-warn-dismiss")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::X)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_save_with_conflicts = false;
@@ -1333,19 +1347,19 @@ impl MergeView {
                 c.mod_bg,
                 c.surface_panel,
                 c.surface_editor,
-                Some((i18n.pick("自动合并 · 左侧", "Auto · Left"), c.mod_gutter)),
+                Some((i18n.pick("自动合并 · 仅左侧修改", "Auto · Left Only"), c.mod_gutter)),
             ),
             MergeOrigin::Right => (
                 c.surface_editor,
                 c.surface_panel,
                 c.add_bg,
-                Some((i18n.pick("自动合并 · 右侧", "Auto · Right"), c.add_gutter)),
+                Some((i18n.pick("自动合并 · 仅右侧修改", "Auto · Right Only"), c.add_gutter)),
             ),
             MergeOrigin::BothIdentical => (
                 c.add_bg,
                 c.surface_panel,
                 c.add_bg,
-                Some((i18n.pick("自动合并 · 双侧一致", "Auto · Both Same"), c.success)),
+                Some((i18n.pick("自动合并 · 两侧一致", "Auto · Both Same"), c.success)),
             ),
         };
 
@@ -1460,7 +1474,7 @@ impl MergeView {
             // Conflict action header bar
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(36.))
                     .w_full()
                     .px(px(10.))
                     .gap(px(6.))
@@ -1471,14 +1485,14 @@ impl MergeView {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
-                            .child(icon_14(
-                                if is_resolved {
-                                    IconName::Check
-                                } else {
-                                    IconName::TriangleAlert
-                                },
-                                if is_resolved { c.add_fg } else { c.conflict_fg },
-                            ))
+                            .when(!is_resolved, |el| {
+                                el.child(side_diff_badge_compact(
+                                    SideDiffStatus::Conflict,
+                                    self.rt.locale,
+                                    &c,
+                                ))
+                            })
+                            .when(is_resolved, |el| el.child(icon_14(IconName::Check, c.add_fg)))
                             .child(
                                 div()
                                     .text_xs()
@@ -1489,8 +1503,7 @@ impl MergeView {
                                         c.conflict_fg
                                     })
                                     .child(format!(
-                                        "{} #{} · {}",
-                                        i18n.pick("冲突", "Conflict"),
+                                        "#{} · {}",
                                         cid + 1,
                                         match &current_res {
                                             None => i18n.pick("待解决", "Unresolved"),
@@ -1530,7 +1543,7 @@ impl MergeView {
                                             b.secondary()
                                         }
                                     })
-                                    .xsmall()
+                                    .lc_chip()
                                     .label(i18n.pick("选左", "Take Left"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.resolve_conflict(
@@ -1550,7 +1563,7 @@ impl MergeView {
                                             b.secondary()
                                         }
                                     })
-                                    .xsmall()
+                                    .lc_chip()
                                     .label(i18n.pick("选右", "Take Right"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.resolve_conflict(
@@ -1570,7 +1583,7 @@ impl MergeView {
                                             b.ghost()
                                         }
                                     })
-                                    .xsmall()
+                                    .lc_chip()
                                     .label("L+R")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.resolve_conflict(
@@ -1590,7 +1603,7 @@ impl MergeView {
                                             b.ghost()
                                         }
                                     })
-                                    .xsmall()
+                                    .lc_chip()
                                     .label("R+L")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.resolve_conflict(
@@ -1610,7 +1623,7 @@ impl MergeView {
                                             b.ghost()
                                         }
                                     })
-                                    .xsmall()
+                                    .lc_chip()
                                     .label(i18n.pick("基线", "Base"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.resolve_conflict(
@@ -1624,7 +1637,7 @@ impl MergeView {
                             .child(
                                 Button::new(("mc-ai", cid))
                                     .map(|b| if is_custom { b.primary() } else { b.secondary() })
-                                    .xsmall()
+                                    .lc_chip()
                                     .icon(IconName::Sparkles)
                                     .label(if ai_busy {
                                         i18n.pick("请求中...", "Thinking...")
@@ -1640,7 +1653,7 @@ impl MergeView {
                                 el.child(
                                     Button::new(("mc-unres", cid))
                                         .ghost()
-                                        .xsmall()
+                                        .lc_icon_sm()
                                         .icon(IconName::Undo2)
                                         .tooltip(i18n.pick("撤销解决状态", "Unresolve conflict"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1761,7 +1774,7 @@ impl MergeView {
                                         .bg(c.mod_bg)
                                         .text_xs()
                                         .text_color(c.warning)
-                                        .child(i18n.pick("未保存", "Modified")),
+                                        .child(i18n.pick("未保存", "Unsaved")),
                                 )
                             })
                             .when(has_override, |el| {

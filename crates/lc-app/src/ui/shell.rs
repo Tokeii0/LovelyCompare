@@ -2,12 +2,12 @@
 //!
 //! Layout composition:
 //! - Unified custom `TitleBar`: LovelyCompare mascot brand mark, draggable `TabBar` (`on_reorder`),
-//!   `+` new session tab, `Ctrl+K` Command Palette trigger pill, live `中 / EN` toggle,
-//!   theme cycle, Left/Bottom dock toggles, and Settings button.
+//!   `+` new session tab, `Ctrl+K` Command Palette trigger pill, Left/Bottom dock toggles,
+//!   and Settings button.
 //! - Collapsible Left Dock (`Sessions` / `Git` / `AST Outline`).
 //! - Main Session Canvas (Home Launcher or active Wave 3B comparison view slot).
 //! - Collapsible Bottom Dock (`AI 差异解析` / `当前行字符放大镜` / `操作日志`).
-//! - Crisp 24px Status Bar (`tabular-nums` stats, encoding/EOL, theme/locale, GPUI Kit 1.1 backend).
+//! - Crisp 28px Status Bar (`tabular-nums` stats, encoding/EOL, and icon-only Theme/Language toggles).
 //! - Floating `Ctrl+K` Command Palette, Tabbed Settings Modal, and subtle Toast banner.
 
 use std::collections::{HashMap, HashSet};
@@ -57,7 +57,9 @@ use crate::ui::sqlite_view::SqliteView;
 use crate::ui::table_view::TableView;
 use crate::ui::text_diff_view::TextDiffView;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{brand_mark, hairline_h, hairline_v, icon_14, keycap, status_dot};
+use crate::ui::{
+    LcButtonExt as _, brand_mark, hairline_h, hairline_v, icon_12, icon_14, keycap, status_dot,
+};
 
 actions!(
     lovelycompare,
@@ -1418,7 +1420,6 @@ impl LovelyCompareShell {
         let c = self.colors;
         let i18n = self.i18n();
         let active_ix = self.workspace.active_tab_index();
-        let theme_id = self.workspace.theme();
         let shell_entity = cx.entity().clone();
 
         let tab_elements = self.workspace.tabs.iter().enumerate().map(|(ix, tab)| {
@@ -1428,7 +1429,7 @@ impl LovelyCompareShell {
                 .label(tab.title.clone())
                 .prefix(
                     h_flex()
-                        .gap(px(4.))
+                        .gap(px(5.))
                         .items_center()
                         .child(icon_14(
                             tab.kind.icon(),
@@ -1446,9 +1447,9 @@ impl LovelyCompareShell {
                     div()
                         .id(("tab-close-btn", ix))
                         .ml(px(4.))
-                        .w(px(16.))
-                        .h(px(16.))
-                        .rounded(px(3.))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(px(4.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1458,7 +1459,7 @@ impl LovelyCompareShell {
                             cx.stop_propagation();
                             this.dispatch_command(ShellCommand::CloseTab(tab_id), window, cx);
                         }))
-                        .child(icon_14(IconName::X, c.text_muted)),
+                        .child(icon_12(IconName::X, c.text_muted)),
                 );
             }
             t
@@ -1558,7 +1559,7 @@ impl LovelyCompareShell {
                                 .child(
                                     Button::new("new-session-tab")
                                         .ghost()
-                                        .xsmall()
+                                        .lc_icon_titlebar()
                                         .icon(IconName::Plus)
                                         .tooltip(i18n.t("shell.new_tab"))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1574,7 +1575,7 @@ impl LovelyCompareShell {
                         // dragging or double-clicking empty space moves/maximizes the window.
                         .child(div().flex_1().min_w(px(24.)).h_full()),
                 )
-                // Right cluster: Ctrl+K pill, ZH/EN, Theme, Left/Bottom Dock toggles, Settings
+                // Right cluster: Ctrl+K pill, Left/Bottom Dock toggles, Settings
                 .child(
                     h_flex()
                         .id("titlebar-right-controls")
@@ -1590,11 +1591,11 @@ impl LovelyCompareShell {
                         .child(
                             h_flex()
                                 .id("titlebar-cmd-palette")
-                                .h(px(24.))
-                                .pl(px(8.))
-                                .pr(px(4.))
+                                .h(px(26.))
+                                .pl(px(9.))
+                                .pr(px(5.))
                                 .gap(px(6.))
-                                .rounded(px(5.))
+                                .rounded(px(6.))
                                 .bg(c.surface_panel)
                                 .border_1()
                                 .border_color(c.border_default)
@@ -1617,35 +1618,11 @@ impl LovelyCompareShell {
                                 )
                                 .child(keycap("Ctrl+K", &c)),
                         )
-                        .child(
-                            Button::new("titlebar-toggle-locale")
-                                .ghost()
-                                .xsmall()
-                                .label(i18n.locale().short_label())
-                                .tooltip(i18n.t("shell.language"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_command(ShellCommand::ToggleLocale, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("titlebar-cycle-theme")
-                                .ghost()
-                                .xsmall()
-                                .icon(if theme_id.is_dark() {
-                                    IconName::Moon
-                                } else {
-                                    IconName::Sun
-                                })
-                                .tooltip(theme_id.display_name(i18n.locale()))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_command(ShellCommand::CycleTheme, window, cx);
-                                })),
-                        )
-                        .child(div().w(px(1.)).h(px(14.)).bg(c.border_default))
+                        .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(c.border_default))
                         .child(
                             Button::new("titlebar-toggle-left-dock")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon_titlebar()
                                 .selected(self.workspace.left_dock_open)
                                 .icon(IconName::PanelLeft)
                                 .tooltip(i18n.t("shell.toggle_left_dock"))
@@ -1656,7 +1633,7 @@ impl LovelyCompareShell {
                         .child(
                             Button::new("titlebar-toggle-bottom-dock")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon_titlebar()
                                 .selected(self.workspace.bottom_dock_open)
                                 .icon(IconName::PanelBottom)
                                 .tooltip(i18n.t("shell.toggle_bottom_dock"))
@@ -1671,7 +1648,7 @@ impl LovelyCompareShell {
                         .child(
                             Button::new("titlebar-open-settings")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon_titlebar()
                                 .icon(IconName::Settings)
                                 .tooltip(i18n.t("shell.settings"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1704,12 +1681,12 @@ impl LovelyCompareShell {
             .h_full()
             .flex_shrink_0()
             .bg(c.surface_sidebar)
-            // Left dock tab header (36px)
+            // Left dock tab header (38px)
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(px(38.))
                     .px(px(6.))
-                    .gap(px(2.))
+                    .gap(px(4.))
                     .items_center()
                     .bg(c.surface_toolbar)
                     .children(dock_tabs.into_iter().enumerate().map(|(ix, (tab, icon, label))| {
@@ -1717,9 +1694,9 @@ impl LovelyCompareShell {
                         h_flex()
                             .id(("left-dock-tab", ix))
                             .flex_1()
-                            .h(px(26.))
+                            .h(px(28.))
                             .px(px(6.))
-                            .gap(px(4.))
+                            .gap(px(5.))
                             .rounded(px(5.))
                             .items_center()
                             .justify_center()
@@ -1740,6 +1717,11 @@ impl LovelyCompareShell {
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .text_color(if selected {
                                         c.text_primary
                                     } else {
@@ -1803,7 +1785,7 @@ impl LovelyCompareShell {
                                 .h(px(30.))
                                 .px(px(8.))
                                 .gap(px(8.))
-                                .rounded(px(5.))
+                                .rounded(px(6.))
                                 .items_center()
                                 .hover(|s| s.bg(c.surface_hover))
                                 .cursor_pointer()
@@ -1813,7 +1795,7 @@ impl LovelyCompareShell {
                                 .child(icon_14(kind.icon(), c.text_secondary))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(12.5))
                                         .text_color(c.text_primary)
                                         .child(i18n.t(kind.label_key())),
                                 )
@@ -1867,7 +1849,7 @@ impl LovelyCompareShell {
                                     .h(px(30.))
                                     .px(px(8.))
                                     .gap(px(8.))
-                                    .rounded(px(5.))
+                                    .rounded(px(6.))
                                     .items_center()
                                     .hover(|st| st.bg(c.surface_hover))
                                     .cursor_pointer()
@@ -1881,7 +1863,7 @@ impl LovelyCompareShell {
                                     .child(icon_14(kind.icon(), c.accent))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(12.5))
                                             .text_color(c.text_primary)
                                             .truncate()
                                             .child(s.name.clone()),
@@ -2006,14 +1988,14 @@ impl LovelyCompareShell {
 
         v_flex()
             .w_full()
-            .h(px(204.))
+            .h(px(208.))
             .flex_shrink_0()
             .bg(c.surface_panel)
             .child(hairline_h(&c))
-            // Bottom dock header (32px)
+            // Bottom dock header (36px)
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(8.))
                     .bg(c.surface_toolbar)
                     .items_center()
@@ -2026,10 +2008,10 @@ impl LovelyCompareShell {
                                 let selected = active_tab == tab;
                                 h_flex()
                                     .id(("bottom-dock-tab", ix))
-                                    .h(px(24.))
-                                    .px(px(8.))
+                                    .h(px(28.))
+                                    .px(px(9.))
                                     .gap(px(6.))
-                                    .rounded(px(4.))
+                                    .rounded(px(5.))
                                     .items_center()
                                     .bg(if selected {
                                         c.surface_active
@@ -2052,6 +2034,11 @@ impl LovelyCompareShell {
                                     .child(
                                         div()
                                             .text_xs()
+                                            .font_weight(if selected {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
                                             .text_color(if selected {
                                                 c.text_primary
                                             } else {
@@ -2064,7 +2051,7 @@ impl LovelyCompareShell {
                     .child(
                         Button::new("bottom-dock-close")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::X)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dispatch_command(ShellCommand::ToggleBottomDock, window, cx);
@@ -2129,7 +2116,7 @@ impl LovelyCompareShell {
                             row.child(
                                 Button::new("ai-dock-clear")
                                     .ghost()
-                                    .xsmall()
+                                    .lc_toolbar()
                                     .label(i18n.pick("清空", "Clear"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.dispatch_command(ShellCommand::ClearAiPanel, window, cx);
@@ -2139,7 +2126,7 @@ impl LovelyCompareShell {
                         .child(
                             Button::new("ai-dock-config")
                                 .ghost()
-                                .xsmall()
+                                .lc_toolbar()
                                 .icon(IconName::KeyRound)
                                 .label(i18n.t("settings.ai"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2149,7 +2136,7 @@ impl LovelyCompareShell {
                         .child(
                             Button::new("ai-dock-preview")
                                 .secondary()
-                                .xsmall()
+                                .lc_toolbar()
                                 .icon(IconName::ShieldCheck)
                                 .label(i18n.pick("预览脱敏请求体", "Preview Redacted Payload"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2163,7 +2150,7 @@ impl LovelyCompareShell {
                         .child(
                             Button::new("ai-dock-trigger")
                                 .primary()
-                                .xsmall()
+                                .lc_action()
                                 .icon(IconName::Sparkles)
                                 .disabled(loading)
                                 .label(if loading {
@@ -2414,7 +2401,7 @@ impl LovelyCompareShell {
                     .child(
                         Button::new("clear-op-log")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .label(i18n.pick("清空日志", "Clear"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dispatch_command(
@@ -2468,12 +2455,13 @@ impl LovelyCompareShell {
         let i18n = self.i18n();
         let active = self.workspace.active_tab();
         let st = &active.status;
-        let backend_label = if gpui_kit::GPUI_FAST {
-            "GPUI Kit 1.1 · gpui-fast"
-        } else {
-            "GPUI Kit 1.1 · gpui-pre"
-        };
-        let ai_ready = self.workspace.config.ai.resolve_api_key().is_some();
+        let theme_id = self.workspace.theme();
+        let theme_tooltip = format!(
+            "{} · {}",
+            theme_id.display_name(i18n.locale()),
+            i18n.pick("点击切换主题", "Switch Theme")
+        );
+        let locale_tooltip = i18n.pick("中文 · 点击切换 English", "English · Switch to 中文");
         let has_view_status = st.badge.is_some() || st.summary_note.is_some();
         let show_encoding = active.kind != TabKind::Home
             && has_view_status
@@ -2488,7 +2476,7 @@ impl LovelyCompareShell {
             && (st.added > 0 || st.removed > 0 || st.modified > 0 || st.moved > 0);
 
         h_flex()
-            .h(px(24.))
+            .h(px(28.))
             .w_full()
             .flex_shrink_0()
             .px(px(12.))
@@ -2550,8 +2538,11 @@ impl LovelyCompareShell {
                     .when_some(st.badge.clone(), |el, badge| {
                         el.child(
                             div()
+                                .h(px(20.))
                                 .px(px(6.))
-                                .rounded(px(3.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.))
                                 .bg(c.surface_panel)
                                 .border_1()
                                 .border_color(c.border_default)
@@ -2563,58 +2554,37 @@ impl LovelyCompareShell {
                         el.child(div().text_color(c.text_secondary).child(note))
                     }),
             )
-            // Right group: AI status, Theme, Locale, Backend
+            // Right group: ONLY two clean icon-only buttons (Theme + Language)
             .child(
                 h_flex()
-                    .gap(px(12.))
+                    .gap(px(4.))
                     .items_center()
                     .child(
-                        h_flex()
-                            .gap(px(4.))
-                            .items_center()
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.dispatch_command(
-                                        ShellCommand::SetBottomDockTab(BottomDockTab::AiAssistant),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(status_dot(if ai_ready { c.success } else { c.text_muted }))
-                            .child(
-                                div()
-                                    .text_color(c.text_secondary)
-                                    .child(if ai_ready { "AI BYOK" } else { "AI Off" }),
-                            ),
+                        Button::new("statusbar-cycle-theme")
+                            .ghost()
+                            .lc_icon_sm()
+                            .text_color(c.text_secondary)
+                            .icon(if theme_id.is_dark() {
+                                IconName::Moon
+                            } else {
+                                IconName::Sun
+                            })
+                            .tooltip(theme_tooltip)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dispatch_command(ShellCommand::CycleTheme, window, cx);
+                            })),
                     )
                     .child(
-                        div()
+                        Button::new("statusbar-toggle-locale")
+                            .ghost()
+                            .lc_icon_sm()
                             .text_color(c.text_secondary)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.dispatch_command(ShellCommand::CycleTheme, window, cx);
-                                }),
-                            )
-                            .child(self.workspace.theme().display_name(i18n.locale())),
-                    )
-                    .child(
-                        div()
-                            .text_color(c.text_secondary)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.dispatch_command(ShellCommand::ToggleLocale, window, cx);
-                                }),
-                            )
-                            .child(i18n.locale().code()),
-                    )
-                    .child(div().text_color(c.text_muted).child(backend_label)),
+                            .icon(IconName::Languages)
+                            .tooltip(locale_tooltip)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dispatch_command(ShellCommand::ToggleLocale, window, cx);
+                            })),
+                    ),
             )
     }
 
@@ -2875,7 +2845,7 @@ impl LovelyCompareShell {
                 .id("shell-toast")
                 .absolute()
                 .right(px(16.))
-                .bottom(px(36.))
+                .bottom(px(40.))
                 .occlude()
                 .min_w(px(240.))
                 .max_w(px(440.))
@@ -2905,7 +2875,7 @@ impl LovelyCompareShell {
                     div().flex_shrink_0().child(
                         Button::new("toast-dismiss")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::X)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dispatch_command(ShellCommand::DismissToast, window, cx);
@@ -3152,7 +3122,7 @@ impl Render for LovelyCompareShell {
                             }),
                     ),
             )
-            // 3. Crisp 24px Status Bar
+            // 3. Crisp 28px Status Bar
             .child(self.render_status_bar(cx))
             // 4. Floating Toast
             .when_some(self.render_toast(cx), |root, toast| root.child(toast))

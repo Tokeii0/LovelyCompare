@@ -49,7 +49,7 @@ use crate::ui::syntax_render::{
     build_styled_code_line, cached_supported_languages, language_display_name,
 };
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, icon_14, status_dot};
+use crate::ui::{LcButtonExt as _, hairline_h, icon_12, icon_14, status_dot};
 
 const DIFF_ROW_HEIGHT_PX: f32 = 22.0;
 const CENTER_GUTTER_WIDTH_PX: f32 = 48.0;
@@ -1158,29 +1158,41 @@ impl TextDiffView {
         let i18n = self.rt.i18n();
         let (summary, badge) = if let Some(diff) = &self.last_diff {
             let s = &diff.stats;
-            let text = format!(
-                "{:?}  +{}  -{}  ~{}  {} {}",
-                diff.algorithm,
-                s.added_lines,
-                s.removed_lines,
-                s.modified_lines,
-                if s.moved_blocks > 0 {
-                    format!("⇄{}", s.moved_blocks)
-                } else {
-                    String::new()
-                },
-                if self.ast_semantic_mode && self.ast_noise_hidden > 0 {
-                    format!(
-                        "({} {})",
-                        i18n.pick("AST降噪", "AST muted"),
-                        self.ast_noise_hidden
-                    )
-                } else {
-                    String::new()
-                }
-            )
-            .trim()
-            .to_string();
+            let moved_part = if s.moved_blocks > 0 {
+                format!(" · ⇄{}", s.moved_blocks)
+            } else {
+                String::new()
+            };
+            let ast_part = if self.ast_semantic_mode && self.ast_noise_hidden > 0 {
+                format!(
+                    " · {} {}",
+                    i18n.pick("AST降噪", "AST muted"),
+                    self.ast_noise_hidden
+                )
+            } else {
+                String::new()
+            };
+            let text = if i18n.locale() == lc_core::Locale::ZhCn {
+                format!(
+                    "{:?} · 右增 +{} · 左独 -{} · 修改 ~{}{}{}",
+                    diff.algorithm,
+                    s.added_lines,
+                    s.removed_lines,
+                    s.modified_lines,
+                    moved_part,
+                    ast_part
+                )
+            } else {
+                format!(
+                    "{:?} · R+{} · L-{} · ~{}{}{}",
+                    diff.algorithm,
+                    s.added_lines,
+                    s.removed_lines,
+                    s.modified_lines,
+                    moved_part,
+                    ast_part
+                )
+            };
             let badge = if diff.is_identical() {
                 Some(i18n.pick("完全相同", "Identical").into())
             } else {
@@ -2003,7 +2015,7 @@ impl TextDiffView {
         let right_eol = self.right_doc.line_ending().label();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(8.))
             .gap(px(6.))
@@ -2030,12 +2042,12 @@ impl TextDiffView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.left_path_input).xsmall().cleanable(true)),
+                            .child(Input::new(&self.left_path_input).small().cleanable(true)),
                     )
                     .child(
                         Button::new("td-browse-left")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
                             .tooltip(i18n.t("file.browse"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2045,7 +2057,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-left-enc")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .label(format!("{left_enc}"))
                             .tooltip(i18n.pick("切换左侧文件编码", "Cycle left file encoding"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2055,7 +2067,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-left-eol")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .label(left_eol)
                             .tooltip(i18n.pick("切换左侧换行符", "Cycle left line ending"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2067,7 +2079,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-swap")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
                     .tooltip(i18n.t("toolbar.swap_sides"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2095,12 +2107,12 @@ impl TextDiffView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.right_path_input).xsmall().cleanable(true)),
+                            .child(Input::new(&self.right_path_input).small().cleanable(true)),
                     )
                     .child(
                         Button::new("td-browse-right")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
                             .tooltip(i18n.t("file.browse"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2110,7 +2122,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-right-enc")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .label(format!("{right_enc}"))
                             .tooltip(i18n.pick("切换右侧文件编码", "Cycle right file encoding"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2120,7 +2132,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-right-eol")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .label(right_eol)
                             .tooltip(i18n.pick("切换右侧换行符", "Cycle right line ending"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2132,7 +2144,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-load")
                     .secondary()
-                    .xsmall()
+                    .lc_action()
                     .icon(IconName::RefreshCw)
                     .label(i18n.pick("加载", "Load"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2157,7 +2169,7 @@ impl TextDiffView {
         };
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(8.))
             .gap(px(4.))
@@ -2168,7 +2180,7 @@ impl TextDiffView {
             // Left controls: filter + algorithm + AST + rules
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .items_center()
                     // Filter pills
                     .child(self.filter_pill(
@@ -2185,7 +2197,7 @@ impl TextDiffView {
                     ))
                     .child(self.filter_pill(
                         "td-flt-eq",
-                        i18n.pick("相同", "Equal"),
+                        i18n.pick("相同", "Same"),
                         DiffRowFilter::EqualOnly,
                         cx,
                     ))
@@ -2193,13 +2205,13 @@ impl TextDiffView {
                     .child(
                         Button::new("td-fold-unchanged")
                             .map(|b| if self.fold_unchanged { b.secondary() } else { b.ghost() })
-                            .xsmall()
+                            .lc_chip()
                             .icon(if self.fold_unchanged {
                                 IconName::ChevronsUpDown
                             } else {
                                 IconName::ChevronsDownUp
                             })
-                            .label(i18n.pick("折叠相同", "Fold ±3"))
+                            .label(i18n.pick("折叠", "Fold"))
                             .tooltip(i18n.t("text.fold_unchanged"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.fold_unchanged = !this.fold_unchanged;
@@ -2213,7 +2225,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-algo")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .icon(IconName::SlidersHorizontal)
                             .label(algo_label)
                             .tooltip(i18n.pick(
@@ -2239,7 +2251,7 @@ impl TextDiffView {
                                     b.ghost()
                                 }
                             })
-                            .xsmall()
+                            .lc_chip()
                             .icon(IconName::Braces)
                             .label(if self.ast_semantic_mode && self.ast_noise_hidden > 0 {
                                 format!("AST ({})", self.ast_noise_hidden)
@@ -2259,7 +2271,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-ign-ws")
                             .map(|b| if self.ignore_whitespace { b.secondary() } else { b.ghost() })
-                            .xsmall()
+                            .lc_chip()
                             .label(i18n.pick("空白", "WS"))
                             .tooltip(i18n.pick("忽略空白字符差异", "Ignore whitespace differences"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2271,7 +2283,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-ign-cmt")
                             .map(|b| if self.ignore_comments { b.secondary() } else { b.ghost() })
-                            .xsmall()
+                            .lc_chip()
                             .label(i18n.pick("注释", "Cmt"))
                             .tooltip(i18n.pick("忽略注释差异", "Ignore comment differences"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2284,7 +2296,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-syntax-toggle")
                             .map(|b| if self.syntax_enabled { b.secondary() } else { b.ghost() })
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::Code)
                             .tooltip(i18n.t("text.syntax_highlight"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2296,7 +2308,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-lang-picker")
                             .map(|b| if self.lang_picker_open { b.primary() } else { b.ghost() })
-                            .xsmall()
+                            .lc_chip()
                             .label(if self.selected_language == "auto" {
                                 language_display_name(&self.resolved_language)
                             } else {
@@ -2329,7 +2341,7 @@ impl TextDiffView {
                                     b.ghost()
                                 }
                             })
-                            .xsmall()
+                            .lc_chip()
                             .icon(IconName::Anchor)
                             .label(if self.manual_alignment.is_empty() {
                                 i18n.pick("对齐", "Align").to_string()
@@ -2354,7 +2366,7 @@ impl TextDiffView {
                         el.child(
                             Button::new("td-clear-align")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon_sm()
                                 .icon(IconName::X)
                                 .tooltip(i18n.pick("清除手动对齐锚点", "Clear alignment anchors"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2368,13 +2380,13 @@ impl TextDiffView {
             // Right controls: find + bookmarks + hunk nav + inline edit + undo/redo + export + save
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .items_center()
                     // Find & Replace (Ctrl+F)
                     .child(
                         Button::new("td-find-toggle")
                             .map(|b| if self.find_bar_open { b.primary() } else { b.ghost() })
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::Search)
                             .tooltip(i18n.pick("查找与替换 (Ctrl+F)", "Find & Replace (Ctrl+F)"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2390,13 +2402,11 @@ impl TextDiffView {
                     .child(
                         Button::new("td-bookmark-toggle")
                             .map(|b| if !self.bookmarks.is_empty() { b.secondary() } else { b.ghost() })
-                            .xsmall()
-                            .icon(IconName::Bookmark)
-                            .label(if self.bookmarks.is_empty() {
-                                String::new()
-                            } else {
-                                self.bookmarks.len().to_string()
+                            .when(self.bookmarks.is_empty(), |b| b.lc_icon_sm())
+                            .when(!self.bookmarks.is_empty(), |b| {
+                                b.lc_chip().label(self.bookmarks.len().to_string())
                             })
+                            .icon(IconName::Bookmark)
                             .tooltip(i18n.pick(
                                 "在当前行添加/编辑书签与审阅批注",
                                 "Toggle/Edit bookmark & review annotation on focused row",
@@ -2411,7 +2421,7 @@ impl TextDiffView {
                         el.child(
                             Button::new("td-next-bookmark")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon_sm()
                                 .icon(IconName::ArrowRight)
                                 .tooltip(i18n.pick("跳至下一书签", "Next Bookmark"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2423,7 +2433,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-prev-hunk")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::ChevronUp)
                             .tooltip(i18n.pick("上一处差异 (Alt+↑)", "Previous Diff (Alt+Up)"))
                             .disabled(hunk_total == 0)
@@ -2431,7 +2441,7 @@ impl TextDiffView {
                     )
                     .child(
                         div()
-                            .px(px(4.))
+                            .px(px(3.))
                             .text_xs()
                             .text_color(c.text_secondary)
                             .child(format!("{hunk_cur}/{hunk_total}")),
@@ -2439,7 +2449,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-next-hunk")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::ChevronDown)
                             .tooltip(i18n.pick("下一处差异 (Alt+↓)", "Next Diff (Alt+Down)"))
                             .disabled(hunk_total == 0)
@@ -2449,7 +2459,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-edit-line")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::Pencil)
                             .tooltip(i18n.pick("编辑当前选中行", "Edit focused line"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2468,7 +2478,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-undo")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::Undo2)
                             .tooltip(i18n.pick("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"))
                             .disabled(!can_undo)
@@ -2477,7 +2487,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-redo")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(IconName::Redo2)
                             .tooltip(i18n.pick("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"))
                             .disabled(!can_redo)
@@ -2487,7 +2497,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-export-html")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .icon(IconName::FileDown)
                             .label("HTML")
                             .tooltip(i18n.pick("导出 HTML 对比报告（含审阅批注）", "Export HTML Report (with annotations)"))
@@ -2498,7 +2508,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-export-md")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .label("MD")
                             .tooltip(i18n.pick("导出 Markdown 报告（含审阅批注）", "Export Markdown Report (with annotations)"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2508,7 +2518,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-export-patch")
                             .ghost()
-                            .xsmall()
+                            .lc_chip()
                             .label("Patch")
                             .tooltip(i18n.pick("导出 Unified Patch 补丁", "Export Unified Patch"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2518,7 +2528,7 @@ impl TextDiffView {
                     .child(
                         Button::new("td-save")
                             .map(|b| if any_dirty { b.primary() } else { b.secondary() })
-                            .xsmall()
+                            .lc_action()
                             .icon(IconName::Save)
                             .label(i18n.pick("保存", "Save"))
                             .on_click(cx.listener(|this, _, _, cx| this.save_dirty_docs(cx))),
@@ -2536,7 +2546,7 @@ impl TextDiffView {
         let active = self.diff_filter == target;
         Button::new(id)
             .map(|b| if active { b.secondary() } else { b.ghost() })
-            .xsmall()
+            .lc_chip()
             .label(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.diff_filter = target;
@@ -2561,7 +2571,7 @@ impl TextDiffView {
         };
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(10.))
             .gap(px(6.))
@@ -2573,12 +2583,12 @@ impl TextDiffView {
                 div()
                     .w(px(200.))
                     .min_w(px(120.))
-                    .child(Input::new(&self.find_input).xsmall().cleanable(true)),
+                    .child(Input::new(&self.find_input).small().cleanable(true)),
             )
             .child(
                 Button::new("td-find-regex")
                     .map(|b| if self.find_regex { b.primary() } else { b.ghost() })
-                    .xsmall()
+                    .lc_chip()
                     .label(".*")
                     .tooltip(i18n.pick("启用正则表达式匹配", "Toggle Regular Expression"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2590,7 +2600,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-find-case")
                     .map(|b| if self.find_case_sensitive { b.primary() } else { b.ghost() })
-                    .xsmall()
+                    .lc_chip()
                     .label("Aa")
                     .tooltip(i18n.pick("区分大小写", "Match Case"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2616,7 +2626,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-find-prev")
                     .ghost()
-                    .xsmall()
+                    .lc_icon_sm()
                     .icon(IconName::ChevronUp)
                     .disabled(total == 0)
                     .tooltip(i18n.pick("上一个匹配项", "Previous Match"))
@@ -2625,7 +2635,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-find-next")
                     .ghost()
-                    .xsmall()
+                    .lc_icon_sm()
                     .icon(IconName::ChevronDown)
                     .disabled(total == 0)
                     .tooltip(i18n.pick("下一个匹配项", "Next Match"))
@@ -2636,12 +2646,12 @@ impl TextDiffView {
                 div()
                     .w(px(170.))
                     .min_w(px(100.))
-                    .child(Input::new(&self.replace_input).xsmall().cleanable(true)),
+                    .child(Input::new(&self.replace_input).small().cleanable(true)),
             )
             .child(
                 Button::new("td-replace-side")
                     .ghost()
-                    .xsmall()
+                    .lc_chip()
                     .label(target_lbl)
                     .tooltip(i18n.pick(
                         "切换“全部替换”作用的文档侧（左侧/右侧）",
@@ -2658,7 +2668,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-replace-one")
                     .secondary()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("替换", "Replace"))
                     .disabled(total == 0)
                     .on_click(cx.listener(|this, _, _, cx| this.replace_current_match(cx))),
@@ -2666,7 +2676,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-replace-all")
                     .secondary()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("全部替换", "Replace All"))
                     .disabled(total == 0)
                     .on_click(cx.listener(|this, _, _, cx| this.replace_all_matches(cx))),
@@ -2675,7 +2685,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-find-close")
                     .ghost()
-                    .xsmall()
+                    .lc_icon_sm()
                     .icon(IconName::X)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.find_bar_open = false;
@@ -2701,7 +2711,7 @@ impl TextDiffView {
             .unwrap_or_else(|| format!("#{}", row_ix + 1));
 
         h_flex()
-            .h(px(34.))
+            .h(px(40.))
             .w_full()
             .px(px(10.))
             .gap(px(8.))
@@ -2710,8 +2720,8 @@ impl TextDiffView {
             .child(
                 h_flex()
                     .gap(px(5.))
-                    .px(px(6.))
-                    .py(px(2.))
+                    .px(px(8.))
+                    .h(px(24.))
                     .rounded(px(4.))
                     .bg(c.accent_subtle)
                     .items_center()
@@ -2728,12 +2738,12 @@ impl TextDiffView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.annotation_input).xsmall()),
+                    .child(Input::new(&self.annotation_input).small()),
             )
             .child(
                 Button::new("td-ann-save")
                     .primary()
-                    .xsmall()
+                    .lc_action()
                     .icon(IconName::Check)
                     .label(i18n.pick("保存批注", "Save Note"))
                     .on_click(cx.listener(|this, _, _, cx| this.save_active_annotation(cx))),
@@ -2741,7 +2751,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-ann-remove")
                     .ghost()
-                    .xsmall()
+                    .lc_toolbar()
                     .icon(IconName::Trash)
                     .label(i18n.pick("移除书签", "Remove"))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2753,7 +2763,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-ann-close")
                     .ghost()
-                    .xsmall()
+                    .lc_icon_sm()
                     .icon(IconName::X)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.annotation_editing_row = None;
@@ -2781,7 +2791,7 @@ impl TextDiffView {
         };
 
         h_flex()
-            .h(px(28.))
+            .h(px(36.))
             .w_full()
             .px(px(12.))
             .gap(px(8.))
@@ -2798,7 +2808,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-exit-align")
                     .ghost()
-                    .xsmall()
+                    .lc_chip()
                     .label(i18n.pick("退出对齐模式", "Done"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.manual_align_mode = false;
@@ -2822,7 +2832,7 @@ impl TextDiffView {
         };
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(10.))
             .gap(px(8.))
@@ -2830,8 +2840,10 @@ impl TextDiffView {
             .bg(c.surface_elevated)
             .child(
                 div()
-                    .px(px(6.))
-                    .py(px(2.))
+                    .px(px(8.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
                     .rounded(px(4.))
                     .bg(if side == DiffSide::Left {
                         c.del_bg
@@ -2847,12 +2859,12 @@ impl TextDiffView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.inline_edit_input).xsmall()),
+                    .child(Input::new(&self.inline_edit_input).small()),
             )
             .child(
                 Button::new("td-edit-apply")
                     .primary()
-                    .xsmall()
+                    .lc_action()
                     .icon(IconName::Check)
                     .label(i18n.pick("应用", "Apply"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2862,7 +2874,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-edit-del-hunk")
                     .ghost()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("删除此差异块", "Delete Hunk"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.delete_selected_hunk(side, cx);
@@ -2871,7 +2883,7 @@ impl TextDiffView {
             .child(
                 Button::new("td-edit-cancel")
                     .ghost()
-                    .xsmall()
+                    .lc_icon_sm()
                     .icon(IconName::X)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.editing_target = None;
@@ -2904,8 +2916,14 @@ impl TextDiffView {
         let left_lines = self.left_doc.line_count();
         let right_lines = self.right_doc.line_count();
 
+        let (removed_lines, added_lines) = self
+            .last_diff
+            .as_ref()
+            .map(|d| (d.stats.removed_lines, d.stats.added_lines))
+            .unwrap_or((0, 0));
+
         h_flex()
-            .h(px(24.))
+            .h(px(26.))
             .w_full()
             .bg(c.surface_panel)
             .items_center()
@@ -2916,19 +2934,46 @@ impl TextDiffView {
                     .px(px(10.))
                     .justify_between()
                     .items_center()
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.text_secondary)
-                            .truncate()
-                            .child(left_name),
+                        h_flex()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(status_dot(c.del_gutter))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_secondary)
+                                    .truncate()
+                                    .child(left_name),
+                            ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(c.text_muted)
-                            .child(format!("{left_lines} L")),
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .when(removed_lines > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.del_fg)
+                                        .child(if i18n.locale() == lc_core::Locale::ZhCn {
+                                            format!("仅左 -{removed_lines}")
+                                        } else {
+                                            format!("L-Only -{removed_lines}")
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_muted)
+                                    .child(format!("{left_lines} L")),
+                            ),
                     ),
             )
             .child(
@@ -2952,19 +2997,46 @@ impl TextDiffView {
                     .px(px(10.))
                     .justify_between()
                     .items_center()
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.text_secondary)
-                            .truncate()
-                            .child(right_name),
+                        h_flex()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(status_dot(c.add_gutter))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_secondary)
+                                    .truncate()
+                                    .child(right_name),
+                            ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(c.text_muted)
-                            .child(format!("{right_lines} L")),
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .when(added_lines > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.add_fg)
+                                        .child(if i18n.locale() == lc_core::Locale::ZhCn {
+                                            format!("仅右 +{added_lines}")
+                                        } else {
+                                            format!("R-Only +{added_lines}")
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.text_muted)
+                                    .child(format!("{right_lines} L")),
+                            ),
                     ),
             )
             .when(self.rt.show_minimap, |el| {
@@ -3228,7 +3300,7 @@ impl TextDiffView {
                                 }),
                             )
                             .when(is_bookmarked, |el| {
-                                el.child(icon_14(
+                                el.child(icon_12(
                                     IconName::Bookmark,
                                     if has_note { c.warning } else { c.accent },
                                 ))
@@ -3309,7 +3381,7 @@ impl TextDiffView {
                                         this.copy_hunk(hid, true, cx);
                                     }),
                                 )
-                                .child(icon_14(IconName::ArrowRight, c.text_primary)),
+                                .child(icon_12(IconName::ArrowRight, c.text_primary)),
                         )
                         .child(
                             div()
@@ -3332,7 +3404,7 @@ impl TextDiffView {
                                         this.copy_hunk(hid, false, cx);
                                     }),
                                 )
-                                .child(icon_14(IconName::ArrowLeft, c.text_primary)),
+                                .child(icon_12(IconName::ArrowLeft, c.text_primary)),
                         )
                     }),
             )
@@ -3569,7 +3641,7 @@ impl TextDiffView {
                 v_flex()
                     .id("td-lang-picker-card")
                     .absolute()
-                    .top(px(74.))
+                    .top(px(82.))
                     .left(px(340.))
                     .w(px(268.))
                     .max_h(px(340.))
@@ -3581,7 +3653,7 @@ impl TextDiffView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
-                            .h(px(36.))
+                            .h(px(38.))
                             .px(px(8.))
                             .gap(px(6.))
                             .items_center()
@@ -3590,7 +3662,7 @@ impl TextDiffView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.lang_filter_input).xsmall().appearance(false)),
+                                    .child(Input::new(&self.lang_filter_input).small().appearance(false)),
                             )
                             .child(
                                 div()

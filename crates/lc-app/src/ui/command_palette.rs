@@ -535,9 +535,9 @@ pub fn render_command_palette<V: 'static>(
                 // Search row
                 .child(
                     h_flex()
-                        .h(px(44.))
-                        .px(px(12.))
-                        .gap(px(8.))
+                        .h(px(46.))
+                        .px(px(14.))
+                        .gap(px(10.))
                         .items_center()
                         .child(icon_16(IconName::Search, colors.text_muted))
                         .child(
@@ -577,10 +577,10 @@ pub fn render_command_palette<V: 'static>(
                                     last_group = item.group.clone();
                                     rows.push(
                                         div()
-                                            .px(px(8.))
+                                            .px(px(10.))
                                             .pt(if ix == 0 { px(4.) } else { px(10.) })
                                             .pb(px(4.))
-                                            .text_xs()
+                                            .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(colors.text_muted)
                                             .child(item.group.clone())
@@ -604,8 +604,8 @@ pub fn render_command_palette<V: 'static>(
 
                                 let mut row = h_flex()
                                     .id(("palette-item", ix))
-                                    .h(px(34.))
-                                    .px(px(8.))
+                                    .h(px(36.))
+                                    .px(px(10.))
                                     .rounded(px(6.))
                                     .gap(px(10.))
                                     .items_center()
@@ -648,7 +648,7 @@ pub fn render_command_palette<V: 'static>(
                 // Footer key hint bar
                 .child(
                     h_flex()
-                        .h(px(32.))
+                        .h(px(34.))
                         .px(px(12.))
                         .bg(colors.surface_panel)
                         .items_center()

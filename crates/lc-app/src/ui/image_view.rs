@@ -24,7 +24,10 @@ use uuid::Uuid;
 use crate::theme::DiffThemeColors;
 use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+use crate::ui::{
+    BTN_CHIP_H, LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14,
+    side_diff_badge_compact, status_dot,
+};
 
 const IMAGE_PICK_FILTERS: &[FileFilter] = &[FileFilter::new(
     "Images",
@@ -475,7 +478,7 @@ impl ImageView {
         let i18n = self.rt.i18n();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(8.))
             .gap(px(6.))
@@ -486,7 +489,7 @@ impl ImageView {
             .child(
                 Button::new("img-browse-left")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.t("file.browse"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -496,8 +499,9 @@ impl ImageView {
             .child(
                 Button::new("img-swap")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
+                    .tooltip(i18n.pick("交换左右图片", "Swap left and right images"))
                     .on_click(cx.listener(|this, _, window, cx| this.swap_images(window, cx))),
             )
             .child(status_dot(c.add_gutter))
@@ -505,7 +509,7 @@ impl ImageView {
             .child(
                 Button::new("img-browse-right")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.t("file.browse"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -515,7 +519,7 @@ impl ImageView {
             .child(
                 Button::new("img-load")
                     .primary()
-                    .xsmall()
+                    .lc_action()
                     .icon(IconName::RefreshCw)
                     .label(i18n.pick("加载", "Load"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_from_inputs(window, cx))),
@@ -523,7 +527,7 @@ impl ImageView {
             .child(
                 Button::new("img-sample")
                     .ghost()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("示例", "Sample"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_sample(window, cx))),
             )
@@ -566,10 +570,10 @@ impl ImageView {
             // Row 1: 4 comparison modes + Zoom + Pan + Pixel Grid
             .child(
                 h_flex()
-                    .min_h(px(36.))
+                    .min_h(px(42.))
                     .w_full()
                     .px(px(8.))
-                    .py(px(4.))
+                    .py(px(6.))
                     .gap(px(6.))
                     .items_center()
                     .flex_wrap()
@@ -585,11 +589,11 @@ impl ImageView {
                                 let active = self.mode == m;
                                 h_flex()
                                     .id(id)
-                                    .px(px(8.))
-                                    .py(px(3.))
+                                    .h(px(BTN_CHIP_H))
+                                    .px(px(10.))
                                     .gap(px(5.))
                                     .items_center()
-                                    .rounded(px(4.))
+                                    .rounded(px(5.))
                                     .cursor_pointer()
                                     .bg(if active {
                                         c.surface_elevated
@@ -606,6 +610,7 @@ impl ImageView {
                                     .child(
                                         div()
                                             .text_xs()
+                                            .whitespace_nowrap()
                                             .font_weight(if active {
                                                 FontWeight::MEDIUM
                                             } else {
@@ -628,9 +633,10 @@ impl ImageView {
                     // Zoom presets
                     .child(
                         Button::new("img-zoom-out")
-                            .xsmall()
+                            .lc_icon()
                             .ghost()
                             .icon(IconName::ZoomOut)
+                            .tooltip(i18n.pick("缩小", "Zoom Out"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.zoom = (this.zoom * 0.5).clamp(0.25, 4.0);
                                 cx.notify();
@@ -639,7 +645,7 @@ impl ImageView {
                     .children(ZOOM_PRESETS.into_iter().enumerate().map(|(ix, z)| {
                         let active = (self.zoom - z).abs() < 0.01;
                         Button::new(("zoom-preset", ix))
-                            .xsmall()
+                            .lc_chip()
                             .when(active, |b| b.secondary())
                             .when(!active, |b| b.ghost())
                             .label(format!("{}%", (z * 100.0).round() as u32))
@@ -650,9 +656,10 @@ impl ImageView {
                     }))
                     .child(
                         Button::new("img-zoom-in")
-                            .xsmall()
+                            .lc_icon()
                             .ghost()
                             .icon(IconName::ZoomIn)
+                            .tooltip(i18n.pick("放大", "Zoom In"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.zoom = (this.zoom * 2.0).clamp(0.25, 4.0);
                                 cx.notify();
@@ -662,9 +669,10 @@ impl ImageView {
                     // Pan & Grid
                     .child(
                         Button::new("img-pan-left")
-                            .xsmall()
+                            .lc_icon_sm()
                             .ghost()
-                            .label("←")
+                            .icon(IconName::ArrowLeft)
+                            .tooltip(i18n.pick("向左平移", "Pan Left"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pan_x += 32.0;
                                 cx.notify();
@@ -672,9 +680,10 @@ impl ImageView {
                     )
                     .child(
                         Button::new("img-pan-up")
-                            .xsmall()
+                            .lc_icon_sm()
                             .ghost()
-                            .label("↑")
+                            .icon(IconName::ArrowUp)
+                            .tooltip(i18n.pick("向上平移", "Pan Up"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pan_y += 32.0;
                                 cx.notify();
@@ -682,9 +691,10 @@ impl ImageView {
                     )
                     .child(
                         Button::new("img-pan-down")
-                            .xsmall()
+                            .lc_icon_sm()
                             .ghost()
-                            .label("↓")
+                            .icon(IconName::ArrowDown)
+                            .tooltip(i18n.pick("向下平移", "Pan Down"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pan_y -= 32.0;
                                 cx.notify();
@@ -692,9 +702,10 @@ impl ImageView {
                     )
                     .child(
                         Button::new("img-pan-right")
-                            .xsmall()
+                            .lc_icon_sm()
                             .ghost()
-                            .label("→")
+                            .icon(IconName::ArrowRight)
+                            .tooltip(i18n.pick("向右平移", "Pan Right"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pan_x -= 32.0;
                                 cx.notify();
@@ -702,7 +713,7 @@ impl ImageView {
                     )
                     .child(
                         Button::new("img-pan-reset")
-                            .xsmall()
+                            .lc_icon_sm()
                             .ghost()
                             .icon(IconName::RotateCcw)
                             .tooltip(i18n.pick("重置平移与缩放", "Reset pan & zoom"))
@@ -715,7 +726,7 @@ impl ImageView {
                     )
                     .child(
                         Button::new("img-grid-toggle")
-                            .xsmall()
+                            .lc_chip()
                             .when(self.show_pixel_grid, |b| b.secondary())
                             .when(!self.show_pixel_grid, |b| b.ghost())
                             .icon(IconName::Grid2x2)
@@ -738,11 +749,13 @@ impl ImageView {
         let is_euclid = self.options.tolerance_metric == ToleranceMetric::Euclidean;
 
         let mut bar = h_flex()
-            .h(px(32.))
+            .min_h(px(38.))
             .w_full()
             .px(px(10.))
-            .gap(px(8.))
+            .py(px(5.))
+            .gap(px(6.))
             .items_center()
+            .flex_wrap()
             .bg(c.surface_panel);
 
         // Always show tolerance controls (live metrics depend on tolerance across all modes)
@@ -755,7 +768,7 @@ impl ImageView {
             )
             .child(
                 Button::new("tol-dec10")
-                    .xsmall()
+                    .lc_chip()
                     .ghost()
                     .label("-10")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -764,7 +777,7 @@ impl ImageView {
             )
             .child(
                 Button::new("tol-dec1")
-                    .xsmall()
+                    .lc_chip()
                     .ghost()
                     .label("-1")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -783,7 +796,7 @@ impl ImageView {
             )
             .child(
                 Button::new("tol-inc1")
-                    .xsmall()
+                    .lc_chip()
                     .ghost()
                     .label("+1")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -792,7 +805,7 @@ impl ImageView {
             )
             .child(
                 Button::new("tol-inc10")
-                    .xsmall()
+                    .lc_chip()
                     .ghost()
                     .label("+10")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -801,7 +814,7 @@ impl ImageView {
             )
             .children([0u8, 4, 16, 32, 64].into_iter().map(|preset| {
                 Button::new(("tol-p", preset as usize))
-                    .xsmall()
+                    .lc_chip()
                     .when(tol == preset, |b| b.secondary())
                     .when(tol != preset, |b| b.ghost())
                     .label(preset.to_string())
@@ -809,7 +822,7 @@ impl ImageView {
             }))
             .child(
                 Button::new("tol-metric")
-                    .xsmall()
+                    .lc_chip()
                     .ghost()
                     .label(if is_euclid {
                         i18n.pick("欧氏距离", "Euclidean")
@@ -843,7 +856,7 @@ impl ImageView {
                     )
                     .child(
                         Button::new("curtain-dec")
-                            .xsmall()
+                            .lc_chip()
                             .ghost()
                             .label("-10%")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -852,7 +865,7 @@ impl ImageView {
                     )
                     .child(
                         Button::new("curtain-dec2")
-                            .xsmall()
+                            .lc_chip()
                             .ghost()
                             .label("-2%")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -863,7 +876,7 @@ impl ImageView {
                         |(ix, r)| {
                             let active = (self.split_ratio - r).abs() < 0.02;
                             Button::new(("curtain-p", ix))
-                                .xsmall()
+                                .lc_chip()
                                 .when(active, |b| b.secondary())
                                 .when(!active, |b| b.ghost())
                                 .label(format!("{}%", (r * 100.0).round() as u32))
@@ -874,7 +887,7 @@ impl ImageView {
                     ))
                     .child(
                         Button::new("curtain-inc2")
-                            .xsmall()
+                            .lc_chip()
                             .ghost()
                             .label("+2%")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -883,7 +896,7 @@ impl ImageView {
                     )
                     .child(
                         Button::new("curtain-inc")
-                            .xsmall()
+                            .lc_chip()
                             .ghost()
                             .label("+10%")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -906,7 +919,7 @@ impl ImageView {
                     )
                     .child(
                         Button::new("onion-dec")
-                            .xsmall()
+                            .lc_chip()
                             .ghost()
                             .label("-10%")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -917,7 +930,7 @@ impl ImageView {
                         |(ix, op)| {
                             let active = (self.onion_opacity - op).abs() < 0.02;
                             Button::new(("onion-p", ix))
-                                .xsmall()
+                                .lc_chip()
                                 .when(active, |b| b.secondary())
                                 .when(!active, |b| b.ghost())
                                 .label(format!("{}%", (op * 100.0).round() as u32))
@@ -928,7 +941,7 @@ impl ImageView {
                     ))
                     .child(
                         Button::new("onion-inc")
-                            .xsmall()
+                            .lc_chip()
                             .ghost()
                             .label("+10%")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -941,7 +954,7 @@ impl ImageView {
                     .child(div().w(px(1.)).h(px(16.)).bg(c.border_default))
                     .child(
                         Button::new("heatmap-bbox")
-                            .xsmall()
+                            .lc_chip()
                             .when(self.show_diff_bbox, |b| b.secondary())
                             .when(!self.show_diff_bbox, |b| b.ghost())
                             .label(i18n.pick("显示差异框 (BBox)", "Diff BBox"))
@@ -984,7 +997,7 @@ impl ImageView {
         };
 
         h_flex()
-            .h(px(30.))
+            .h(px(32.))
             .w_full()
             .px(px(12.))
             .gap(px(16.))
@@ -1004,8 +1017,10 @@ impl ImageView {
             .when(!m.same_dimensions, |row| {
                 row.child(
                     div()
-                        .px(px(6.))
-                        .py(px(1.))
+                        .h(px(22.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
                         .rounded(px(4.))
                         .bg(c.conflict_bg)
                         .border_1()
@@ -1287,21 +1302,40 @@ impl ImageView {
                 .overflow_hidden()
                 .child(
                     h_flex()
-                        .h(px(24.))
+                        .h(px(26.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .bg(c.surface_panel)
                         .child(
-                            div()
-                                .text_xs()
-                                .font_family("Cascadia Code")
-                                .text_color(c.text_secondary)
-                                .child(format!(
-                                    "Left {}%  +  Right {}%",
-                                    ((1.0 - self.onion_opacity) * 100.0).round() as u32,
-                                    (self.onion_opacity * 100.0).round() as u32
-                                )),
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(status_dot(c.del_gutter))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Cascadia Code")
+                                        .text_color(c.text_secondary)
+                                        .child(format!(
+                                            "{} {}%",
+                                            i18n.pick("左侧", "Left"),
+                                            ((1.0 - self.onion_opacity) * 100.0).round() as u32
+                                        )),
+                                )
+                                .child(div().text_xs().text_color(c.text_muted).child("+"))
+                                .child(status_dot(c.add_gutter))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Cascadia Code")
+                                        .text_color(c.text_secondary)
+                                        .child(format!(
+                                            "{} {}%",
+                                            i18n.pick("右侧", "Right"),
+                                            (self.onion_opacity * 100.0).round() as u32
+                                        )),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -1453,14 +1487,47 @@ impl ImageView {
             .child(hairline_h(&c))
             .child(
                 h_flex()
-                    .h(px(24.))
+                    .h(px(26.))
                     .w_full()
                     .px(px(8.))
+                    .gap(px(4.))
                     .items_center()
                     .bg(c.surface_toolbar)
-                    .child(div().w(px(80.)).text_xs().text_color(c.text_muted).child("Tag"))
-                    .child(div().flex_1().text_xs().text_color(c.del_fg).child("Left"))
-                    .child(div().flex_1().text_xs().text_color(c.add_fg).child("Right")),
+                    .child(
+                        div()
+                            .w(px(80.))
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(i18n.pick("标签", "Tag")),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(status_dot(c.del_gutter))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.del_fg)
+                                    .child(i18n.pick("左侧", "Left")),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(status_dot(c.add_gutter))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.add_fg)
+                                    .child(i18n.pick("右侧", "Right")),
+                            ),
+                    ),
             )
             .child(hairline_h(&c))
             .child(
@@ -1469,56 +1536,73 @@ impl ImageView {
                     .flex_1()
                     .overflow_y_scroll()
                     .children(rows.into_iter().map(|row| {
-                        let row_bg = match row.status {
-                            DiffKind::Unchanged => c.surface_sidebar,
-                            DiffKind::Modified => c.mod_bg,
-                            DiffKind::Added => c.add_bg,
-                            DiffKind::Removed => c.del_bg,
-                            _ => c.surface_sidebar,
+                        let (row_bg, diff_status) = match row.status {
+                            DiffKind::Unchanged => (c.surface_sidebar, None),
+                            DiffKind::Modified => (c.mod_bg, Some(SideDiffStatus::Modified)),
+                            DiffKind::Added => (c.add_bg, Some(SideDiffStatus::RightOnly)),
+                            DiffKind::Removed => (c.del_bg, Some(SideDiffStatus::LeftOnly)),
+                            _ => (c.surface_sidebar, None),
                         };
                         let is_exif = row.category == MetadataCategory::Exif;
-                        h_flex()
-                            .min_h(px(26.))
+                        v_flex()
                             .w_full()
                             .px(px(8.))
-                            .py(px(3.))
-                            .gap(px(4.))
-                            .items_center()
+                            .py(px(4.))
+                            .gap(px(3.))
                             .bg(row_bg)
                             .border_b_1()
                             .border_color(c.border_subtle)
                             .child(
-                                div()
-                                    .w(px(80.))
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_weight(if is_exif {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_exif { c.accent } else { c.text_secondary })
-                                    .truncate()
-                                    .child(row.key),
+                                h_flex()
+                                    .w_full()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(80.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(if is_exif {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_exif {
+                                                c.accent
+                                            } else {
+                                                c.text_secondary
+                                            })
+                                            .truncate()
+                                            .child(row.key),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_family("Cascadia Code")
+                                            .text_color(c.text_primary)
+                                            .truncate()
+                                            .child(row.left_value.unwrap_or_else(|| "—".into())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_family("Cascadia Code")
+                                            .text_color(c.text_primary)
+                                            .truncate()
+                                            .child(row.right_value.unwrap_or_else(|| "—".into())),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .font_family("Cascadia Code")
-                                    .text_color(c.text_primary)
-                                    .truncate()
-                                    .child(row.left_value.unwrap_or_else(|| "—".into())),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .font_family("Cascadia Code")
-                                    .text_color(c.text_primary)
-                                    .truncate()
-                                    .child(row.right_value.unwrap_or_else(|| "—".into())),
-                            )
+                            .when_some(diff_status, |col, st| {
+                                col.child(h_flex().items_center().child(side_diff_badge_compact(
+                                    st,
+                                    self.rt.locale,
+                                    &c,
+                                )))
+                            })
                     }))
                     .when(!has_exif, |col| {
                         col.child(

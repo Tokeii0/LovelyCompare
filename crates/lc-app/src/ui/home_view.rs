@@ -12,7 +12,10 @@ use crate::i18n::I18n;
 use crate::state::{DropSide, ShellCommand, TabKind, WorkspaceState};
 use crate::theme::DiffThemeColors;
 use crate::ui::file_picker::pick_file_async;
-use crate::ui::{brand_mark_sized, hairline_h, icon_14, icon_16, keycap, section_heading, status_dot};
+use crate::ui::{
+    LcButtonExt as _, brand_mark_sized, hairline_h, icon_14, icon_16, keycap, section_heading,
+    status_dot,
+};
 
 /// Persistent input handles for the Home Launcher Quick Compare bar.
 pub struct HomeInputs {
@@ -160,7 +163,7 @@ pub fn render_home_view<V: 'static>(
                                 .child(
                                     Button::new("home-clipboard-compare")
                                         .ghost()
-                                        .small()
+                                        .lc_toolbar()
                                         .icon(IconName::ClipboardPaste)
                                         .label(i18n.t("clipboard.compare"))
                                         .tooltip("Ctrl+Shift+V")
@@ -179,7 +182,7 @@ pub fn render_home_view<V: 'static>(
                                 .child(
                                     Button::new("home-git-quick")
                                         .ghost()
-                                        .small()
+                                        .lc_toolbar()
                                         .icon(IconName::GitCompareArrows)
                                         .label(i18n.t("git.quick_compare"))
                                         .on_click({
@@ -198,12 +201,17 @@ pub fn render_home_view<V: 'static>(
                                     h_flex()
                                         .gap(px(6.))
                                         .items_center()
-                                        .px(px(8.))
+                                        .pl(px(10.))
+                                        .pr(px(6.))
                                         .h(px(28.))
                                         .rounded(px(6.))
                                         .bg(colors.surface_panel)
                                         .border_1()
                                         .border_color(colors.border_default)
+                                        .hover(|s| {
+                                            s.bg(colors.surface_hover)
+                                                .border_color(colors.border_strong)
+                                        })
                                         .cursor_pointer()
                                         .on_mouse_down(MouseButton::Left, {
                                             let dispatch = on_command.clone();
@@ -216,6 +224,7 @@ pub fn render_home_view<V: 'static>(
                                                 );
                                             })
                                         })
+                                        .child(icon_14(IconName::Search, colors.text_muted))
                                         .child(
                                             div()
                                                 .text_xs()
@@ -346,7 +355,7 @@ pub fn render_home_view<V: 'static>(
                                         .child(
                                             Button::new("home-browse-left")
                                                 .ghost()
-                                                .small()
+                                                .lc_icon()
                                                 .icon(IconName::FolderOpen)
                                                 .tooltip(i18n.t("file.browse"))
                                                 .on_click({
@@ -388,7 +397,7 @@ pub fn render_home_view<V: 'static>(
                                 .child(
                                     Button::new("home-swap-paths")
                                         .ghost()
-                                        .small()
+                                        .lc_icon()
                                         .icon(IconName::ArrowLeftRight)
                                         .tooltip(i18n.t("toolbar.swap_sides"))
                                         .on_click(cx.listener(move |_, _, window, cx| {
@@ -503,7 +512,7 @@ pub fn render_home_view<V: 'static>(
                                         .child(
                                             Button::new("home-browse-right")
                                                 .ghost()
-                                                .small()
+                                                .lc_icon()
                                                 .icon(IconName::FolderOpen)
                                                 .tooltip(i18n.t("file.browse"))
                                                 .on_click({
@@ -545,7 +554,9 @@ pub fn render_home_view<V: 'static>(
                                 .child(
                                     Button::new("home-quick-launch")
                                         .primary()
-                                        .small()
+                                        .lc_action()
+                                        .h(px(32.))
+                                        .px(px(14.))
                                         .label(i18n.t("session.quick_compare"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let l = left_input.read(cx).value().to_string();
@@ -671,7 +682,7 @@ pub fn render_home_view<V: 'static>(
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_sm()
+                                                                .text_size(px(12.5))
                                                                 .text_color(colors.text_primary)
                                                                 .truncate()
                                                                 .child(session.name.clone()),
@@ -680,7 +691,7 @@ pub fn render_home_view<V: 'static>(
                                                 .child(
                                                     Button::new(("home-del-saved", ix))
                                                         .ghost()
-                                                        .xsmall()
+                                                        .lc_icon_sm()
                                                         .icon(IconName::X)
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -783,7 +794,7 @@ pub fn render_home_view<V: 'static>(
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_size(px(12.5))
                                                                 .text_color(colors.text_primary)
                                                                 .truncate()
                                                                 .child(entry.label.clone()),
@@ -846,7 +857,7 @@ fn render_session_card_section<V: 'static>(
                                 .flex_1()
                                 .w_0()
                                 .min_w_0()
-                                .h(px(96.))
+                                .h(px(98.))
                                 .justify_start()
                                 .overflow_hidden()
                                 .p(px(12.))
@@ -886,6 +897,7 @@ fn render_session_card_section<V: 'static>(
                                         .w_full()
                                         .min_w_0()
                                         .text_xs()
+                                        .line_height(relative(1.4))
                                         .text_color(colors.text_secondary)
                                         .child(session_card_description(kind, i18n)),
                                 )

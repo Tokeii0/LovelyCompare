@@ -41,7 +41,12 @@ use crate::ui::diff_scrollbar::{
 use crate::ui::file_picker::{FileFilter, pick_file_async, pick_folder_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+use crate::ui::{
+    BTN_CHIP_H, BTN_SUBTAB_H, LcButtonExt as _, hairline_h, hairline_v, icon_12, icon_14, icon_15,
+    icon_16, status_dot,
+};
+
+const MATCH_ROW_HEIGHT_PX: f32 = 84.0;
 
 const PLAG_FILE_FILTERS: &[FileFilter] = &[
     FileFilter::new(
@@ -908,8 +913,9 @@ impl PlagiarismView {
         let has_report = self.last_report.is_some();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
+            .flex_shrink_0()
             .px(px(10.))
             .gap(px(8.))
             .items_center()
@@ -918,12 +924,13 @@ impl PlagiarismView {
             // Left: 3-mode segmented switcher
             .child(
                 h_flex()
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .p(px(2.))
-                    .rounded(px(6.))
+                    .rounded(px(7.))
                     .bg(c.surface_panel)
                     .border_1()
                     .border_color(c.border_default)
+                    .items_center()
                     .child(self.render_mode_tab(
                         "plag-mode-snippet",
                         PlagiarismScanMode::SnippetVsCorpus,
@@ -955,7 +962,7 @@ impl PlagiarismView {
                         el.child(
                             Button::new("plag-run-scan")
                                 .primary()
-                                .xsmall()
+                                .lc_action()
                                 .icon(IconName::Play)
                                 .label(i18n.pick("开始取证扫描", "Run Scan"))
                                 .on_click(cx.listener(|this, _, _, cx| this.run_scan(false, cx))),
@@ -965,7 +972,7 @@ impl PlagiarismView {
                         el.child(
                             Button::new("plag-cancel-scan")
                                 .danger()
-                                .xsmall()
+                                .lc_toolbar()
                                 .icon(IconName::Square)
                                 .label(i18n.pick("取消", "Cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx))),
@@ -974,7 +981,7 @@ impl PlagiarismView {
                     .child(
                         Button::new("plag-load-demo")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::RefreshCw)
                             .label(i18n.pick("加载示例", "Demo"))
                             .disabled(self.is_scanning)
@@ -988,15 +995,15 @@ impl PlagiarismView {
                                 this.run_scan(true, cx);
                             })),
                     )
-                    .child(div().h(px(16.)).w(px(1.)).bg(c.border_default))
+                    .child(div().h(px(18.)).w(px(1.)).bg(c.border_default))
                     .child(
                         h_flex()
-                            .gap(px(2.))
+                            .gap(px(4.))
                             .items_center()
                             .child(icon_14(IconName::Download, c.text_muted))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_xs()
                                     .text_color(c.text_muted)
                                     .pr(px(2.))
                                     .child(i18n.pick("导出", "Export")),
@@ -1013,7 +1020,7 @@ impl PlagiarismView {
                                     format!("plag-export-{}", fmt.extension()).into();
                                 Button::new(id_str)
                                     .ghost()
-                                    .xsmall()
+                                    .lc_toolbar()
                                     .label(fmt.label())
                                     .disabled(!has_report || self.is_scanning)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1036,11 +1043,12 @@ impl PlagiarismView {
         let active = self.scan_mode == mode;
         h_flex()
             .id(id)
-            .h(px(24.))
-            .px(px(8.))
-            .gap(px(5.))
+            .h(px(BTN_SUBTAB_H))
+            .px(px(10.))
+            .gap(px(6.))
+            .flex_shrink_0()
             .items_center()
-            .rounded(px(4.))
+            .rounded(px(6.))
             .cursor_pointer()
             .bg(if active { c.accent_subtle } else { gpui_kit::transparent_black() })
             .border_1()
@@ -1055,11 +1063,13 @@ impl PlagiarismView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_scan_mode(mode, cx);
             }))
-            .child(icon_14(icon, if active { c.accent } else { c.text_secondary }))
+            .child(icon_15(icon, if active { c.accent } else { c.text_secondary }))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_size(px(12.5))
+                    .line_height(relative(1.))
+                    .whitespace_nowrap()
+                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                     .text_color(if active { c.text_primary } else { c.text_secondary })
                     .child(label),
             )
@@ -1070,8 +1080,9 @@ impl PlagiarismView {
         let i18n = self.rt.i18n();
 
         h_flex()
-            .h(px(32.))
+            .h(px(38.))
             .w_full()
+            .flex_shrink_0()
             .px(px(10.))
             .gap(px(10.))
             .items_center()
@@ -1080,12 +1091,12 @@ impl PlagiarismView {
             // Left: threshold presets
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(icon_14(IconName::SlidersHorizontal, c.text_muted))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_xs()
                             .text_color(c.text_secondary)
                             .pr(px(2.))
                             .child(i18n.pick("阈值", "Threshold")),
@@ -1095,18 +1106,22 @@ impl PlagiarismView {
                         let pill_id: SharedString = format!("plag-thresh-{pct}").into();
                         div()
                             .id(pill_id)
-                            .h(px(20.))
-                            .px(px(6.))
+                            .h(px(BTN_CHIP_H))
+                            .px(px(9.))
                             .flex()
                             .items_center()
-                            .rounded(px(4.))
+                            .justify_center()
+                            .flex_shrink_0()
+                            .rounded(px(5.))
                             .cursor_pointer()
                             .bg(if active { c.accent } else { c.surface_editor })
                             .border_1()
                             .border_color(if active { c.accent } else { c.border_default })
-                            .text_size(px(11.))
+                            .text_xs()
+                            .line_height(relative(1.))
+                            .whitespace_nowrap()
                             .font_weight(if active {
-                                FontWeight::MEDIUM
+                                FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::NORMAL
                             })
@@ -1181,11 +1196,12 @@ impl PlagiarismView {
         let c = self.rt.colors;
         h_flex()
             .id(id)
-            .h(px(22.))
-            .px(px(7.))
-            .gap(px(4.))
+            .h(px(BTN_CHIP_H))
+            .px(px(9.))
+            .gap(px(5.))
+            .flex_shrink_0()
             .items_center()
-            .rounded(px(4.))
+            .rounded(px(5.))
             .cursor_pointer()
             .bg(if active { c.accent_subtle } else { c.surface_editor })
             .border_1()
@@ -1195,7 +1211,14 @@ impl PlagiarismView {
             .child(icon_14(icon, if active { c.accent } else { c.text_muted }))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_xs()
+                    .line_height(relative(1.))
+                    .whitespace_nowrap()
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(if active { c.text_primary } else { c.text_secondary })
                     .child(label),
             )
@@ -1291,7 +1314,7 @@ impl PlagiarismView {
                     // Target corpus roots row + language selector + collapse toggle
                     .child(
                         h_flex()
-                            .h(px(34.))
+                            .h(px(40.))
                             .w_full()
                             .px(px(10.))
                             .gap(px(6.))
@@ -1299,7 +1322,7 @@ impl PlagiarismView {
                             .child(icon_14(IconName::Search, c.accent))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c.text_secondary)
                                     .flex_shrink_0()
@@ -1309,12 +1332,12 @@ impl PlagiarismView {
                                 div()
                                     .flex_1()
                                     .min_w(px(160.))
-                                    .child(Input::new(&self.corpus_roots_input).xsmall().cleanable(true)),
+                                    .child(Input::new(&self.corpus_roots_input).small().cleanable(true)),
                             )
                             .child(
                                 Button::new("plag-corpus-browse-dir")
                                     .ghost()
-                                    .xsmall()
+                                    .lc_icon()
                                     .icon(IconName::FolderOpen)
                                     .tooltip(i18n.t("file.browse_folder"))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1329,7 +1352,7 @@ impl PlagiarismView {
                             .child(
                                 Button::new("plag-corpus-browse-file")
                                     .ghost()
-                                    .xsmall()
+                                    .lc_icon()
                                     .icon(IconName::FileArchive)
                                     .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1344,7 +1367,7 @@ impl PlagiarismView {
                             .child(
                                 Button::new("plag-snippet-lang")
                                     .ghost()
-                                    .xsmall()
+                                    .lc_toolbar()
                                     .icon(IconName::Code)
                                     .label(format!("{}: {lang_label}", i18n.pick("语言", "Lang")))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1354,7 +1377,7 @@ impl PlagiarismView {
                             .child(
                                 Button::new("plag-toggle-snippet-box")
                                     .ghost()
-                                    .xsmall()
+                                    .lc_toolbar()
                                     .icon(if self.snippet_editor_expanded {
                                         IconName::ChevronUp
                                     } else {
@@ -1389,7 +1412,7 @@ impl PlagiarismView {
                     .into_any_element()
             }
             PlagiarismScanMode::BatchDirectories => h_flex()
-                .h(px(36.))
+                .h(px(40.))
                 .w_full()
                 .bg(c.surface_panel)
                 .items_center()
@@ -1397,13 +1420,13 @@ impl PlagiarismView {
                     h_flex()
                         .flex_1()
                         .px(px(10.))
-                        .gap(px(4.))
+                        .gap(px(5.))
                         .items_center()
                         .min_w(px(0.))
                         .child(status_dot(c.del_gutter))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.text_secondary)
                                 .flex_shrink_0()
@@ -1413,12 +1436,12 @@ impl PlagiarismView {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .child(Input::new(&self.left_roots_input).xsmall().cleanable(true)),
+                                .child(Input::new(&self.left_roots_input).small().cleanable(true)),
                         )
                         .child(
                             Button::new("plag-left-browse-dir")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon()
                                 .icon(IconName::FolderOpen)
                                 .tooltip(i18n.t("file.browse_folder"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1433,7 +1456,7 @@ impl PlagiarismView {
                         .child(
                             Button::new("plag-left-browse-file")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon()
                                 .icon(IconName::FileArchive)
                                 .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1451,13 +1474,13 @@ impl PlagiarismView {
                     h_flex()
                         .flex_1()
                         .px(px(10.))
-                        .gap(px(4.))
+                        .gap(px(5.))
                         .items_center()
                         .min_w(px(0.))
                         .child(status_dot(c.add_gutter))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.text_secondary)
                                 .flex_shrink_0()
@@ -1467,12 +1490,12 @@ impl PlagiarismView {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .child(Input::new(&self.right_roots_input).xsmall().cleanable(true)),
+                                .child(Input::new(&self.right_roots_input).small().cleanable(true)),
                         )
                         .child(
                             Button::new("plag-right-browse-dir")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon()
                                 .icon(IconName::FolderOpen)
                                 .tooltip(i18n.t("file.browse_folder"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1487,7 +1510,7 @@ impl PlagiarismView {
                         .child(
                             Button::new("plag-right-browse-file")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon()
                                 .icon(IconName::FileArchive)
                                 .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1502,7 +1525,7 @@ impl PlagiarismView {
                 )
                 .into_any_element(),
             PlagiarismScanMode::PeerMatrix => h_flex()
-                .h(px(36.))
+                .h(px(40.))
                 .w_full()
                 .px(px(10.))
                 .gap(px(6.))
@@ -1511,7 +1534,7 @@ impl PlagiarismView {
                 .child(icon_14(IconName::Grid2x2, c.accent))
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c.text_secondary)
                         .flex_shrink_0()
@@ -1521,12 +1544,12 @@ impl PlagiarismView {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(Input::new(&self.peer_roots_input).xsmall().cleanable(true)),
+                        .child(Input::new(&self.peer_roots_input).small().cleanable(true)),
                 )
                 .child(
                     Button::new("plag-peer-browse-dir")
                         .ghost()
-                        .xsmall()
+                        .lc_icon()
                         .icon(IconName::FolderOpen)
                         .tooltip(i18n.t("file.browse_folder"))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1536,7 +1559,7 @@ impl PlagiarismView {
                 .child(
                     Button::new("plag-peer-browse-file")
                         .ghost()
-                        .xsmall()
+                        .lc_icon()
                         .icon(IconName::FileArchive)
                         .tooltip(i18n.pick("浏览文件 / ZIP / 文档...", "Browse File / ZIP / Doc..."))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1550,11 +1573,13 @@ impl PlagiarismView {
     fn render_summary_strip(&self) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let is_zh = i18n.locale() == Locale::ZhCn;
 
         if self.is_scanning {
             return h_flex()
-                .h(px(32.))
+                .h(px(34.))
                 .w_full()
+                .flex_shrink_0()
                 .px(px(12.))
                 .gap(px(8.))
                 .items_center()
@@ -1574,8 +1599,9 @@ impl PlagiarismView {
 
         if let Some(err) = &self.last_error {
             return h_flex()
-                .h(px(32.))
+                .h(px(34.))
                 .w_full()
+                .flex_shrink_0()
                 .px(px(12.))
                 .gap(px(8.))
                 .items_center()
@@ -1593,8 +1619,9 @@ impl PlagiarismView {
 
         let Some(rep) = &self.last_report else {
             return h_flex()
-                .h(px(32.))
+                .h(px(34.))
                 .w_full()
+                .flex_shrink_0()
                 .px(px(12.))
                 .gap(px(8.))
                 .items_center()
@@ -1618,9 +1645,16 @@ impl PlagiarismView {
             .map(|m| &m.left_digest)
             .or_else(|| rep.evidence_manifest.first().map(|e| &e.digest));
 
+        let files_value = if is_zh {
+            format!("左 {} / 右 {}", rep.left_file_count, rep.right_file_count)
+        } else {
+            format!("L {} / R {}", rep.left_file_count, rep.right_file_count)
+        };
+
         h_flex()
-            .h(px(32.))
+            .h(px(34.))
             .w_full()
+            .flex_shrink_0()
             .px(px(10.))
             .gap(px(10.))
             .items_center()
@@ -1635,13 +1669,17 @@ impl PlagiarismView {
                     .when(self.is_demo_result, |el| {
                         el.child(
                             div()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(3.))
+                                .h(px(20.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .rounded(px(4.))
                                 .bg(c.accent_subtle)
                                 .border_1()
                                 .border_color(c.accent)
-                                .text_size(px(10.))
+                                .text_size(px(10.5))
+                                .line_height(relative(1.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.accent)
                                 .child(i18n.pick("示例数据", "DEMO")),
@@ -1649,7 +1687,7 @@ impl PlagiarismView {
                     })
                     .child(metric_chip(
                         i18n.pick("扫描文件", "Files"),
-                        format!("{}/{}", rep.left_file_count, rep.right_file_count),
+                        files_value,
                         c.text_primary,
                         &c,
                     ))
@@ -1688,15 +1726,15 @@ impl PlagiarismView {
             // Right: Cryptographic evidence integrity badge (SHA-256 & BLAKE3)
             .child(
                 h_flex()
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .items_center()
                     .flex_shrink_0()
-                    .child(icon_14(IconName::ShieldCheck, c.success))
+                    .child(icon_12(IconName::ShieldCheck, c.success))
                     .when_some(active_digest, |el, d| {
                         el.child(
                             div()
                                 .font_family("Cascadia Code")
-                                .text_size(px(10.))
+                                .text_size(px(11.))
                                 .text_color(c.text_secondary)
                                 .child(format!(
                                     "SHA256:{}  B3:{}",
@@ -1723,7 +1761,7 @@ impl PlagiarismView {
             // Header
             .child(
                 h_flex()
-                    .h(px(28.))
+                    .h(px(32.))
                     .w_full()
                     .px(px(10.))
                     .items_center()
@@ -1736,15 +1774,15 @@ impl PlagiarismView {
                             .child(icon_14(IconName::Layers, c.accent))
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick("可疑相似对排行", "Ranked Suspicious Pairs")),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_xs()
                             .text_color(c.text_muted)
                             .child(format!("{match_count}")),
                     ),
@@ -1760,7 +1798,7 @@ impl PlagiarismView {
                     .child(icon_16(IconName::CheckCheck, c.success))
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(c.text_secondary)
                             .child(if self.last_report.is_some() {
                                 i18n.pick(
@@ -1833,7 +1871,7 @@ impl PlagiarismView {
 
                                         let item = v_flex()
                                             .id(("plag-match-row", idx))
-                                            .h(px(76.))
+                                            .h(px(MATCH_ROW_HEIGHT_PX))
                                             .w_full()
                                             .px(px(10.))
                                             .py(px(7.))
@@ -1871,17 +1909,26 @@ impl PlagiarismView {
                                                         .child(format!("#{}", idx + 1)),
                                                 )
                                                 .child(
-                                                    div()
+                                                    h_flex()
+                                                        .h(px(20.))
                                                         .px(px(6.))
-                                                        .py(px(1.))
-                                                        .rounded(px(3.))
+                                                        .gap(px(4.))
+                                                        .items_center()
+                                                        .flex_shrink_0()
+                                                        .rounded(px(4.))
                                                         .bg(risk_bg)
                                                         .border_1()
-                                                        .border_color(risk_fg)
-                                                        .text_size(px(10.))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(risk_fg)
-                                                        .child(risk_lbl),
+                                                        .border_color(risk_fg.opacity(0.45))
+                                                        .child(status_dot(risk_fg))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .line_height(relative(1.))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(risk_fg)
+                                                                .whitespace_nowrap()
+                                                                .child(risk_lbl),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
@@ -1897,7 +1944,7 @@ impl PlagiarismView {
                                         .child(
                                             Button::new(("plag-open-diff", idx))
                                                 .ghost()
-                                                .xsmall()
+                                                .lc_chip()
                                                 .icon(IconName::FileDiff)
                                                 .label(i18n.pick("文本对比", "Text Diff"))
                                                 .disabled(!can_open_diff)
@@ -1906,21 +1953,21 @@ impl PlagiarismView {
                                                 })),
                                         ),
                                 )
-                                // Row 2: Left ↔ Right file IDs
+                                // Row 2: Side-explicit Left ↔ Right file IDs
                                 .child(
                                     h_flex()
                                         .w_full()
-                                        .gap(px(4.))
+                                        .gap(px(5.))
                                         .items_center()
                                         .overflow_hidden()
                                         .child(
                                             div()
                                                 .font_family("Cascadia Code")
-                                                .text_size(px(11.))
+                                                .text_size(px(11.5))
                                                 .text_color(c.text_primary)
                                                 .truncate()
                                                 .child(format!(
-                                                    "{} ↔ {}",
+                                                    "L: {} ↔ R: {}",
                                                     pair.left_id, pair.right_id
                                                 )),
                                         ),
@@ -1931,7 +1978,7 @@ impl PlagiarismView {
                                         .w_full()
                                         .gap(px(8.))
                                         .items_center()
-                                        .text_size(px(10.))
+                                        .text_size(px(10.5))
                                         .text_color(c.text_secondary)
                                         .child(format!(
                                             "Winnow {:.0}%",
@@ -1967,7 +2014,7 @@ impl PlagiarismView {
                         &self.matches_scroll,
                         &self.matches_scrollbar_state,
                         match_count,
-                        76.0,
+                        MATCH_ROW_HEIGHT_PX,
                         match_segments,
                         cursor_ratio,
                         &c,
@@ -1994,7 +2041,7 @@ impl PlagiarismView {
                 .child(icon_16(IconName::ShieldCheck, c.text_muted))
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(c.text_secondary)
                         .child(i18n.pick(
                             "在左侧选择任意可疑相似对以检查 SHA-256/BLAKE3 证据与并排代码片段",
@@ -2037,21 +2084,29 @@ impl PlagiarismView {
                                     .min_w(px(0.))
                                     .overflow_hidden()
                                     .child(
-                                        div()
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded(px(4.))
+                                        h_flex()
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .gap(px(5.))
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .rounded(px(5.))
                                             .bg(risk_bg)
                                             .border_1()
-                                            .border_color(risk_fg)
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(risk_fg)
-                                            .flex_shrink_0()
-                                            .child(format!(
-                                                "{risk_lbl} {:.1}%",
-                                                pair.breakdown.overall * 100.0
-                                            )),
+                                            .border_color(risk_fg.opacity(0.45))
+                                            .child(status_dot(risk_fg))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .line_height(relative(1.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(risk_fg)
+                                                    .whitespace_nowrap()
+                                                    .child(format!(
+                                                        "{risk_lbl} {:.1}%",
+                                                        pair.breakdown.overall * 100.0
+                                                    )),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2060,7 +2115,10 @@ impl PlagiarismView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(c.text_primary)
                                             .truncate()
-                                            .child(format!("{} ↔ {}", pair.left_id, pair.right_id)),
+                                            .child(format!(
+                                                "L: {} ↔ R: {}",
+                                                pair.left_id, pair.right_id
+                                            )),
                                     ),
                             )
                             .child(
@@ -2070,13 +2128,16 @@ impl PlagiarismView {
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .px(px(6.))
-                                            .py(px(2.))
+                                            .h(px(22.))
+                                            .px(px(7.))
+                                            .flex()
+                                            .items_center()
                                             .rounded(px(4.))
                                             .bg(c.surface_editor)
                                             .border_1()
                                             .border_color(c.border_default)
-                                            .text_size(px(10.))
+                                            .text_size(px(11.))
+                                            .line_height(relative(1.))
                                             .text_color(c.text_secondary)
                                             .child(if pair.used_tree_sitter_ast {
                                                 "Tree-sitter AST"
@@ -2088,7 +2149,7 @@ impl PlagiarismView {
                                         el.child(
                                             Button::new("plag-inspector-open-diff")
                                                 .secondary()
-                                                .xsmall()
+                                                .lc_toolbar()
                                                 .icon(IconName::FileDiff)
                                                 .label(i18n.pick("打开文本对比", "Open Text Diff"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2150,6 +2211,7 @@ impl PlagiarismView {
                                 &pair.left_id,
                                 pair.left_language.display_name(),
                                 &pair.left_digest,
+                                c.del_gutter,
                                 &c,
                             ))
                             .child(digest_box(
@@ -2157,6 +2219,7 @@ impl PlagiarismView {
                                 &pair.right_id,
                                 pair.right_language.display_name(),
                                 &pair.right_digest,
+                                c.add_gutter,
                                 &c,
                             )),
                     ),
@@ -2165,7 +2228,7 @@ impl PlagiarismView {
             // Matched passages header
             .child(
                 h_flex()
-                    .h(px(28.))
+                    .h(px(32.))
                     .w_full()
                     .px(px(14.))
                     .items_center()
@@ -2178,8 +2241,8 @@ impl PlagiarismView {
                             .child(icon_14(IconName::Columns2, c.accent))
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(format!(
                                         "{} ({})",
@@ -2190,7 +2253,7 @@ impl PlagiarismView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_xs()
                             .text_color(c.text_muted)
                             .child(format!(
                                 "{} {} · {} {}",
@@ -2286,7 +2349,7 @@ impl PlagiarismView {
             // Passage header
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(34.))
                     .w_full()
                     .px(px(10.))
                     .items_center()
@@ -2298,7 +2361,7 @@ impl PlagiarismView {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(format!(
@@ -2308,22 +2371,31 @@ impl PlagiarismView {
                                     )),
                             )
                             .child(
-                                div()
+                                h_flex()
+                                    .h(px(20.))
                                     .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(3.))
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .rounded(px(4.))
                                     .bg(kind_bg)
                                     .border_1()
-                                    .border_color(kind_fg)
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(kind_fg)
-                                    .child(kind_lbl),
+                                    .border_color(kind_fg.opacity(0.45))
+                                    .child(status_dot(kind_fg))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .line_height(relative(1.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(kind_fg)
+                                            .whitespace_nowrap()
+                                            .child(kind_lbl),
+                                    ),
                             )
                             .child(
                                 div()
                                     .font_family("Cascadia Code")
-                                    .text_size(px(11.))
+                                    .text_size(px(11.5))
                                     .text_color(c.text_secondary)
                                     .child(format!(
                                         "L{}-{} ↔ R{}-{}",
@@ -2336,7 +2408,7 @@ impl PlagiarismView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_xs()
                             .text_color(c.text_secondary)
                             .child(format!(
                                 "{:.1}% · {} tokens",
@@ -2353,6 +2425,8 @@ impl PlagiarismView {
                     .items_start()
                     .bg(c.surface_editor)
                     .child(render_code_excerpt_pane(
+                        "L",
+                        c.del_gutter,
                         &pair.left_id,
                         passage.left_start_line,
                         passage.left_end_line,
@@ -2363,6 +2437,8 @@ impl PlagiarismView {
                     ))
                     .child(hairline_v(&c))
                     .child(render_code_excerpt_pane(
+                        "R",
+                        c.add_gutter,
                         &pair.right_id,
                         passage.right_start_line,
                         passage.right_end_line,
@@ -2408,7 +2484,10 @@ impl Render for PlagiarismView {
 // Compact UI Presentation Helpers
 // =============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn render_code_excerpt_pane(
+    side_prefix: &'static str,
+    dot_color: Hsla,
     label: &str,
     start_line: usize,
     end_line: usize,
@@ -2425,29 +2504,38 @@ fn render_code_excerpt_pane(
         .overflow_hidden()
         .child(
             h_flex()
-                .h(px(24.))
+                .h(px(26.))
                 .w_full()
                 .px(px(8.))
+                .gap(px(6.))
                 .items_center()
                 .justify_between()
                 .bg(c.surface_gutter)
                 .border_b_1()
                 .border_color(c.border_subtle)
                 .child(
-                    div()
-                        .font_family("Cascadia Code")
-                        .text_size(px(10.))
-                        .text_color(c.text_secondary)
-                        .truncate()
-                        .child(label.to_string()),
+                    h_flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(status_dot(dot_color))
+                        .child(
+                            div()
+                                .font_family("Cascadia Code")
+                                .text_size(px(11.))
+                                .text_color(c.text_secondary)
+                                .truncate()
+                                .child(format!("{side_prefix}: {label}")),
+                        ),
                 )
                 .child(
                     div()
                         .font_family("Cascadia Code")
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
                         .text_color(c.text_muted)
                         .flex_shrink_0()
-                        .child(format!("L{start_line}..={end_line}")),
+                        .child(format!("{side_prefix}{start_line}..={end_line}")),
                 ),
         )
         .child(
@@ -2475,7 +2563,7 @@ fn render_code_excerpt_pane(
                                 .pr(px(8.))
                                 .text_right()
                                 .font_family("Cascadia Code")
-                                .text_size(px(10.))
+                                .text_size(px(10.5))
                                 .text_color(c.text_muted)
                                 .child(line_no.to_string()),
                         )
@@ -2506,13 +2594,13 @@ fn metric_chip(
         .flex_shrink_0()
         .child(
             div()
-                .text_size(px(11.))
+                .text_xs()
                 .text_color(c.text_muted)
                 .child(format!("{label}:")),
         )
         .child(
             div()
-                .text_size(px(11.))
+                .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(value_color)
                 .child(value),
@@ -2521,19 +2609,27 @@ fn metric_chip(
 
 fn risk_count_pill(label: &str, count: usize, fg: Hsla, bg: Hsla) -> impl IntoElement {
     h_flex()
-        .px(px(6.))
-        .py(px(1.))
-        .gap(px(4.))
+        .h(px(22.))
+        .px(px(7.))
+        .gap(px(5.))
         .items_center()
         .rounded(px(4.))
         .bg(bg)
         .border_1()
-        .border_color(fg)
+        .border_color(fg.opacity(0.45))
         .flex_shrink_0()
-        .child(div().text_size(px(10.)).text_color(fg).child(label.to_string()))
+        .child(status_dot(fg))
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(11.))
+                .line_height(relative(1.))
+                .text_color(fg)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .line_height(relative(1.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .child(count.to_string()),
@@ -2554,13 +2650,13 @@ fn score_meter(label: &str, value: f64, bar_color: Hsla, c: &DiffThemeColors) ->
                 .items_center()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
                         .text_color(c.text_muted)
                         .child(label.to_string()),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c.text_primary)
                         .child(format!("{pct:.0}%")),
@@ -2587,13 +2683,14 @@ fn digest_box(
     artifact_id: &str,
     lang: &str,
     digest: &EvidenceDigest,
+    dot_color: Hsla,
     c: &DiffThemeColors,
 ) -> impl IntoElement {
     v_flex()
         .flex_1()
         .min_w(px(0.))
         .p(px(8.))
-        .gap(px(2.))
+        .gap(px(3.))
         .rounded(px(4.))
         .bg(c.surface_editor)
         .border_1()
@@ -2601,19 +2698,28 @@ fn digest_box(
         .child(
             h_flex()
                 .w_full()
+                .items_center()
                 .justify_between()
                 .gap(px(6.))
                 .child(
-                    div()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c.text_secondary)
-                        .truncate()
-                        .child(format!("{heading} · {artifact_id}")),
+                    h_flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(status_dot(dot_color))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_secondary)
+                                .truncate()
+                                .child(format!("{heading} · {artifact_id}")),
+                        ),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
                         .text_color(c.text_muted)
                         .flex_shrink_0()
                         .child(format!(
@@ -2625,7 +2731,7 @@ fn digest_box(
         .child(
             div()
                 .font_family("Cascadia Code")
-                .text_size(px(10.))
+                .text_size(px(10.5))
                 .text_color(c.text_muted)
                 .truncate()
                 .child(format!("SHA-256: {}", digest.sha256)),
@@ -2633,7 +2739,7 @@ fn digest_box(
         .child(
             div()
                 .font_family("Cascadia Code")
-                .text_size(px(10.))
+                .text_size(px(10.5))
                 .text_color(c.text_muted)
                 .truncate()
                 .child(format!("BLAKE3:  {}", digest.blake3)),
@@ -2651,9 +2757,13 @@ fn risk_style(risk: PlagiarismRisk, i18n: I18n, c: &DiffThemeColors) -> (&'stati
 
 fn match_kind_style(kind: MatchKind, i18n: I18n, c: &DiffThemeColors) -> (&'static str, Hsla, Hsla) {
     match kind {
-        MatchKind::Exact => (i18n.pick("精确复制", "Exact"), c.danger, c.del_bg),
+        MatchKind::Exact => (
+            i18n.pick("精确复制 (L=R)", "Exact Copy (L=R)"),
+            c.danger,
+            c.del_bg,
+        ),
         MatchKind::RenamedIdentifiers => (
-            i18n.pick("重命名抄袭", "Renamed Identifiers"),
+            i18n.pick("重命名抄袭 (L≠R)", "Renamed Identifiers"),
             c.warning,
             c.mod_bg,
         ),

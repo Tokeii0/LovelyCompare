@@ -41,7 +41,10 @@ use crate::ui::diff_scrollbar::{
 };
 use crate::ui::file_picker;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+use crate::ui::{
+    BTN_CHIP_H, LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_12, icon_14,
+    icon_16, side_diff_badge, status_dot,
+};
 
 /// Filter controlling which rows are displayed in the virtualized folder diff tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1117,7 +1120,7 @@ impl FolderView {
             .unwrap_or(VfsScheme::File);
 
         h_flex()
-            .h(px(40.))
+            .h(px(42.))
             .w_full()
             .px(px(12.))
             .gap(px(8.))
@@ -1139,7 +1142,7 @@ impl FolderView {
                     .child(
                         Button::new("folder-browse-left")
                             .ghost()
-                            .small()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
                             .tooltip(i18n.t("file.browse_folder"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1174,7 +1177,7 @@ impl FolderView {
             .child(
                 Button::new("folder-swap-sides")
                     .ghost()
-                    .small()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
                     .tooltip(i18n.pick("交换左右路径", "Swap left and right"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1197,7 +1200,7 @@ impl FolderView {
                     .child(
                         Button::new("folder-browse-right")
                             .ghost()
-                            .small()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
                             .tooltip(i18n.t("file.browse_folder"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1232,7 +1235,7 @@ impl FolderView {
             .child(if self.is_scanning {
                 Button::new("folder-cancel-scan")
                     .danger()
-                    .small()
+                    .lc_action()
                     .icon(IconName::Square)
                     .label(i18n.pick("取消", "Cancel"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1241,7 +1244,7 @@ impl FolderView {
             } else {
                 Button::new("folder-start-scan")
                     .primary()
-                    .small()
+                    .lc_action()
                     .icon(IconName::RefreshCw)
                     .label(i18n.pick("扫描对比", "Compare"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1263,14 +1266,15 @@ impl FolderView {
             let active = self.compare_mode == mode;
             div()
                 .id(id)
-                .px(px(6.))
-                .h(px(24.))
-                .rounded(px(4.))
+                .px(px(9.))
+                .h(px(BTN_CHIP_H))
+                .rounded(px(5.))
                 .flex()
                 .items_center()
                 .flex_shrink_0()
                 .cursor_pointer()
                 .text_xs()
+                .whitespace_nowrap()
                 .bg(if active { c.accent_subtle } else { c.surface_toolbar })
                 .text_color(if active { c.accent } else { c.text_secondary })
                 .border_1()
@@ -1296,14 +1300,15 @@ impl FolderView {
             let active = self.filter_preset == preset;
             div()
                 .id(id)
-                .px(px(6.))
-                .h(px(24.))
-                .rounded(px(4.))
+                .px(px(9.))
+                .h(px(BTN_CHIP_H))
+                .rounded(px(5.))
                 .flex()
                 .items_center()
                 .flex_shrink_0()
                 .cursor_pointer()
                 .text_xs()
+                .whitespace_nowrap()
                 .bg(if active { c.surface_active } else { c.surface_toolbar })
                 .text_color(if active { c.text_primary } else { c.text_secondary })
                 .border_1()
@@ -1329,14 +1334,15 @@ impl FolderView {
             let active = self.status_filter == filter;
             div()
                 .id(id)
-                .px(px(6.))
-                .h(px(24.))
-                .rounded(px(4.))
+                .px(px(9.))
+                .h(px(BTN_CHIP_H))
+                .rounded(px(5.))
                 .flex()
                 .items_center()
                 .flex_shrink_0()
                 .cursor_pointer()
                 .text_xs()
+                .whitespace_nowrap()
                 .bg(if active { c.accent_subtle } else { c.surface_panel })
                 .text_color(if active { c.accent } else { c.text_secondary })
                 .border_1()
@@ -1357,17 +1363,18 @@ impl FolderView {
         let orphan_count = counts.left_only + counts.right_only;
 
         h_flex()
-            .h(px(36.))
+            .min_h(px(40.))
             .w_full()
             .px(px(10.))
-            .gap(px(6.))
+            .py(px(6.))
+            .gap(px(5.))
             .bg(c.surface_toolbar)
             .items_center()
-            .overflow_x_hidden()
+            .flex_wrap()
             // Comparison modes
             .child(
                 h_flex()
-                    .gap(px(3.))
+                    .gap(px(4.))
                     .items_center()
                     .flex_shrink_0()
                     .child(mode_btn(
@@ -1391,15 +1398,16 @@ impl FolderView {
             .child(
                 div()
                     .id("folder-toggle-gitignore")
-                    .px(px(6.))
-                    .h(px(24.))
-                    .rounded(px(4.))
+                    .px(px(9.))
+                    .h(px(BTN_CHIP_H))
+                    .rounded(px(5.))
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .cursor_pointer()
                     .text_xs()
+                    .whitespace_nowrap()
                     .bg(if self.respect_gitignore {
                         c.accent_subtle
                     } else {
@@ -1437,7 +1445,7 @@ impl FolderView {
             // Filter presets
             .child(
                 h_flex()
-                    .gap(px(3.))
+                    .gap(px(4.))
                     .items_center()
                     .flex_shrink_0()
                     .child(preset_btn("preset-all", FilterPreset::None, i18n.pick("全部", "All")))
@@ -1448,10 +1456,10 @@ impl FolderView {
                         i18n.pick("忽略构建", "No Build"),
                     )),
             )
-            // Glob filter input (wide enough for full placeholder without flex collapse)
+            // Glob filter input
             .child(
                 div()
-                    .w(px(168.))
+                    .w(px(144.))
                     .flex_shrink_0()
                     .child(Input::new(&self.glob_input).small().cleanable(true)),
             )
@@ -1459,7 +1467,7 @@ impl FolderView {
             // Status filter pills
             .child(
                 h_flex()
-                    .gap(px(3.))
+                    .gap(px(4.))
                     .items_center()
                     .flex_shrink_0()
                     .child(filter_pill(
@@ -1475,7 +1483,7 @@ impl FolderView {
                     .child(filter_pill(
                         "status-orphan",
                         StatusFilter::OrphansOnly,
-                        format!("{} ({})", i18n.pick("孤立", "Orphans"), orphan_count),
+                        format!("{} ({})", i18n.pick("单侧", "L/R Only"), orphan_count),
                     ))
                     .child(filter_pill(
                         "status-equal",
@@ -1487,13 +1495,13 @@ impl FolderView {
             // Tree expand/collapse & Sync drawer toggle
             .child(
                 h_flex()
-                    .gap(px(3.))
+                    .gap(px(4.))
                     .items_center()
                     .flex_shrink_0()
                     .child(
                         Button::new("folder-expand-all")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::ChevronsUpDown)
                             .tooltip(i18n.pick("全部展开", "Expand All"))
                             .on_click(cx.listener(|this, _, _, cx| this.expand_all(cx))),
@@ -1501,7 +1509,7 @@ impl FolderView {
                     .child(
                         Button::new("folder-collapse-all")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::ChevronsDownUp)
                             .tooltip(i18n.pick("全部折叠", "Collapse All"))
                             .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
@@ -1509,15 +1517,16 @@ impl FolderView {
                     .child(
                         div()
                             .id("folder-toggle-watch")
-                            .px(px(7.))
-                            .h(px(24.))
-                            .rounded(px(4.))
+                            .px(px(9.))
+                            .h(px(BTN_CHIP_H))
+                            .rounded(px(5.))
                             .flex()
                             .items_center()
                             .flex_shrink_0()
                             .gap(px(5.))
                             .cursor_pointer()
                             .text_xs()
+                            .whitespace_nowrap()
                             .bg(if self.watch_handle.is_some() {
                                 c.add_bg
                             } else {
@@ -1562,8 +1571,9 @@ impl FolderView {
                     )
                     .child(
                         Button::new("folder-toggle-sync-bar")
-                            .ghost()
-                            .xsmall()
+                            .when(self.show_sync_bar, |b| b.secondary())
+                            .when(!self.show_sync_bar, |b| b.ghost())
+                            .lc_toolbar()
                             .icon(IconName::FolderSync)
                             .label(i18n.pick("同步", "Sync"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1583,13 +1593,14 @@ impl FolderView {
             let active = self.sync_direction == dir;
             div()
                 .id(id)
-                .px(px(8.))
-                .h(px(24.))
-                .rounded(px(4.))
+                .px(px(9.))
+                .h(px(BTN_CHIP_H))
+                .rounded(px(5.))
                 .flex()
                 .items_center()
                 .cursor_pointer()
                 .text_xs()
+                .whitespace_nowrap()
                 .bg(if active { c.accent_subtle } else { c.surface_panel })
                 .text_color(if active { c.accent } else { c.text_secondary })
                 .border_1()
@@ -1618,15 +1629,17 @@ impl FolderView {
         let selected_rel_l = selected.as_ref().map(|r| r.relative_path.clone());
 
         h_flex()
-            .h(px(36.))
+            .min_h(px(42.))
             .w_full()
             .px(px(12.))
+            .py(px(6.))
             .gap(px(8.))
             .bg(c.surface_panel)
             .items_center()
+            .flex_wrap()
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(icon_14(IconName::FolderSync, c.accent))
                     .child(dir_pill(
@@ -1660,14 +1673,15 @@ impl FolderView {
             .child(
                 div()
                     .id("sync-toggle-trash")
-                    .px(px(8.))
-                    .h(px(24.))
-                    .rounded(px(4.))
+                    .px(px(9.))
+                    .h(px(BTN_CHIP_H))
+                    .rounded(px(5.))
                     .flex()
                     .items_center()
                     .gap(px(5.))
                     .cursor_pointer()
                     .text_xs()
+                    .whitespace_nowrap()
                     .bg(if self.use_trash {
                         c.surface_elevated
                     } else {
@@ -1701,7 +1715,7 @@ impl FolderView {
             .child(
                 Button::new("sync-dry-run-preview")
                     .primary()
-                    .small()
+                    .lc_action()
                     .icon(IconName::Eye)
                     .label(i18n.pick("预览同步 (Dry-Run)", "Preview Sync (Dry-Run)"))
                     .disabled(self.last_compare.is_none() || self.is_scanning || self.is_syncing)
@@ -1718,7 +1732,7 @@ impl FolderView {
                     .child(
                         Button::new("row-copy-to-right")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::ArrowRight)
                             .label(i18n.pick("拷至右", "To R"))
                             .disabled(!can_copy_right)
@@ -1731,7 +1745,7 @@ impl FolderView {
                     .child(
                         Button::new("row-copy-to-left")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::ArrowLeft)
                             .label(i18n.pick("拷至左", "To L"))
                             .disabled(!can_copy_left)
@@ -1744,7 +1758,7 @@ impl FolderView {
                     .child(
                         Button::new("row-trash-left")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::Trash)
                             .label(i18n.pick("删左", "Del L"))
                             .disabled(!can_del_left)
@@ -1755,7 +1769,7 @@ impl FolderView {
                     .child(
                         Button::new("row-trash-right")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::Trash)
                             .label(i18n.pick("删右", "Del R"))
                             .disabled(!can_del_right)
@@ -1779,51 +1793,66 @@ impl FolderView {
             .font_weight(FontWeight::MEDIUM)
             .text_color(c.text_secondary)
             .child(
-                div()
+                h_flex()
                     .flex_1()
+                    .min_w_0()
                     .px(px(12.))
-                    .truncate()
-                    .child(i18n.pick("左侧路径 / 文件名", "Left Path / Name")),
+                    .gap(px(6.))
+                    .items_center()
+                    .child(status_dot(c.del_gutter))
+                    .child(
+                        div()
+                            .truncate()
+                            .child(i18n.pick("左侧路径 / 文件名", "Left Path / Name")),
+                    ),
             )
             .child(
                 div()
-                    .w(px(76.))
+                    .w(px(72.))
                     .px(px(6.))
                     .text_right()
                     .child(i18n.pick("大小", "Size")),
             )
             .child(
                 div()
-                    .w(px(116.))
+                    .w(px(112.))
                     .px(px(6.))
                     .child(i18n.pick("修改时间", "Modified")),
             )
             .child(hairline_v(&c))
             .child(
                 div()
-                    .w(px(108.))
+                    .w(px(184.))
+                    .flex_shrink_0()
                     .px(px(6.))
                     .text_center()
-                    .child(i18n.pick("状态 / 拷贝", "Status / Copy")),
+                    .child(i18n.pick("差异状态 / 拷贝", "Diff Status / Copy")),
             )
             .child(hairline_v(&c))
             .child(
-                div()
+                h_flex()
                     .flex_1()
+                    .min_w_0()
                     .px(px(12.))
-                    .truncate()
-                    .child(i18n.pick("右侧路径 / 文件名", "Right Path / Name")),
+                    .gap(px(6.))
+                    .items_center()
+                    .child(status_dot(c.add_gutter))
+                    .child(
+                        div()
+                            .truncate()
+                            .child(i18n.pick("右侧路径 / 文件名", "Right Path / Name")),
+                    ),
             )
             .child(
                 div()
-                    .w(px(76.))
+                    .w(px(72.))
                     .px(px(6.))
                     .text_right()
                     .child(i18n.pick("大小", "Size")),
             )
             .child(
                 div()
-                    .w(px(116.))
+                    .w(px(112.))
                     .px(px(6.))
                     .child(i18n.pick("修改时间", "Modified")),
             )
@@ -1902,7 +1931,7 @@ impl FolderView {
                             .child(
                                 Button::new("folder-demo-workspace")
                                     .primary()
-                                    .small()
+                                    .lc_action()
                                     .icon(IconName::Play)
                                     .label(i18n.pick("快速对比工作区目录", "Compare Workspace Crates"))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1912,7 +1941,7 @@ impl FolderView {
                             .child(
                                 Button::new("folder-demo-git")
                                     .secondary()
-                                    .small()
+                                    .lc_action()
                                     .icon(IconName::GitCompareArrows)
                                     .label(i18n.pick("对比 Git HEAD ↔ 工作区", "Compare Git HEAD <-> Worktree"))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1993,6 +2022,8 @@ impl FolderView {
                         row_count,
                         cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                             let c = this.rt.colors;
+                            let locale = this.rt.locale;
+                            let i18n = this.rt.i18n();
                             let mut items = Vec::with_capacity(range.len());
 
                             for idx in range {
@@ -2004,7 +2035,7 @@ impl FolderView {
                                     .as_deref()
                                     .is_some_and(|s| s == row.relative_path);
                     let row_bg = row_background(&row, is_selected, idx, &c);
-                    let (status_label, status_color) = status_badge_style(row.status, &c);
+                    let status_color = item_status_color(row.status, &c);
                     let indent = px(14. * row.depth as f32);
 
                     let left_present = row.left_uri.is_some();
@@ -2033,6 +2064,7 @@ impl FolderView {
 
                     let left_name_cell = h_flex()
                         .flex_1()
+                        .min_w_0()
                         .h_full()
                         .px(px(8.))
                         .pl(px(8.) + indent)
@@ -2049,7 +2081,7 @@ impl FolderView {
                                 .justify_center()
                                 .flex_shrink_0()
                                 .cursor_pointer()
-                                .child(icon_14(
+                                .child(icon_12(
                                     if row.is_collapsed {
                                         IconName::ChevronRight
                                     } else {
@@ -2099,6 +2131,7 @@ impl FolderView {
 
                     let right_name_cell = h_flex()
                         .flex_1()
+                        .min_w_0()
                         .h_full()
                         .px(px(8.))
                         .pl(px(8.) + indent)
@@ -2115,7 +2148,7 @@ impl FolderView {
                                 .justify_center()
                                 .flex_shrink_0()
                                 .cursor_pointer()
-                                .child(icon_14(
+                                .child(icon_12(
                                     if row.is_collapsed {
                                         IconName::ChevronRight
                                     } else {
@@ -2171,24 +2204,26 @@ impl FolderView {
                         && row.status.is_difference();
 
                     let center_cell = h_flex()
-                        .w(px(108.))
+                        .w(px(184.))
+                        .flex_shrink_0()
                         .h_full()
-                        .px(px(4.))
+                        .px(px(5.))
                         .gap(px(4.))
                         .items_center()
-                        .justify_center()
+                        .justify_between()
                         .child(if can_quick_r {
                             div()
                                 .id(("qcopy-r", idx))
-                                .w(px(20.))
-                                .h(px(20.))
-                                .rounded(px(3.))
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(c.surface_active))
-                                .child(icon_14(IconName::ArrowRight, c.accent))
+                                .child(icon_12(IconName::ArrowRight, c.accent))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |view, _, _, cx| {
@@ -2202,39 +2237,29 @@ impl FolderView {
                                 )
                                 .into_any_element()
                         } else {
-                            div().w(px(20.)).into_any_element()
+                            div().w(px(22.)).flex_shrink_0().into_any_element()
                         })
                         .child(
-                            h_flex()
-                                .w(px(48.))
-                                .h(px(18.))
-                                .rounded(px(3.))
-                                .bg(c.surface_panel)
-                                .border_1()
-                                .border_color(c.border_subtle)
+                            div()
+                                .flex_1()
+                                .flex()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(3.))
-                                .child(status_dot(status_color))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(status_color)
-                                        .child(status_label),
-                                ),
+                                .child(render_folder_status_badge(row.status, locale, i18n, &c)),
                         )
                         .child(if can_quick_l {
                             div()
                                 .id(("qcopy-l", idx))
-                                .w(px(20.))
-                                .h(px(20.))
-                                .rounded(px(3.))
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(c.surface_active))
-                                .child(icon_14(IconName::ArrowLeft, c.accent))
+                                .child(icon_12(IconName::ArrowLeft, c.accent))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |view, _, _, cx| {
@@ -2248,7 +2273,7 @@ impl FolderView {
                                 )
                                 .into_any_element()
                         } else {
-                            div().w(px(20.)).into_any_element()
+                            div().w(px(22.)).flex_shrink_0().into_any_element()
                         });
 
                     let el = h_flex()
@@ -2286,7 +2311,7 @@ impl FolderView {
                         .child(left_name_cell)
                         .child(
                             div()
-                                .w(px(76.))
+                                .w(px(72.))
                                 .px(px(6.))
                                 .text_xs()
                                 .text_right()
@@ -2300,7 +2325,7 @@ impl FolderView {
                         )
                         .child(
                             div()
-                                .w(px(116.))
+                                .w(px(112.))
                                 .px(px(6.))
                                 .text_xs()
                                 .text_color(c.text_muted)
@@ -2312,7 +2337,7 @@ impl FolderView {
                         .child(right_name_cell)
                         .child(
                             div()
-                                .w(px(76.))
+                                .w(px(72.))
                                 .px(px(6.))
                                 .text_xs()
                                 .text_right()
@@ -2326,7 +2351,7 @@ impl FolderView {
                         )
                         .child(
                             div()
-                                .w(px(116.))
+                                .w(px(112.))
                                 .px(px(6.))
                                 .text_xs()
                                 .text_color(c.text_muted)
@@ -2445,7 +2470,7 @@ impl FolderView {
                             .child(
                                 Button::new("dry-run-close-x")
                                     .ghost()
-                                    .xsmall()
+                                    .lc_icon_sm()
                                     .icon(IconName::X)
                                     .disabled(self.is_syncing)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2463,7 +2488,7 @@ impl FolderView {
                             .gap(px(8.))
                             .items_center()
                             .bg(if plan.use_trash { c.surface_toolbar } else { c.del_bg })
-                            .child(icon_16(
+                            .child(icon_14(
                                 if plan.use_trash {
                                     IconName::ShieldCheck
                                 } else {
@@ -2595,12 +2620,14 @@ impl FolderView {
                                             .border_color(c.border_subtle)
                                             .child(
                                                 div()
-                                                    .w(px(96.))
+                                                    .w(px(108.))
+                                                    .flex_shrink_0()
                                                     .px(px(6.))
-                                                    .py(px(1.))
-                                                    .rounded(px(3.))
+                                                    .py(px(2.))
+                                                    .rounded(px(4.))
                                                     .bg(c.surface_toolbar)
                                                     .text_xs()
+                                                    .whitespace_nowrap()
                                                     .text_color(tone)
                                                     .child(tag),
                                             )
@@ -2677,7 +2704,7 @@ impl FolderView {
                                     .child(
                                         Button::new("dry-run-cancel")
                                             .ghost()
-                                            .small()
+                                            .lc_toolbar()
                                             .label(i18n.pick("取消", "Cancel"))
                                             .disabled(self.is_syncing)
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2688,7 +2715,7 @@ impl FolderView {
                                     .child(
                                         Button::new("dry-run-confirm-execute")
                                             .primary()
-                                            .small()
+                                            .lc_action()
                                             .icon(IconName::Check)
                                             .label(i18n.pick("确认执行同步", "Confirm & Execute Sync"))
                                             .disabled(!can_execute)
@@ -2726,7 +2753,7 @@ impl Render for FolderView {
                                     .child(hairline_h(&c))
                                     .child(
                                         h_flex()
-                                            .h(px(26.))
+                                            .h(px(32.))
                                             .w_full()
                                             .px(px(12.))
                                             .gap(px(6.))
@@ -2750,7 +2777,7 @@ impl Render for FolderView {
                                             .child(
                                                 Button::new("dismiss-sync-summary")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .lc_icon_sm()
                                                     .icon(IconName::X)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.last_sync_summary = None;
@@ -2889,8 +2916,8 @@ fn mode_tag(mode: ComparisonMode) -> &'static str {
 fn scheme_badge(scheme: VfsScheme, c: &DiffThemeColors) -> impl IntoElement {
     let is_virtual = scheme != VfsScheme::File;
     div()
-        .px(px(6.))
-        .h(px(22.))
+        .px(px(7.))
+        .h(px(24.))
         .rounded(px(4.))
         .flex()
         .items_center()
@@ -2969,18 +2996,100 @@ fn row_background(
     }
 }
 
-fn status_badge_style(status: ItemStatus, c: &DiffThemeColors) -> (&'static str, Hsla) {
+fn item_status_color(status: ItemStatus, c: &DiffThemeColors) -> Hsla {
     match status {
-        ItemStatus::Equal => ("=", c.text_muted),
-        ItemStatus::ContentEqual => ("≈", c.success),
-        ItemStatus::LeftOnly => ("L+", c.del_fg),
-        ItemStatus::RightOnly => ("R+", c.add_fg),
-        ItemStatus::LeftNewer => ("L>", c.mod_fg),
-        ItemStatus::RightNewer => ("<R", c.mod_fg),
-        ItemStatus::Different => ("≠", c.mod_fg),
-        ItemStatus::BinaryDifferent => ("BIN", c.danger),
-        ItemStatus::Error => ("ERR", c.danger),
-        ItemStatus::Filtered | ItemStatus::Pending => ("·", c.text_disabled),
+        ItemStatus::Equal => c.text_muted,
+        ItemStatus::ContentEqual => c.success,
+        ItemStatus::LeftOnly => c.del_fg,
+        ItemStatus::RightOnly => c.add_fg,
+        ItemStatus::LeftNewer | ItemStatus::RightNewer | ItemStatus::Different => c.mod_fg,
+        ItemStatus::BinaryDifferent | ItemStatus::Error => c.danger,
+        ItemStatus::Filtered | ItemStatus::Pending => c.text_disabled,
+    }
+}
+
+fn render_folder_status_badge(
+    status: ItemStatus,
+    locale: lc_core::Locale,
+    i18n: I18n,
+    c: &DiffThemeColors,
+) -> AnyElement {
+    match status {
+        ItemStatus::LeftOnly => side_diff_badge(SideDiffStatus::LeftOnly, locale, c).into_any_element(),
+        ItemStatus::RightOnly => {
+            side_diff_badge(SideDiffStatus::RightOnly, locale, c).into_any_element()
+        }
+        ItemStatus::Different => {
+            side_diff_badge(SideDiffStatus::Modified, locale, c).into_any_element()
+        }
+        ItemStatus::Equal => side_diff_badge(SideDiffStatus::Same, locale, c).into_any_element(),
+        other => {
+            let (dot, bg, fg, border, label) = match other {
+                ItemStatus::ContentEqual => (
+                    c.success,
+                    c.add_bg,
+                    c.success,
+                    c.success.opacity(0.35),
+                    i18n.pick("内容相同", "Content ="),
+                ),
+                ItemStatus::LeftNewer => (
+                    c.mod_gutter,
+                    c.mod_bg,
+                    c.mod_fg,
+                    c.mod_gutter.opacity(0.35),
+                    i18n.pick("左侧较新", "Left Newer"),
+                ),
+                ItemStatus::RightNewer => (
+                    c.mod_gutter,
+                    c.mod_bg,
+                    c.mod_fg,
+                    c.mod_gutter.opacity(0.35),
+                    i18n.pick("右侧较新", "Right Newer"),
+                ),
+                ItemStatus::BinaryDifferent => (
+                    c.danger,
+                    c.conflict_bg,
+                    c.danger,
+                    c.danger.opacity(0.4),
+                    i18n.pick("二进制异", "Bin Diff"),
+                ),
+                ItemStatus::Error => (
+                    c.danger,
+                    c.conflict_bg,
+                    c.danger,
+                    c.danger.opacity(0.45),
+                    i18n.pick("读取错误", "Error"),
+                ),
+                _ => (
+                    c.text_disabled,
+                    c.surface_panel,
+                    c.text_muted,
+                    c.border_default,
+                    "—",
+                ),
+            };
+            h_flex()
+                .h(px(22.))
+                .px(px(7.))
+                .gap(px(5.))
+                .rounded(px(4.))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .items_center()
+                .flex_shrink_0()
+                .child(status_dot(dot))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(relative(1.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .into_any_element()
+        }
     }
 }
 

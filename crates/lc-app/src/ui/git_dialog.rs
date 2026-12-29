@@ -21,7 +21,7 @@ use lc_vfs::{
 
 use crate::state::TabKind;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, icon_14, status_dot};
+use crate::ui::{BTN_CHIP_H, LcButtonExt as _, hairline_h, icon_14, status_dot};
 
 /// Which side (`Left` or `Right`) receives the next clicked Git reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -334,13 +334,18 @@ impl GitPanelView {
         div()
             .id(id)
             .flex_1()
-            .h(px(24.))
-            .rounded(px(4.))
+            .h(px(BTN_CHIP_H))
+            .rounded(px(5.))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .text_xs()
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
             .bg(if active { c.accent_subtle } else { c.surface_panel })
             .text_color(if active { c.accent } else { c.text_secondary })
             .border_1()
@@ -432,18 +437,19 @@ impl GitPanelView {
             // Compact one-click L / R assigners
             .child(
                 h_flex()
-                    .gap(px(3.))
+                    .gap(px(4.))
                     .flex_shrink_0()
                     .child(
                         div()
                             .id(("git-set-l", id.1))
-                            .w(px(18.))
-                            .h(px(18.))
-                            .rounded(px(3.))
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(4.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .bg(if is_left { c.del_bg } else { c.surface_panel })
                             .text_color(if is_left { c.del_fg } else { c.text_muted })
                             .border_1()
@@ -460,13 +466,14 @@ impl GitPanelView {
                     .child(
                         div()
                             .id(("git-set-r", id.1))
-                            .w(px(18.))
-                            .h(px(18.))
-                            .rounded(px(3.))
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(4.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .bg(if is_right { c.add_bg } else { c.surface_panel })
                             .text_color(if is_right { c.add_fg } else { c.text_muted })
                             .border_1()
@@ -668,7 +675,7 @@ impl Render for GitPanelView {
                                 .child(
                                     Button::new("git-range-close")
                                         .ghost()
-                                        .xsmall()
+                                        .lc_icon_sm()
                                         .icon(IconName::X)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.range_review = None;
@@ -888,7 +895,7 @@ impl Render for GitPanelView {
                             .child(
                                 Button::new("git-repo-refresh")
                                     .ghost()
-                                    .small()
+                                    .lc_icon()
                                     .icon(IconName::RefreshCw)
                                     .disabled(self.is_loading)
                                     .tooltip(i18n.pick("刷新仓库", "Refresh repository"))
@@ -966,7 +973,7 @@ impl Render for GitPanelView {
                     .child(
                         Button::new("git-quick-worktree-head")
                             .secondary()
-                            .small()
+                            .lc_toolbar()
                             .w_full()
                             .icon(IconName::GitCompareArrows)
                             .label(i18n.pick("工作区 ↔ HEAD", "Worktree <-> HEAD"))
@@ -978,7 +985,7 @@ impl Render for GitPanelView {
                     .child(
                         Button::new("git-quick-index-head")
                             .ghost()
-                            .small()
+                            .lc_toolbar()
                             .w_full()
                             .icon(IconName::GitBranch)
                             .label(i18n.pick("暂存区 ↔ HEAD", "Staged <-> HEAD"))
@@ -1007,7 +1014,7 @@ impl Render for GitPanelView {
                             .child(
                                 Button::new("git-swap-refs")
                                     .ghost()
-                                    .xsmall()
+                                    .lc_icon_sm()
                                     .icon(IconName::ArrowLeftRight)
                                     .tooltip(i18n.pick("交换左右引用", "Swap refs"))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1105,7 +1112,7 @@ impl Render for GitPanelView {
                     .child(
                         Button::new("git-compare-selected-refs")
                             .primary()
-                            .small()
+                            .lc_action()
                             .w_full()
                             .icon(IconName::GitCompareArrows)
                             .label(i18n.pick("对比所选双引用", "Compare Selected Refs"))
@@ -1119,7 +1126,7 @@ impl Render for GitPanelView {
                     .child(
                         Button::new("git-range-review-btn")
                             .secondary()
-                            .small()
+                            .lc_toolbar()
                             .w_full()
                             .icon(IconName::GitCommitHorizontal)
                             .disabled(!has_repo || self.range_loading)

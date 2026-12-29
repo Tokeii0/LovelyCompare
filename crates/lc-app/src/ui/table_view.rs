@@ -38,7 +38,10 @@ use crate::ui::diff_scrollbar::{
 use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+use crate::ui::{
+    BTN_CHIP_H, LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14, side_diff_badge,
+    side_diff_badge_compact, status_dot,
+};
 
 const TABLE_PICK_FILTERS: &[FileFilter] = &[
     FileFilter::new(
@@ -732,7 +735,7 @@ impl TableView {
                 let diffs = s.added_nodes + s.removed_nodes + s.modified_nodes + s.type_changed_nodes;
                 let summary = if i18n.locale() == lc_core::Locale::ZhCn {
                     format!(
-                        "{:?} · {} 节点 · +{} -{} ~{} · 类型变更 {} · 忽略键序 {}",
+                        "{:?} · {} 节点 · 右增 +{} · 左独 -{} · 修改 ~{} · 类型变更 {} · 忽略键序 {}",
                         res.format,
                         s.total_nodes,
                         s.added_nodes,
@@ -743,7 +746,7 @@ impl TableView {
                     )
                 } else {
                     format!(
-                        "{:?} · {} nodes · +{} -{} ~{} · {} type changes · {} key-order ignored",
+                        "{:?} · {} nodes · R+{} · L-{} · ~{} · {} type changes · {} key-order ignored",
                         res.format,
                         s.total_nodes,
                         s.added_nodes,
@@ -1071,7 +1074,7 @@ impl TableView {
         let i18n = self.rt.i18n();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(8.))
             .gap(px(6.))
@@ -1082,7 +1085,7 @@ impl TableView {
             .child(
                 Button::new("tbl-browse-left")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.pick(
                         "浏览左侧表格/大数据/结构化文件...",
@@ -1093,7 +1096,7 @@ impl TableView {
             .child(
                 Button::new("tbl-swap")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
                     .tooltip(i18n.pick("交换左右路径", "Swap left and right"))
                     .on_click(cx.listener(|this, _, window, cx| this.swap_paths(window, cx))),
@@ -1103,7 +1106,7 @@ impl TableView {
             .child(
                 Button::new("tbl-browse-right")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.pick(
                         "浏览右侧表格/大数据/结构化文件...",
@@ -1114,7 +1117,7 @@ impl TableView {
             .child(
                 Button::new("tbl-load")
                     .primary()
-                    .xsmall()
+                    .lc_action()
                     .icon(IconName::RefreshCw)
                     .label(i18n.pick("加载", "Load"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_from_inputs(window, cx))),
@@ -1122,7 +1125,7 @@ impl TableView {
             .child(
                 Button::new("tbl-sample")
                     .ghost()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("示例", "Sample"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_sample(window, cx))),
             )
@@ -1133,10 +1136,10 @@ impl TableView {
         let i18n = self.rt.i18n();
 
         let mut bar = h_flex()
-            .min_h(px(36.))
+            .min_h(px(42.))
             .w_full()
             .px(px(8.))
-            .py(px(4.))
+            .py(px(6.))
             .gap(px(6.))
             .items_center()
             .flex_wrap()
@@ -1217,7 +1220,7 @@ impl TableView {
             bar = bar
                 .child(
                     Button::new("tbl-filter-all")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.table_filter == DiffFilterMode::All, |b| b.secondary())
                         .when(self.table_filter != DiffFilterMode::All, |b| b.ghost())
                         .label(i18n.pick("全部", "All"))
@@ -1229,7 +1232,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("tbl-filter-diff")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.table_filter == DiffFilterMode::DiffsOnly, |b| b.secondary())
                         .when(self.table_filter != DiffFilterMode::DiffsOnly, |b| b.ghost())
                         .label(i18n.pick("仅差异", "Diffs"))
@@ -1241,7 +1244,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("tbl-filter-same")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.table_filter == DiffFilterMode::SameOnly, |b| b.secondary())
                         .when(self.table_filter != DiffFilterMode::SameOnly, |b| b.ghost())
                         .label(i18n.pick("仅相同", "Same"))
@@ -1253,7 +1256,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("tbl-tol-cycle")
-                        .xsmall()
+                        .lc_chip()
                         .when(tol.is_some(), |b| b.secondary())
                         .when(tol.is_none(), |b| b.ghost())
                         .icon(IconName::SlidersHorizontal)
@@ -1277,7 +1280,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("tbl-ignore-case")
-                        .xsmall()
+                        .lc_chip()
                         .when(ign_case, |b| b.secondary())
                         .when(!ign_case, |b| b.ghost())
                         .label("Aa")
@@ -1292,7 +1295,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("tbl-ignore-ws")
-                        .xsmall()
+                        .lc_chip()
                         .when(ign_ws, |b| b.secondary())
                         .when(!ign_ws, |b| b.ghost())
                         .label(i18n.pick("忽略空白", "Trim WS"))
@@ -1306,7 +1309,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("tbl-sort-before")
-                        .xsmall()
+                        .lc_chip()
                         .when(sort_before, |b| b.secondary())
                         .when(!sort_before, |b| b.ghost())
                         .icon(IconName::ArrowDownAZ)
@@ -1322,7 +1325,7 @@ impl TableView {
                 .when(hidden_count > 0, |row| {
                     row.child(
                         Button::new("tbl-unhide-cols")
-                            .xsmall()
+                            .lc_chip()
                             .ghost()
                             .icon(IconName::Eye)
                             .label(format!(
@@ -1335,7 +1338,7 @@ impl TableView {
                 .child(div().flex_1())
                 .child(
                     Button::new("tbl-undo")
-                        .xsmall()
+                        .lc_icon()
                         .ghost()
                         .icon(IconName::Undo2)
                         .disabled(!can_undo)
@@ -1351,7 +1354,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("tbl-redo")
-                        .xsmall()
+                        .lc_icon()
                         .ghost()
                         .icon(IconName::Redo2)
                         .disabled(!can_redo)
@@ -1367,7 +1370,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("tbl-export-csv")
-                        .xsmall()
+                        .lc_toolbar()
                         .secondary()
                         .icon(IconName::Download)
                         .label(i18n.pick("导出 CSV", "Export CSV"))
@@ -1386,7 +1389,7 @@ impl TableView {
                 // Tree <-> Raw toggle
                 .child(
                     Button::new("str-view-tree")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.structured_view_mode == StructuredViewMode::Tree, |b| {
                             b.secondary()
                         })
@@ -1402,7 +1405,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("str-view-raw")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.structured_view_mode == StructuredViewMode::Raw, |b| {
                             b.secondary()
                         })
@@ -1419,7 +1422,7 @@ impl TableView {
                 .child(div().w(px(1.)).h(px(18.)).bg(c.border_default))
                 .child(
                     Button::new("str-filter-all")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.structured_filter == DiffFilterMode::All, |b| b.secondary())
                         .when(self.structured_filter != DiffFilterMode::All, |b| b.ghost())
                         .label(i18n.pick("全部", "All"))
@@ -1431,7 +1434,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("str-filter-diff")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.structured_filter == DiffFilterMode::DiffsOnly, |b| {
                             b.secondary()
                         })
@@ -1445,7 +1448,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("str-filter-same")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.structured_filter == DiffFilterMode::SameOnly, |b| {
                             b.secondary()
                         })
@@ -1459,7 +1462,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("str-ignore-order")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.structured_options.ignore_key_order, |b| b.secondary())
                         .when(!self.structured_options.ignore_key_order, |b| b.ghost())
                         .label(i18n.pick("忽略键序", "Ignore Key Order"))
@@ -1472,7 +1475,7 @@ impl TableView {
                 )
                 .child(
                     Button::new("str-float-tol")
-                        .xsmall()
+                        .lc_chip()
                         .when(self.structured_options.float_tolerance.is_some(), |b| {
                             b.secondary()
                         })
@@ -1497,13 +1500,16 @@ impl TableView {
                 .when(ignored_order > 0, |row| {
                     row.child(
                         div()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(px(4.))
+                            .h(px(BTN_CHIP_H))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
                             .bg(c.surface_panel)
                             .border_1()
                             .border_color(c.border_default)
                             .text_xs()
+                            .whitespace_nowrap()
                             .text_color(c.text_secondary)
                             .child(if i18n.locale() == lc_core::Locale::ZhCn {
                                 format!("已忽略 {ignored_order} 处仅键序变化")
@@ -1515,11 +1521,11 @@ impl TableView {
                 .when(type_changes > 0, |row| {
                     row.child(
                         h_flex()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .gap(px(4.))
+                            .h(px(BTN_CHIP_H))
+                            .px(px(9.))
+                            .gap(px(5.))
                             .items_center()
-                            .rounded(px(4.))
+                            .rounded(px(5.))
                             .bg(c.conflict_bg)
                             .border_1()
                             .border_color(c.conflict_border)
@@ -1528,6 +1534,7 @@ impl TableView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
+                                    .whitespace_nowrap()
                                     .text_color(c.conflict_fg)
                                     .child(if i18n.locale() == lc_core::Locale::ZhCn {
                                         format!("类型变更: {type_changes}")
@@ -1560,7 +1567,7 @@ impl TableView {
                 .w_full()
                 .child(
                     h_flex()
-                        .h(px(30.))
+                        .h(px(36.))
                         .w_full()
                         .px(px(10.))
                         .gap(px(8.))
@@ -1575,7 +1582,7 @@ impl TableView {
                         .children(left_sheets.into_iter().enumerate().map(|(ix, name)| {
                             let active = ix == l_active;
                             Button::new(("left-sheet", ix))
-                                .xsmall()
+                                .lc_chip()
                                 .when(active, |b| b.secondary())
                                 .when(!active, |b| b.ghost())
                                 .label(name)
@@ -1598,7 +1605,7 @@ impl TableView {
                         .children(right_sheets.into_iter().enumerate().map(|(ix, name)| {
                             let active = ix == r_active;
                             Button::new(("right-sheet", ix))
-                                .xsmall()
+                                .lc_chip()
                                 .when(active, |b| b.secondary())
                                 .when(!active, |b| b.ghost())
                                 .label(name)
@@ -1676,18 +1683,19 @@ impl TableView {
             // Column header strip with PK toggles & Hide buttons
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(32.))
                     .w_full()
                     .bg(c.surface_panel)
                     .items_center()
                     .child(
                         div()
-                            .w(px(88.))
+                            .w(px(154.))
+                            .flex_shrink_0()
                             .px(px(8.))
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c.text_secondary)
-                            .child(i18n.pick("行 / 操作", "Row / Copy")),
+                            .child(i18n.pick("行 / 状态 / 拷贝", "Row / Status / Copy")),
                     )
                     .child(hairline_v(&c))
                     .children(visible_cols.iter().copied().zip(headers.iter()).map(
@@ -1825,7 +1833,7 @@ impl TableView {
             // Inline Cell Edit Bar + Stats
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(px(40.))
                     .w_full()
                     .px(px(8.))
                     .gap(px(6.))
@@ -1844,7 +1852,7 @@ impl TableView {
                     .when(self.selected_cell.is_some(), |bar| {
                         bar.child(
                             Button::new("cell-side-toggle")
-                                .xsmall()
+                                .lc_chip()
                                 .ghost()
                                 .label(match selected_side {
                                     TableSide::Left => i18n.pick("编辑左侧", "Edit Left"),
@@ -1871,7 +1879,7 @@ impl TableView {
                     )
                     .child(
                         Button::new("cell-apply")
-                            .xsmall()
+                            .lc_action()
                             .primary()
                             .disabled(self.selected_cell.is_none())
                             .label(i18n.pick("应用", "Apply"))
@@ -1881,7 +1889,7 @@ impl TableView {
                     )
                     .child(
                         Button::new("cell-copy-lr")
-                            .xsmall()
+                            .lc_icon()
                             .ghost()
                             .disabled(self.selected_cell.is_none())
                             .icon(IconName::ArrowRight)
@@ -1892,7 +1900,7 @@ impl TableView {
                     )
                     .child(
                         Button::new("cell-copy-rl")
-                            .xsmall()
+                            .lc_icon()
                             .ghost()
                             .disabled(self.selected_cell.is_none())
                             .icon(IconName::ArrowLeft)
@@ -1907,14 +1915,25 @@ impl TableView {
                             .text_xs()
                             .font_family("Cascadia Code")
                             .text_color(c.text_muted)
-                            .child(format!(
-                                "{} rows | ={} ~{} -{} +{}",
-                                stats.total_rows,
-                                stats.equal_rows,
-                                stats.changed_rows,
-                                stats.left_only_rows,
-                                stats.right_only_rows
-                            )),
+                            .child(if i18n.locale() == lc_core::Locale::ZhCn {
+                                format!(
+                                    "共 {} 行 · 相同 {} · 修改 ~{} · 左独 -{} · 右增 +{}",
+                                    stats.total_rows,
+                                    stats.equal_rows,
+                                    stats.changed_rows,
+                                    stats.left_only_rows,
+                                    stats.right_only_rows
+                                )
+                            } else {
+                                format!(
+                                    "{} rows · Same {} · ~{} · L-{} · R+{}",
+                                    stats.total_rows,
+                                    stats.equal_rows,
+                                    stats.changed_rows,
+                                    stats.left_only_rows,
+                                    stats.right_only_rows
+                                )
+                            }),
                     ),
             )
     }
@@ -1928,6 +1947,7 @@ impl TableView {
             return Vec::new();
         };
         let c = self.rt.colors;
+        let locale = self.rt.locale;
         let mut out = Vec::with_capacity(range.len());
 
         for visible_idx in range {
@@ -1938,18 +1958,18 @@ impl TableView {
                 continue;
             };
 
-            let (row_bg, gutter_color, tag) = match row.status {
+            let (row_bg, gutter_color, side_status) = match row.status {
                 RowDiffStatus::Equal => {
                     let bg = if visible_idx % 2 == 1 {
                         c.surface_panel
                     } else {
                         c.surface_editor
                     };
-                    (bg, c.border_default, "=")
+                    (bg, c.border_default, SideDiffStatus::Same)
                 }
-                RowDiffStatus::Changed => (c.mod_bg, c.mod_gutter, "~"),
-                RowDiffStatus::LeftOnly => (c.del_bg, c.del_gutter, "-"),
-                RowDiffStatus::RightOnly => (c.add_bg, c.add_gutter, "+"),
+                RowDiffStatus::Changed => (c.mod_bg, c.mod_gutter, SideDiffStatus::Modified),
+                RowDiffStatus::LeftOnly => (c.del_bg, c.del_gutter, SideDiffStatus::LeftOnly),
+                RowDiffStatus::RightOnly => (c.add_bg, c.add_gutter, SideDiffStatus::RightOnly),
             };
 
             let row_elem = h_flex()
@@ -1963,7 +1983,8 @@ impl TableView {
                 // Gutter & Row Copy Controls
                 .child(
                     h_flex()
-                        .w(px(88.))
+                        .w(px(154.))
+                        .flex_shrink_0()
                         .h_full()
                         .px(px(6.))
                         .gap(px(4.))
@@ -1975,11 +1996,29 @@ impl TableView {
                         .border_color(c.border_default)
                         .child(
                             div()
-                                .w(px(28.))
+                                .w(px(22.))
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_family("Cascadia Code")
                                 .text_color(c.text_muted)
-                                .child(format!("{tag}{}", aligned_idx + 1)),
+                                .child(format!("{}", aligned_idx + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .child(if side_status == SideDiffStatus::Same {
+                                    div()
+                                        .text_xs()
+                                        .text_color(c.text_muted)
+                                        .child("=")
+                                        .into_any_element()
+                                } else {
+                                    side_diff_badge_compact(side_status, locale, &c)
+                                        .into_any_element()
+                                }),
                         )
                         .child(
                             div()
@@ -2136,7 +2175,8 @@ impl TableView {
                             .child(hairline_v(&c))
                             .child(
                                 div()
-                                    .w(px(112.))
+                                    .w(px(148.))
+                                    .flex_shrink_0()
                                     .px(px(8.))
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
@@ -2145,23 +2185,35 @@ impl TableView {
                             )
                             .child(hairline_v(&c))
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .px(px(10.))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c.text_secondary)
-                                    .child(i18n.pick("左侧值", "Left Value")),
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(status_dot(c.del_gutter))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_secondary)
+                                            .child(i18n.pick("左侧值", "Left Value")),
+                                    ),
                             )
                             .child(hairline_v(&c))
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .px(px(10.))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c.text_secondary)
-                                    .child(i18n.pick("右侧值", "Right Value")),
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(status_dot(c.add_gutter))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_secondary)
+                                            .child(i18n.pick("右侧值", "Right Value")),
+                                    ),
                             )
                             .child(diff_scrollbar_header_cap(&c)),
                     )
@@ -2247,31 +2299,43 @@ impl TableView {
                             .bg(c.surface_panel)
                             .items_center()
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .px(px(10.))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c.text_secondary)
-                                    .child(format!(
-                                        "{} ({:?})",
-                                        i18n.pick("左侧格式化原文", "Left Pretty Raw"),
-                                        self.structured_format
-                                    )),
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(status_dot(c.del_gutter))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_secondary)
+                                            .child(format!(
+                                                "{} ({:?})",
+                                                i18n.pick("左侧格式化原文", "Left Pretty Raw"),
+                                                self.structured_format
+                                            )),
+                                    ),
                             )
                             .child(hairline_v(&c))
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .px(px(10.))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c.text_secondary)
-                                    .child(format!(
-                                        "{} ({:?})",
-                                        i18n.pick("右侧格式化原文", "Right Pretty Raw"),
-                                        self.structured_format
-                                    )),
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(status_dot(c.add_gutter))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_secondary)
+                                            .child(format!(
+                                                "{} ({:?})",
+                                                i18n.pick("右侧格式化原文", "Right Pretty Raw"),
+                                                self.structured_format
+                                            )),
+                                    ),
                             )
                             .child(diff_scrollbar_header_cap(&c)),
                     )
@@ -2483,7 +2547,7 @@ impl TableView {
             .border_color(c.border_default)
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(36.))
                     .w_full()
                     .px(px(10.))
                     .gap(px(8.))
@@ -2491,7 +2555,7 @@ impl TableView {
                     .child(
                         Button::new("parquet-schema-toggle")
                             .ghost()
-                            .xsmall()
+                            .lc_icon_sm()
                             .icon(if expanded {
                                 IconName::ChevronDown
                             } else {
@@ -2595,91 +2659,152 @@ impl TableView {
                         .border_t_1()
                         .border_color(c.border_subtle)
                         .children(diff.column_changes.iter().map(|chg| {
-                            let (tag, bg, fg, detail) = match chg.kind {
-                                ParquetColumnChangeKind::Added => (
-                                    i18n.pick("+ 新增列", "+ Added"),
-                                    c.add_bg,
-                                    c.add_fg,
-                                    chg.right
-                                        .as_ref()
-                                        .map(|r| r.physical_type.clone())
-                                        .unwrap_or_default(),
-                                ),
-                                ParquetColumnChangeKind::Removed => (
-                                    i18n.pick("- 删除列", "- Removed"),
-                                    c.del_bg,
-                                    c.del_fg,
-                                    chg.left
-                                        .as_ref()
-                                        .map(|l| l.physical_type.clone())
-                                        .unwrap_or_default(),
-                                ),
-                                ParquetColumnChangeKind::PhysicalTypeChanged => (
-                                    i18n.pick("~ 物理类型", "~ PhysType"),
-                                    c.conflict_bg,
-                                    c.conflict_fg,
-                                    format!(
-                                        "{} -> {}",
-                                        chg.left
-                                            .as_ref()
-                                            .map(|l| l.physical_type.as_str())
-                                            .unwrap_or("-"),
+                            let locale = self.rt.locale;
+                            let (badge_el, chip_bg, detail): (AnyElement, Hsla, String) =
+                                match chg.kind {
+                                    ParquetColumnChangeKind::Added => (
+                                        side_diff_badge_compact(
+                                            SideDiffStatus::RightOnly,
+                                            locale,
+                                            &c,
+                                        )
+                                        .into_any_element(),
+                                        c.add_bg,
                                         chg.right
                                             .as_ref()
-                                            .map(|r| r.physical_type.as_str())
-                                            .unwrap_or("-"),
+                                            .map(|r| r.physical_type.clone())
+                                            .unwrap_or_default(),
                                     ),
-                                ),
-                                ParquetColumnChangeKind::LogicalTypeChanged => (
-                                    i18n.pick("~ 逻辑类型", "~ LogicalType"),
-                                    c.mod_bg,
-                                    c.mod_fg,
-                                    format!(
-                                        "{} -> {}",
+                                    ParquetColumnChangeKind::Removed => (
+                                        side_diff_badge_compact(
+                                            SideDiffStatus::LeftOnly,
+                                            locale,
+                                            &c,
+                                        )
+                                        .into_any_element(),
+                                        c.del_bg,
                                         chg.left
                                             .as_ref()
-                                            .and_then(|l| l.logical_type.as_deref())
-                                            .unwrap_or("None"),
-                                        chg.right
-                                            .as_ref()
-                                            .and_then(|r| r.logical_type.as_deref())
-                                            .unwrap_or("None"),
+                                            .map(|l| l.physical_type.clone())
+                                            .unwrap_or_default(),
                                     ),
-                                ),
-                                ParquetColumnChangeKind::NullabilityChanged => (
-                                    i18n.pick("~ 可空性", "~ Nullable"),
-                                    c.mod_bg,
-                                    c.mod_fg,
-                                    format!(
-                                        "{} -> {}",
-                                        chg.left
-                                            .as_ref()
-                                            .map(|l| l.repetition.as_str())
-                                            .unwrap_or("-"),
-                                        chg.right
-                                            .as_ref()
-                                            .map(|r| r.repetition.as_str())
-                                            .unwrap_or("-"),
+                                    ParquetColumnChangeKind::PhysicalTypeChanged => (
+                                        h_flex()
+                                            .h(px(20.))
+                                            .px(px(6.))
+                                            .gap(px(4.))
+                                            .rounded(px(4.))
+                                            .bg(c.conflict_bg)
+                                            .border_1()
+                                            .border_color(c.conflict_border.opacity(0.45))
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(status_dot(c.conflict_border))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .line_height(relative(1.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c.conflict_fg)
+                                                    .whitespace_nowrap()
+                                                    .child(i18n.pick("物理类型变更", "PhysType Diff")),
+                                            )
+                                            .into_any_element(),
+                                        c.conflict_bg,
+                                        format!(
+                                            "{} -> {}",
+                                            chg.left
+                                                .as_ref()
+                                                .map(|l| l.physical_type.as_str())
+                                                .unwrap_or("-"),
+                                            chg.right
+                                                .as_ref()
+                                                .map(|r| r.physical_type.as_str())
+                                                .unwrap_or("-"),
+                                        ),
                                     ),
-                                ),
-                            };
+                                    ParquetColumnChangeKind::LogicalTypeChanged => (
+                                        h_flex()
+                                            .h(px(20.))
+                                            .px(px(6.))
+                                            .gap(px(4.))
+                                            .rounded(px(4.))
+                                            .bg(c.mod_bg)
+                                            .border_1()
+                                            .border_color(c.mod_gutter.opacity(0.35))
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(status_dot(c.mod_gutter))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .line_height(relative(1.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c.mod_fg)
+                                                    .whitespace_nowrap()
+                                                    .child(i18n.pick("逻辑类型变更", "LogicalType")),
+                                            )
+                                            .into_any_element(),
+                                        c.mod_bg,
+                                        format!(
+                                            "{} -> {}",
+                                            chg.left
+                                                .as_ref()
+                                                .and_then(|l| l.logical_type.as_deref())
+                                                .unwrap_or("None"),
+                                            chg.right
+                                                .as_ref()
+                                                .and_then(|r| r.logical_type.as_deref())
+                                                .unwrap_or("None"),
+                                        ),
+                                    ),
+                                    ParquetColumnChangeKind::NullabilityChanged => (
+                                        h_flex()
+                                            .h(px(20.))
+                                            .px(px(6.))
+                                            .gap(px(4.))
+                                            .rounded(px(4.))
+                                            .bg(c.mod_bg)
+                                            .border_1()
+                                            .border_color(c.mod_gutter.opacity(0.35))
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(status_dot(c.mod_gutter))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .line_height(relative(1.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c.mod_fg)
+                                                    .whitespace_nowrap()
+                                                    .child(i18n.pick("可空性变更", "Nullable Diff")),
+                                            )
+                                            .into_any_element(),
+                                        c.mod_bg,
+                                        format!(
+                                            "{} -> {}",
+                                            chg.left
+                                                .as_ref()
+                                                .map(|l| l.repetition.as_str())
+                                                .unwrap_or("-"),
+                                            chg.right
+                                                .as_ref()
+                                                .map(|r| r.repetition.as_str())
+                                                .unwrap_or("-"),
+                                        ),
+                                    ),
+                                };
 
                             h_flex()
                                 .px(px(6.))
-                                .py(px(2.))
-                                .gap(px(5.))
+                                .py(px(3.))
+                                .gap(px(6.))
                                 .items_center()
-                                .rounded(px(4.))
-                                .bg(bg)
+                                .rounded(px(5.))
+                                .bg(chip_bg)
                                 .border_1()
                                 .border_color(c.border_subtle)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(fg)
-                                        .child(tag),
-                                )
+                                .child(badge_el)
                                 .child(
                                     div()
                                         .text_xs()
@@ -2747,32 +2872,89 @@ fn render_structured_row(
     c: &DiffThemeColors,
     i18n: crate::i18n::I18n,
 ) -> AnyElement {
-    let (row_bg, badge_bg, badge_fg, badge_text) = match row.status {
+    let locale = i18n.locale();
+    let row_bg = match row.status {
         StructuredNodeStatus::Equal => {
-            let bg = if vis_ix % 2 == 1 {
+            if vis_ix % 2 == 1 {
                 c.surface_panel
             } else {
                 c.surface_editor
-            };
-            (bg, c.surface_panel, c.text_muted, "=")
+            }
         }
-        StructuredNodeStatus::Added => (c.add_bg, c.add_word, c.add_fg, "+ Added"),
-        StructuredNodeStatus::Removed => (c.del_bg, c.del_word, c.del_fg, "- Removed"),
-        StructuredNodeStatus::Modified => (c.mod_bg, c.mod_word, c.mod_fg, "~ Modified"),
-        StructuredNodeStatus::TypeChanged => (
-            c.conflict_bg,
-            c.conflict_bg,
-            c.conflict_fg,
-            i18n.pick("! 类型变更", "! Type Change"),
-        ),
+        StructuredNodeStatus::Added => c.add_bg,
+        StructuredNodeStatus::Removed => c.del_bg,
+        StructuredNodeStatus::Modified => c.mod_bg,
+        StructuredNodeStatus::TypeChanged => c.conflict_bg,
     };
 
     let indent = px((row.depth.saturating_sub(1) as f32 * 14.0).min(112.0));
     let type_info = match (row.left_type, row.right_type) {
-        (Some(lt), Some(rt)) if lt != rt => format!("{} → {}", lt.label(), rt.label()),
+        (Some(lt), Some(rt)) if lt != rt => format!("{}→{}", lt.label(), rt.label()),
         (Some(lt), _) => lt.label().to_string(),
         (None, Some(rt)) => rt.label().to_string(),
         (None, None) => String::new(),
+    };
+
+    let status_pill: AnyElement = match row.status {
+        StructuredNodeStatus::Added => {
+            side_diff_badge(SideDiffStatus::RightOnly, locale, c).into_any_element()
+        }
+        StructuredNodeStatus::Removed => {
+            side_diff_badge(SideDiffStatus::LeftOnly, locale, c).into_any_element()
+        }
+        StructuredNodeStatus::Modified => {
+            side_diff_badge(SideDiffStatus::Modified, locale, c).into_any_element()
+        }
+        StructuredNodeStatus::TypeChanged => h_flex()
+            .h(px(22.))
+            .px(px(7.))
+            .gap(px(5.))
+            .rounded(px(4.))
+            .bg(c.conflict_bg)
+            .border_1()
+            .border_color(c.conflict_border.opacity(0.55))
+            .items_center()
+            .flex_shrink_0()
+            .child(status_dot(c.conflict_border))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(relative(1.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.conflict_fg)
+                    .whitespace_nowrap()
+                    .child(format!(
+                        "{} ({type_info})",
+                        i18n.pick("类型变", "Type")
+                    )),
+            )
+            .into_any_element(),
+        StructuredNodeStatus::Equal => {
+            if type_info.is_empty() {
+                side_diff_badge(SideDiffStatus::Same, locale, c).into_any_element()
+            } else {
+                h_flex()
+                    .h(px(20.))
+                    .px(px(6.))
+                    .gap(px(4.))
+                    .rounded(px(4.))
+                    .bg(c.surface_panel)
+                    .border_1()
+                    .border_color(c.border_default)
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(status_dot(c.text_muted))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(relative(1.))
+                            .text_color(c.text_secondary)
+                            .whitespace_nowrap()
+                            .child(type_info),
+                    )
+                    .into_any_element()
+            }
+        }
     };
 
     h_flex()
@@ -2809,13 +2991,15 @@ fn render_structured_row(
                 .when(row.key_order_changed, |r| {
                     r.child(
                         div()
-                            .px(px(4.))
+                            .px(px(5.))
+                            .py(px(1.))
                             .rounded(px(3.))
                             .bg(c.surface_panel)
                             .border_1()
                             .border_color(c.border_default)
-                            .text_xs()
+                            .text_size(px(11.))
                             .text_color(c.text_muted)
+                            .flex_shrink_0()
                             .child(i18n.pick("键序", "order")),
                     )
                 }),
@@ -2824,35 +3008,12 @@ fn render_structured_row(
         // Status & Type pill
         .child(
             h_flex()
-                .w(px(112.))
+                .w(px(148.))
+                .flex_shrink_0()
                 .h_full()
-                .px(px(6.))
-                .gap(px(4.))
+                .px(px(8.))
                 .items_center()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(3.))
-                        .bg(badge_bg)
-                        .border_1()
-                        .border_color(if row.status == StructuredNodeStatus::TypeChanged {
-                            c.conflict_border
-                        } else {
-                            c.border_subtle
-                        })
-                        .text_xs()
-                        .text_color(badge_fg)
-                        .truncate()
-                        .child(if row.status == StructuredNodeStatus::Equal {
-                            type_info
-                        } else if row.status == StructuredNodeStatus::TypeChanged {
-                            format!("{badge_text} ({type_info})")
-                        } else {
-                            badge_text.to_string()
-                        }),
-                ),
+                .child(status_pill),
         )
         .child(hairline_v(c))
         // Left preview
@@ -2915,11 +3076,11 @@ fn mode_pill(
 ) -> Stateful<Div> {
     h_flex()
         .id(id)
-        .px(px(8.))
-        .py(px(3.))
+        .h(px(BTN_CHIP_H))
+        .px(px(10.))
         .gap(px(5.))
         .items_center()
-        .rounded(px(4.))
+        .rounded(px(5.))
         .cursor_pointer()
         .bg(if active { c.surface_elevated } else { c.surface_panel })
         .border_1()
@@ -2928,6 +3089,7 @@ fn mode_pill(
         .child(
             div()
                 .text_xs()
+                .whitespace_nowrap()
                 .font_weight(if active {
                     FontWeight::MEDIUM
                 } else {

@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::i18n::I18n;
 use crate::state::WorkspaceState;
 use crate::theme::{DiffThemeColors, rgba_to_hsla};
-use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+use crate::ui::{LcButtonExt as _, hairline_h, hairline_v, icon_14, icon_16, icon_18, status_dot};
 
 /// Navigation tab inside the Settings modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -444,7 +444,7 @@ pub fn render_settings_dialog<V: 'static>(
                 // Header
                 .child(
                     h_flex()
-                        .h(px(44.))
+                        .h(px(46.))
                         .px(px(16.))
                         .bg(colors.surface_titlebar)
                         .items_center()
@@ -453,10 +453,10 @@ pub fn render_settings_dialog<V: 'static>(
                             h_flex()
                                 .gap(px(8.))
                                 .items_center()
-                                .child(icon_16(IconName::Settings, colors.text_secondary))
+                                .child(icon_18(IconName::Settings, colors.text_secondary))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_base()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(colors.text_primary)
                                         .child(i18n.t("settings.title")),
@@ -465,7 +465,7 @@ pub fn render_settings_dialog<V: 'static>(
                         .child(
                             Button::new("settings-close-x")
                                 .ghost()
-                                .xsmall()
+                                .lc_icon()
                                 .icon(IconName::X)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_close_btn(SettingsAction::Close, this, window, cx);
@@ -547,7 +547,7 @@ pub fn render_settings_dialog<V: 'static>(
                 // Footer bar
                 .child(
                     h_flex()
-                        .h(px(48.))
+                        .h(px(52.))
                         .px(px(16.))
                         .bg(colors.surface_titlebar)
                         .items_center()
@@ -555,7 +555,7 @@ pub fn render_settings_dialog<V: 'static>(
                         .child(
                             Button::new("settings-reset")
                                 .ghost()
-                                .small()
+                                .lc_toolbar()
                                 .label(i18n.t("settings.reset"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_reset_btn(SettingsAction::ResetDefaults, this, window, cx);
@@ -568,7 +568,7 @@ pub fn render_settings_dialog<V: 'static>(
                                 .child(
                                     Button::new("settings-cancel")
                                         .ghost()
-                                        .small()
+                                        .lc_toolbar()
                                         .label(i18n.t("common.cancel"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             on_cancel_btn(SettingsAction::Close, this, window, cx);
@@ -577,7 +577,7 @@ pub fn render_settings_dialog<V: 'static>(
                                 .child(
                                     Button::new("settings-save")
                                         .primary()
-                                        .small()
+                                        .lc_action()
                                         .icon(IconName::Save)
                                         .label(i18n.t("settings.save"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -716,7 +716,7 @@ fn render_appearance_tab<V: 'static>(
                                     let active = cfg.locale == loc;
                                     let dispatch = on_action.clone();
                                     let mut btn = Button::new(("set-locale", ix))
-                                        .small()
+                                        .lc_toolbar()
                                         .label(loc.native_name())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             dispatch(
@@ -750,7 +750,7 @@ fn render_appearance_tab<V: 'static>(
                                 .child(
                                     Button::new("font-dec")
                                         .secondary()
-                                        .xsmall()
+                                        .lc_icon()
                                         .label("-")
                                         .on_click({
                                             let dispatch = on_action.clone();
@@ -778,7 +778,7 @@ fn render_appearance_tab<V: 'static>(
                                 .child(
                                     Button::new("font-inc")
                                         .secondary()
-                                        .xsmall()
+                                        .lc_icon()
                                         .label("+")
                                         .on_click({
                                             let dispatch = on_action.clone();
@@ -884,7 +884,7 @@ fn render_rules_tab<V: 'static>(
                             let active = rules.mode == mode;
                             let dispatch = on_action.clone();
                             let mut btn = Button::new(("cmp-mode", ix))
-                                .xsmall()
+                                .lc_chip()
                                 .label(label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     dispatch(
@@ -914,7 +914,7 @@ fn render_rules_tab<V: 'static>(
                             let active = rules.algorithm == algo;
                             let dispatch = on_action.clone();
                             let mut btn = Button::new(("diff-algo", ix))
-                                .xsmall()
+                                .lc_chip()
                                 .label(label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     dispatch(
@@ -1020,7 +1020,7 @@ fn render_rules_tab<V: 'static>(
                             let active = ix == state.selected_format_ix;
                             let dispatch = on_action.clone();
                             let mut btn = Button::new(("fmt-select", ix))
-                                .xsmall()
+                                .lc_chip()
                                 .label(fmt.name.clone())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     dispatch(
@@ -1095,7 +1095,7 @@ fn render_rules_tab<V: 'static>(
                                                 .child(
                                                     Button::new(("del-grammar", rix))
                                                         .ghost()
-                                                        .xsmall()
+                                                        .lc_icon_sm()
                                                         .icon(IconName::X)
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -1124,13 +1124,13 @@ fn render_rules_tab<V: 'static>(
                                 .gap(px(6.))
                                 .pt(px(4.))
                                 .items_center()
-                                .child(div().flex_1().child(Input::new(&state.grammar_name).xsmall()))
-                                .child(div().flex_1().child(Input::new(&state.grammar_pattern).xsmall()))
-                                .child(div().w(px(110.)).child(Input::new(&state.grammar_end_pattern).xsmall()))
+                                .child(div().flex_1().child(Input::new(&state.grammar_name).small()))
+                                .child(div().flex_1().child(Input::new(&state.grammar_pattern).small()))
+                                .child(div().w(px(110.)).child(Input::new(&state.grammar_end_pattern).small()))
                                 .child(
                                     Button::new("add-grammar-rule")
                                         .secondary()
-                                        .xsmall()
+                                        .lc_toolbar()
                                         .icon(IconName::Plus)
                                         .label(i18n.pick("添加", "Add"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1229,7 +1229,7 @@ fn render_ai_tab<V: 'static>(
         let selected = active_preset == preset;
         let dispatch = on_preset_click.clone();
         let mut btn = Button::new(id)
-            .xsmall()
+            .lc_toolbar()
             .icon(icon)
             .label(label)
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1393,7 +1393,7 @@ fn render_ai_tab<V: 'static>(
                         .child(
                             Button::new("ai-refresh-local-models")
                                 .secondary()
-                                .xsmall()
+                                .lc_chip()
                                 .icon(IconName::RefreshCw)
                                 .disabled(state.local_models_loading)
                                 .label(if state.local_models_loading {
@@ -1466,7 +1466,7 @@ fn render_ai_tab<V: 'static>(
                                 let model_name = m.clone();
                                 let dispatch = on_pick_model.clone();
                                 let mut chip = Button::new(("ai-local-model-chip", ix))
-                                    .xsmall()
+                                    .lc_chip()
                                     .label(m.clone())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let chosen = model_name.clone();
@@ -1526,7 +1526,7 @@ fn render_ai_tab<V: 'static>(
                         .child(
                             Button::new("toggle-key-mask")
                                 .ghost()
-                                .xsmall()
+                                .lc_chip()
                                 .icon(if state.show_api_key {
                                     IconName::EyeOff
                                 } else {
@@ -1620,7 +1620,7 @@ fn render_ai_tab<V: 'static>(
                         .child(
                             Button::new("ai-test-connection")
                                 .secondary()
-                                .xsmall()
+                                .lc_toolbar()
                                 .icon(IconName::Zap)
                                 .disabled(is_testing)
                                 .label(if is_testing {
@@ -1858,7 +1858,7 @@ fn render_sftp_tab<V: 'static>(
                                         .child(
                                             Button::new(("del-sftp", ix))
                                                 .ghost()
-                                                .xsmall()
+                                                .lc_icon_sm()
                                                 .icon(IconName::X)
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
@@ -1916,7 +1916,7 @@ fn render_sftp_tab<V: 'static>(
                             let active = state.sftp_auth_choice == choice;
                             let dispatch = on_action.clone();
                             let mut btn = Button::new(("sftp-auth", ix))
-                                .xsmall()
+                                .lc_chip()
                                 .label(label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     dispatch(
@@ -1949,7 +1949,7 @@ fn render_sftp_tab<V: 'static>(
                         .child(
                             Button::new("sftp-clear-form")
                                 .ghost()
-                                .small()
+                                .lc_toolbar()
                                 .label(i18n.pick("清空", "Clear"))
                                 .on_click({
                                     let dispatch = on_action.clone();
@@ -1968,7 +1968,7 @@ fn render_sftp_tab<V: 'static>(
                         .child(
                             Button::new("sftp-save-profile")
                                 .secondary()
-                                .small()
+                                .lc_action()
                                 .icon(IconName::Plus)
                                 .label(if state.editing_sftp_id.is_some() {
                                     i18n.pick("更新配置", "Update Profile")

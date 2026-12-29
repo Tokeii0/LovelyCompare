@@ -26,7 +26,10 @@ use crate::ui::diff_scrollbar::{
 };
 use crate::ui::file_picker::pick_file_async;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, status_dot};
+use crate::ui::{
+    LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14, side_diff_badge_compact,
+    status_dot,
+};
 
 const HEX_ROW_HEIGHT_PX: f32 = 24.0;
 const HEX_OVERVIEW_BUCKETS: usize = 512;
@@ -735,7 +738,7 @@ impl HexView {
         let i18n = self.rt.i18n();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .px(px(8.))
             .gap(px(6.))
@@ -746,7 +749,7 @@ impl HexView {
             .child(
                 Button::new("hex-browse-left")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.t("file.browse"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -756,8 +759,9 @@ impl HexView {
             .child(
                 Button::new("hex-swap")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
+                    .tooltip(i18n.pick("交换左右路径", "Swap left and right"))
                     .on_click(cx.listener(|this, _, window, cx| this.swap_sides(window, cx))),
             )
             .child(status_dot(c.add_gutter))
@@ -765,7 +769,7 @@ impl HexView {
             .child(
                 Button::new("hex-browse-right")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.t("file.browse"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -775,7 +779,7 @@ impl HexView {
             .child(
                 Button::new("hex-load")
                     .primary()
-                    .xsmall()
+                    .lc_action()
                     .icon(IconName::RefreshCw)
                     .label(i18n.pick("加载", "Load"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_from_inputs(window, cx))),
@@ -783,7 +787,7 @@ impl HexView {
             .child(
                 Button::new("hex-sample")
                     .ghost()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("ELF 示例", "ELF Sample"))
                     .on_click(cx.listener(|this, _, window, cx| this.load_sample(window, cx))),
             )
@@ -805,7 +809,7 @@ impl HexView {
             // Primary toolbar: Bytes/row, Resync, Diff Jump, Offset, Search
             .child(
                 h_flex()
-                    .h(px(34.))
+                    .h(px(40.))
                     .w_full()
                     .px(px(8.))
                     .gap(px(6.))
@@ -820,7 +824,7 @@ impl HexView {
                         |w| {
                             let active = w == bpr;
                             Button::new(("bpr", w.as_usize()))
-                                .xsmall()
+                                .lc_chip()
                                 .when(active, |b| b.secondary())
                                 .when(!active, |b| b.ghost())
                                 .label(format!("{}B", w.as_usize()))
@@ -837,7 +841,7 @@ impl HexView {
                     .child(div().w(px(1.)).h(px(16.)).bg(c.border_default))
                     .child(
                         Button::new("hex-resync-toggle")
-                            .xsmall()
+                            .lc_chip()
                             .when(is_resync, |b| b.secondary())
                             .when(!is_resync, |b| b.ghost())
                             .label(i18n.pick("插入重同步", "Resync Diff"))
@@ -859,7 +863,7 @@ impl HexView {
                     )
                     .child(
                         Button::new("hex-prev-diff")
-                            .xsmall()
+                            .lc_toolbar()
                             .ghost()
                             .icon(IconName::ChevronUp)
                             .label(i18n.pick("上个差异", "Prev"))
@@ -869,7 +873,7 @@ impl HexView {
                     )
                     .child(
                         Button::new("hex-next-diff")
-                            .xsmall()
+                            .lc_toolbar()
                             .ghost()
                             .icon(IconName::ChevronDown)
                             .label(i18n.pick("下个差异", "Next"))
@@ -881,7 +885,7 @@ impl HexView {
                     .child(div().w(px(90.)).child(Input::new(&self.offset_input).small()))
                     .child(
                         Button::new("hex-goto")
-                            .xsmall()
+                            .lc_toolbar()
                             .ghost()
                             .label(i18n.pick("跳转", "Go"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -891,7 +895,7 @@ impl HexView {
                     .child(div().flex_1())
                     .child(
                         Button::new("hex-search-mode")
-                            .xsmall()
+                            .lc_chip()
                             .ghost()
                             .label(match self.search_mode {
                                 SearchInputMode::HexPattern => "HEX",
@@ -906,10 +910,10 @@ impl HexView {
                                 cx.notify();
                             })),
                     )
-                    .child(div().w(px(176.)).child(Input::new(&self.search_input).small()))
+                    .child(div().w(px(172.)).child(Input::new(&self.search_input).small()))
                     .child(
                         Button::new("hex-find")
-                            .xsmall()
+                            .lc_toolbar()
                             .secondary()
                             .icon(IconName::Search)
                             .label(i18n.pick("查找", "Find"))
@@ -917,10 +921,10 @@ impl HexView {
                     ),
             )
             .child(hairline_h(&c))
-            // Secondary edit strip: Cursor Offset, Inline Byte Patch, Copy Row, Undo/Redo, Save
+            // Secondary edit strip: Cursor Offset, Inline Byte Patch, Copy Row, Side Legend, Undo/Redo, Save
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(40.))
                     .w_full()
                     .px(px(8.))
                     .gap(px(6.))
@@ -943,7 +947,7 @@ impl HexView {
                     .child(div().w(px(58.)).child(Input::new(&self.byte_edit_input).small()))
                     .child(
                         Button::new("hex-patch")
-                            .xsmall()
+                            .lc_action()
                             .primary()
                             .label(i18n.pick("写入字节", "Patch"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -952,30 +956,53 @@ impl HexView {
                     )
                     .child(
                         Button::new("hex-copy-lr")
-                            .xsmall()
+                            .lc_toolbar()
                             .ghost()
                             .icon(IconName::ArrowRight)
-                            .label(i18n.pick("拷贝行→", "Copy →"))
+                            .label(i18n.pick("拷至右侧", "Copy to R"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.copy_row_range(HexSide::Left, window, cx);
                             })),
                     )
                     .child(
                         Button::new("hex-copy-rl")
-                            .xsmall()
+                            .lc_toolbar()
                             .ghost()
                             .icon(IconName::ArrowLeft)
-                            .label(i18n.pick("←拷贝行", "← Copy"))
+                            .label(i18n.pick("拷至左侧", "Copy to L"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.copy_row_range(HexSide::Right, window, cx);
                             })),
                     )
                     .child(div().flex_1())
+                    // Explicit L/R byte color legend
+                    .child(
+                        h_flex()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(side_diff_badge_compact(
+                                SideDiffStatus::LeftOnly,
+                                self.rt.locale,
+                                &c,
+                            ))
+                            .child(side_diff_badge_compact(
+                                SideDiffStatus::RightOnly,
+                                self.rt.locale,
+                                &c,
+                            ))
+                            .child(side_diff_badge_compact(
+                                SideDiffStatus::Modified,
+                                self.rt.locale,
+                                &c,
+                            )),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(c.border_default))
                     .child(
                         Button::new("hex-undo")
-                            .xsmall()
+                            .lc_icon()
                             .ghost()
                             .icon(IconName::Undo2)
+                            .tooltip(i18n.pick("撤销", "Undo"))
                             .disabled(!can_undo)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.session.document_mut(this.cursor_side).undo() {
@@ -988,9 +1015,10 @@ impl HexView {
                     )
                     .child(
                         Button::new("hex-redo")
-                            .xsmall()
+                            .lc_icon()
                             .ghost()
                             .icon(IconName::Redo2)
+                            .tooltip(i18n.pick("重做", "Redo"))
                             .disabled(!can_redo)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.session.document_mut(this.cursor_side).redo() {
@@ -1003,7 +1031,7 @@ impl HexView {
                     )
                     .child(
                         Button::new("hex-save")
-                            .xsmall()
+                            .lc_action()
                             .when(dirty, |b| b.primary())
                             .when(!dirty, |b| b.secondary())
                             .icon(IconName::Save)
@@ -1270,14 +1298,47 @@ impl HexView {
             .child(hairline_h(&c))
             .child(
                 h_flex()
-                    .h(px(24.))
+                    .h(px(26.))
                     .w_full()
                     .pl(px(6.))
+                    .gap(px(4.))
                     .items_center()
                     .bg(c.surface_toolbar)
-                    .child(div().w(px(58.)).text_xs().text_color(c.text_muted).child("Type"))
-                    .child(div().flex_1().min_w_0().text_xs().text_color(c.del_fg).child("Left"))
-                    .child(div().flex_1().min_w_0().text_xs().text_color(c.add_fg).child("Right"))
+                    .child(
+                        div()
+                            .w(px(58.))
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(i18n.pick("类型", "Type")),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(status_dot(c.del_gutter))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.del_fg)
+                                    .child(i18n.pick("左侧", "Left")),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(status_dot(c.add_gutter))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c.add_fg)
+                                    .child(i18n.pick("右侧", "Right")),
+                            ),
+                    )
                     .child(div().w(px(SLIM_SCROLLBAR_WIDTH_PX)).flex_shrink_0()),
             )
             .child(hairline_h(&c))

@@ -41,7 +41,10 @@ use crate::state::FocusedLineDetail;
 use crate::theme::DiffThemeColors;
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+use crate::ui::{
+    LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14, icon_16,
+    side_diff_badge_compact, status_dot,
+};
 
 const AUDIO_PICK_FILTERS: &[FileFilter] = &[
     FileFilter::new("Audio Files", &["wav", "mp3", "flac", "ogg", "m4a"]),
@@ -744,19 +747,26 @@ impl AudioView {
         let i18n = self.rt.i18n();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
-            .px(px(8.))
+            .px(px(10.))
             .gap(px(6.))
             .items_center()
             .bg(c.surface_panel)
             .child(status_dot(c.del_gutter))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.text_muted)
+                    .child("L"),
+            )
             .child(div().flex_1().min_w_0().child(Input::new(&self.left_path_input).small()))
             .child(
                 Button::new("audio-browse-left")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.pick("浏览左侧音频文件...", "Browse left audio file..."))
                     .on_click(cx.listener(|this, _, window, cx| this.browse_side(true, window, cx))),
@@ -764,17 +774,24 @@ impl AudioView {
             .child(
                 Button::new("audio-swap")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
                     .tooltip(i18n.pick("交换左右音频", "Swap left and right audio"))
                     .on_click(cx.listener(|this, _, window, cx| this.swap_sides(window, cx))),
             )
             .child(status_dot(c.add_gutter))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.text_muted)
+                    .child("R"),
+            )
             .child(div().flex_1().min_w_0().child(Input::new(&self.right_path_input).small()))
             .child(
                 Button::new("audio-browse-right")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::FolderOpen)
                     .tooltip(i18n.pick("浏览右侧音频文件...", "Browse right audio file..."))
                     .on_click(cx.listener(|this, _, window, cx| this.browse_side(false, window, cx))),
@@ -782,16 +799,16 @@ impl AudioView {
             .child(
                 Button::new("audio-load")
                     .primary()
-                    .xsmall()
+                    .lc_action()
                     .disabled(self.is_loading)
                     .icon(IconName::RefreshCw)
-                    .label(i18n.pick("分析", "Analyze"))
+                    .label(i18n.pick("分析音频", "Analyze Audio"))
                     .on_click(cx.listener(|this, _, _, cx| this.load_from_inputs(cx))),
             )
             .child(
                 Button::new("audio-demo")
                     .secondary()
-                    .xsmall()
+                    .lc_toolbar()
                     .disabled(self.is_loading)
                     .icon(IconName::AudioWaveform)
                     .label(i18n.pick("WAV 示例", "Demo WAV"))
@@ -811,7 +828,7 @@ impl AudioView {
         let has_report = self.report.is_some();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
@@ -822,14 +839,14 @@ impl AudioView {
             .child(
                 h_flex()
                     .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(px(5.))
+                    .gap(px(3.))
+                    .rounded(px(6.))
                     .bg(c.surface_panel)
                     .border_1()
                     .border_color(c.border_default)
                     .child(
                         Button::new("wave-overlay")
-                            .xsmall()
+                            .lc_chip()
                             .when(self.waveform_mode == WaveformDisplayMode::Overlay, |b| {
                                 b.secondary()
                             })
@@ -844,7 +861,7 @@ impl AudioView {
                     )
                     .child(
                         Button::new("wave-split")
-                            .xsmall()
+                            .lc_chip()
                             .when(self.waveform_mode == WaveformDisplayMode::SplitTracks, |b| {
                                 b.secondary()
                             })
@@ -863,14 +880,14 @@ impl AudioView {
             .child(
                 h_flex()
                     .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(px(5.))
+                    .gap(px(3.))
+                    .rounded(px(6.))
                     .bg(c.surface_panel)
                     .border_1()
                     .border_color(c.border_default)
                     .child(
                         Button::new("spec-diff")
-                            .xsmall()
+                            .lc_chip()
                             .when(self.spectrogram_mode == SpectrogramDisplayMode::DiffHeatmap, |b| {
                                 b.secondary()
                             })
@@ -885,7 +902,7 @@ impl AudioView {
                     )
                     .child(
                         Button::new("spec-left")
-                            .xsmall()
+                            .lc_chip()
                             .when(
                                 self.spectrogram_mode == SpectrogramDisplayMode::LeftSpectrogram,
                                 |b| b.secondary(),
@@ -902,7 +919,7 @@ impl AudioView {
                     )
                     .child(
                         Button::new("spec-right")
-                            .xsmall()
+                            .lc_chip()
                             .when(
                                 self.spectrogram_mode == SpectrogramDisplayMode::RightSpectrogram,
                                 |b| b.secondary(),
@@ -922,8 +939,8 @@ impl AudioView {
             // Export buttons
             .child(
                 Button::new("audio-exp-html")
-                    .xsmall()
                     .ghost()
+                    .lc_toolbar()
                     .disabled(!has_report)
                     .icon(IconName::Download)
                     .label("HTML")
@@ -933,8 +950,8 @@ impl AudioView {
             )
             .child(
                 Button::new("audio-exp-md")
-                    .xsmall()
                     .ghost()
+                    .lc_toolbar()
                     .disabled(!has_report)
                     .label("MD")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -943,8 +960,8 @@ impl AudioView {
             )
             .child(
                 Button::new("audio-exp-json")
-                    .xsmall()
                     .ghost()
+                    .lc_toolbar()
                     .disabled(!has_report)
                     .label("JSON")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1167,17 +1184,17 @@ impl AudioView {
             // Section header + legend
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(36.))
                     .w_full()
-                    .px(px(10.))
-                    .gap(px(10.))
+                    .px(px(12.))
+                    .gap(px(8.))
                     .items_center()
                     .bg(c.surface_toolbar)
-                    .child(icon_14(IconName::AudioWaveform, c.accent))
+                    .child(icon_16(IconName::AudioWaveform, c.accent))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_primary)
                             .child(i18n.pick(
                                 "双轨同步峰值波形 (512 bins)",
@@ -1459,18 +1476,19 @@ impl AudioView {
             // Header + toggle pills
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(38.))
                     .w_full()
-                    .px(px(10.))
+                    .px(px(12.))
                     .gap(px(8.))
                     .items_center()
                     .bg(c.surface_toolbar)
-                    .child(icon_14(IconName::Flame, c.warning))
+                    .child(icon_16(IconName::Flame, c.warning))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_primary)
+                            .whitespace_nowrap()
                             .child(i18n.pick("STFT 频谱差异热力图", "STFT Spectrogram Difference Heatmap")),
                     )
                     .child(
@@ -1483,7 +1501,7 @@ impl AudioView {
                     .child(div().flex_1())
                     .child(
                         Button::new("spec-card-diff")
-                            .xsmall()
+                            .lc_chip()
                             .when(self.spectrogram_mode == SpectrogramDisplayMode::DiffHeatmap, |b| {
                                 b.secondary()
                             })
@@ -1498,7 +1516,7 @@ impl AudioView {
                     )
                     .child(
                         Button::new("spec-card-left")
-                            .xsmall()
+                            .lc_chip()
                             .when(
                                 self.spectrogram_mode == SpectrogramDisplayMode::LeftSpectrogram,
                                 |b| b.secondary(),
@@ -1515,7 +1533,7 @@ impl AudioView {
                     )
                     .child(
                         Button::new("spec-card-right")
-                            .xsmall()
+                            .lc_chip()
                             .when(
                                 self.spectrogram_mode == SpectrogramDisplayMode::RightSpectrogram,
                                 |b| b.secondary(),
@@ -1581,12 +1599,33 @@ impl AudioView {
     fn render_bottom_split(&self, r: &AudioCompareReport, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let seg_rows: Vec<AnyElement> = r
             .diff_segments
             .iter()
             .enumerate()
             .map(|(idx, seg)| self.render_segment_row(idx, seg, cx))
             .collect();
+        let tag_added = r
+            .tag_diffs
+            .iter()
+            .filter(|t| t.kind == DiffKind::Added)
+            .count();
+        let tag_removed = r
+            .tag_diffs
+            .iter()
+            .filter(|t| t.kind == DiffKind::Removed)
+            .count();
+        let tag_modified = r
+            .tag_diffs
+            .iter()
+            .filter(|t| t.kind == DiffKind::Modified)
+            .count();
+        let tag_delta_summary = if locale == Locale::ZhCn {
+            format!("右增 +{tag_added} / 左独 -{tag_removed} / 两侧改 ~{tag_modified}")
+        } else {
+            format!("R+{tag_added} / L-{tag_removed} / ~{tag_modified}")
+        };
 
         h_flex()
             .w_full()
@@ -1605,17 +1644,17 @@ impl AudioView {
                     .overflow_hidden()
                     .child(
                         h_flex()
-                            .h(px(30.))
+                            .h(px(36.))
                             .w_full()
-                            .px(px(10.))
+                            .px(px(12.))
                             .gap(px(6.))
                             .items_center()
                             .bg(c.surface_toolbar)
-                            .child(icon_14(IconName::TriangleAlert, c.warning))
+                            .child(icon_16(IconName::TriangleAlert, c.warning))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick("差异时间段列表", "Divergence Time Segments")),
                             )
@@ -1661,17 +1700,17 @@ impl AudioView {
                     .overflow_hidden()
                     .child(
                         h_flex()
-                            .h(px(30.))
+                            .h(px(36.))
                             .w_full()
-                            .px(px(10.))
+                            .px(px(12.))
                             .gap(px(6.))
                             .items_center()
                             .bg(c.surface_toolbar)
-                            .child(icon_14(IconName::Tag, c.accent))
+                            .child(icon_16(IconName::Tag, c.accent))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick(
                                         "音频技术参数与 ID3/Vorbis/FLAC 标签差异",
@@ -1685,12 +1724,14 @@ impl AudioView {
                         i18n.pick("格式 / 编码", "Format / Codec"),
                         &format!("{} ({})", r.left.format.as_str(), r.left.codec),
                         &format!("{} ({})", r.right.format.as_str(), r.right.codec),
+                        locale,
                         &c,
                     ))
                     .child(render_kv_diff_row(
                         i18n.pick("采样率 / 声道", "Sample Rate / Ch"),
                         &format!("{} Hz · {} ch", r.left.sample_rate, r.left.channels),
                         &format!("{} Hz · {} ch", r.right.sample_rate, r.right.channels),
+                        locale,
                         &c,
                     ))
                     .child(render_kv_diff_row(
@@ -1717,20 +1758,23 @@ impl AudioView {
                                 .map(|b| b.to_string())
                                 .unwrap_or_else(|| "-".into())
                         ),
+                        locale,
                         &c,
                     ))
                     .child(render_kv_diff_row(
                         i18n.pick("64位声学指纹", "64-bit Fingerprint"),
                         &r.left_fingerprint.hash_hex,
                         &r.right_fingerprint.hash_hex,
+                        locale,
                         &c,
                     ))
                     // Tag section subheader
                     .child(
                         h_flex()
-                            .h(px(24.))
+                            .h(px(28.))
                             .w_full()
                             .px(px(10.))
+                            .justify_between()
                             .items_center()
                             .bg(c.surface_toolbar)
                             .border_t_1()
@@ -1739,14 +1783,22 @@ impl AudioView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_secondary)
                                     .child(format!(
                                         "{} ({})",
                                         i18n.pick("元数据标签", "Metadata Tags"),
                                         r.tag_diffs.len()
                                     )),
-                            ),
+                            )
+                            .when(tag_added + tag_removed + tag_modified > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(c.text_muted)
+                                        .child(tag_delta_summary),
+                                )
+                            }),
                     )
                     .when(r.tag_diffs.is_empty(), |col| {
                         col.child(
@@ -1760,7 +1812,7 @@ impl AudioView {
                     .children(
                         r.tag_diffs
                             .iter()
-                            .map(|row| render_tag_diff_row(row, &c)),
+                            .map(|row| render_tag_diff_row(row, locale, &c)),
                     ),
             )
     }
@@ -1775,26 +1827,30 @@ impl AudioView {
         let i18n = self.rt.i18n();
         let selected = self.selected_segment_idx == Some(idx);
 
-        let (kind_label, badge_bg, badge_fg) = match seg.kind {
+        let (kind_label, dot_color, badge_bg, badge_fg) = match seg.kind {
             AudioDiffKind::AddedEnergy => (
-                i18n.pick("新增能量/注入", "Added Energy"),
-                c.mod_bg,
-                c.mod_fg,
+                i18n.pick("右侧新增能量", "Right Added Energy"),
+                c.add_gutter,
+                c.add_bg,
+                c.add_fg,
             ),
             AudioDiffKind::MutedOrTrimmed => (
-                i18n.pick("静音/裁剪", "Muted / Trimmed"),
+                i18n.pick("右侧静音/裁剪", "Right Muted / Trimmed"),
+                c.del_gutter,
                 c.del_bg,
                 c.del_fg,
             ),
             AudioDiffKind::SpectralModified => (
-                i18n.pick("频谱变更", "Spectral Mod"),
-                c.conflict_bg,
-                c.conflict_fg,
+                i18n.pick("两侧频谱变更", "Spectral Changed (L≠R)"),
+                c.mod_gutter,
+                c.mod_bg,
+                c.mod_fg,
             ),
             AudioDiffKind::GainOrPhaseShift => (
-                i18n.pick("增益/相位偏移", "Gain / Phase"),
-                c.add_bg,
-                c.add_fg,
+                i18n.pick("两侧增益/相位偏移", "Gain / Phase Shift"),
+                c.move_gutter,
+                c.move_bg,
+                c.move_fg,
             ),
         };
 
@@ -1829,17 +1885,26 @@ impl AudioView {
                             .child(format!("{:.3}s – {:.3}s", seg.start_sec, seg.end_sec)),
                     )
                     .child(
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(3.))
+                        h_flex()
+                            .h(px(22.))
+                            .px(px(7.))
+                            .gap(px(5.))
+                            .rounded(px(4.))
                             .bg(badge_bg)
                             .border_1()
-                            .border_color(c.border_subtle)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(badge_fg)
-                            .child(kind_label),
+                            .border_color(dot_color.opacity(0.35))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(status_dot(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(relative(1.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(badge_fg)
+                                    .whitespace_nowrap()
+                                    .child(kind_label),
+                            ),
                     )
                     .child(div().flex_1())
                     .child(
@@ -2012,8 +2077,19 @@ fn render_kpi_card(
         )
 }
 
-fn render_kv_diff_row(key: &str, left: &str, right: &str, c: &DiffThemeColors) -> impl IntoElement {
+fn render_kv_diff_row(
+    key: &str,
+    left: &str,
+    right: &str,
+    locale: Locale,
+    c: &DiffThemeColors,
+) -> impl IntoElement {
     let changed = left != right;
+    let status = if changed {
+        SideDiffStatus::Modified
+    } else {
+        SideDiffStatus::Same
+    };
     h_flex()
         .w_full()
         .px(px(10.))
@@ -2025,7 +2101,7 @@ fn render_kv_diff_row(key: &str, left: &str, right: &str, c: &DiffThemeColors) -
         .border_color(c.border_subtle)
         .child(
             div()
-                .w(px(116.))
+                .w(px(112.))
                 .flex_shrink_0()
                 .text_xs()
                 .text_color(c.text_muted)
@@ -2053,9 +2129,32 @@ fn render_kv_diff_row(key: &str, left: &str, right: &str, c: &DiffThemeColors) -
                 .truncate()
                 .child(right.to_string()),
         )
+        .child(
+            div()
+                .w(px(96.))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .child(side_diff_badge_compact(status, locale, c)),
+        )
 }
 
-fn render_tag_diff_row(row: &AudioTagDiffRow, c: &DiffThemeColors) -> impl IntoElement {
+const fn diff_kind_to_side_status(kind: DiffKind) -> SideDiffStatus {
+    match kind {
+        DiffKind::Added => SideDiffStatus::RightOnly,
+        DiffKind::Removed => SideDiffStatus::LeftOnly,
+        DiffKind::Modified => SideDiffStatus::Modified,
+        DiffKind::Moved => SideDiffStatus::Moved,
+        DiffKind::Conflict => SideDiffStatus::Conflict,
+        DiffKind::Unchanged => SideDiffStatus::Same,
+    }
+}
+
+fn render_tag_diff_row(
+    row: &AudioTagDiffRow,
+    locale: Locale,
+    c: &DiffThemeColors,
+) -> impl IntoElement {
     let (bg, r_fg) = match row.kind {
         DiffKind::Added => (c.add_bg, c.add_fg),
         DiffKind::Removed => (c.del_bg, c.del_fg),
@@ -2104,6 +2203,18 @@ fn render_tag_diff_row(row: &AudioTagDiffRow, c: &DiffThemeColors) -> impl IntoE
                 .text_color(r_fg)
                 .truncate()
                 .child(row.right.clone().unwrap_or_else(|| "—".into())),
+        )
+        .child(
+            div()
+                .w(px(96.))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .child(side_diff_badge_compact(
+                    diff_kind_to_side_status(row.kind),
+                    locale,
+                    c,
+                )),
         )
 }
 

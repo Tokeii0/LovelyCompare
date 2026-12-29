@@ -49,11 +49,14 @@ use crate::ui::diff_scrollbar::{
 };
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+use crate::ui::{
+    BTN_CHIP_H, BTN_SUBTAB_H, LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14,
+    icon_15, icon_16, icon_18, side_diff_badge, side_diff_short, status_dot,
+};
 
 const SECTION_ROW_HEIGHT_PX: f32 = 34.0;
-const SYMBOL_ROW_HEIGHT_PX: f32 = 26.0;
-const STRING_ROW_HEIGHT_PX: f32 = 26.0;
+const SYMBOL_ROW_HEIGHT_PX: f32 = 28.0;
+const STRING_ROW_HEIGHT_PX: f32 = 28.0;
 
 const BINARY_PICK_FILTERS: &[FileFilter] = &[
     FileFilter::new(
@@ -675,7 +678,7 @@ impl BinaryView {
 
         let summary = if i18n.locale() == Locale::ZhCn {
             format!(
-                "{} ({}) · 体积 {} · 加壳告警 {} · 安全退化 {} · 符号 {:.1}% · IOC +{}",
+                "{} ({}) · 体积 {} · 加壳告警 {} · 安全退化 {} · 符号 {:.1}% · 右增 IOC +{}",
                 report.right.format.as_str(),
                 report.right.architectures.join("/"),
                 format_signed_bytes(report.size_delta),
@@ -686,7 +689,7 @@ impl BinaryView {
             )
         } else {
             format!(
-                "{} ({}) | Size {} | Packing {} | Regressions {} | Symbols {:.1}% | IOCs +{}",
+                "{} ({}) | Size {} | Packing {} | Regressions {} | Symbols {:.1}% | IOCs R+{}",
                 report.right.format.as_str(),
                 report.right.architectures.join("/"),
                 format_signed_bytes(report.size_delta),
@@ -948,8 +951,9 @@ impl BinaryView {
                     .child(
                         Button::new("binary-browse-left")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
+                            .tooltip(i18n.pick("浏览左侧可执行文件/包体...", "Browse left binary/package..."))
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_binary_file(true, window, cx);
@@ -960,8 +964,9 @@ impl BinaryView {
             .child(
                 Button::new("binary-swap-sides")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
+                    .tooltip(i18n.pick("交换左右文件", "Swap left and right"))
                     .disabled(loading)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.swap_sides(window, cx);
@@ -991,8 +996,9 @@ impl BinaryView {
                     .child(
                         Button::new("binary-browse-right")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
+                            .tooltip(i18n.pick("浏览右侧可执行文件/包体...", "Browse right binary/package..."))
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_binary_file(false, window, cx);
@@ -1003,7 +1009,7 @@ impl BinaryView {
             .child(
                 Button::new("binary-analyze-btn")
                     .primary()
-                    .small()
+                    .lc_action()
                     .icon(IconName::Play)
                     .label(i18n.t("binary.compare_now"))
                     .disabled(loading)
@@ -1053,9 +1059,9 @@ impl BinaryView {
     ) -> impl IntoElement {
         let active = self.active_demo == Some(kind);
         let btn = if active {
-            Button::new(id).secondary().xsmall().label(label)
+            Button::new(id).secondary().lc_toolbar().label(label)
         } else {
-            Button::new(id).ghost().xsmall().label(label)
+            Button::new(id).ghost().lc_toolbar().label(label)
         };
         btn.disabled(loading).on_click(cx.listener(move |this, _, _, cx| {
             this.load_demo(kind, false, cx);
@@ -1094,7 +1100,7 @@ impl BinaryView {
             .unwrap_or(0);
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
@@ -1104,7 +1110,7 @@ impl BinaryView {
             .justify_between()
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(6.))
                     .items_center()
                     .child(self.render_subtab_pill(
                         "binary-tab-overview",
@@ -1150,7 +1156,12 @@ impl BinaryView {
                         IconName::Search,
                         i18n.pick("可打印字符串与 IOC", "Strings & IOCs"),
                         if added_iocs > 0 {
-                            Some((format!("+{added_iocs} IOC").into(), c.danger))
+                            let tag = if i18n.locale() == Locale::ZhCn {
+                                format!("右增 +{added_iocs} IOC")
+                            } else {
+                                format!("R+{added_iocs} IOC")
+                            };
+                            Some((tag.into(), c.danger))
                         } else {
                             None
                         },
@@ -1159,17 +1170,20 @@ impl BinaryView {
             )
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .when_some(self.active_demo.filter(|_| has_report), |el, demo| {
                         el.child(
                             div()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
+                                .h(px(24.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
                                 .bg(c.accent_subtle)
                                 .text_xs()
                                 .text_color(c.accent)
+                                .whitespace_nowrap()
                                 .child(format!(
                                     "{} {}",
                                     demo.label(),
@@ -1182,12 +1196,13 @@ impl BinaryView {
                             .text_xs()
                             .text_color(c.text_muted)
                             .px(px(4.))
+                            .whitespace_nowrap()
                             .child(i18n.pick("导出:", "Export:")),
                     )
                     .child(
                         Button::new("binary-export-html")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::Download)
                             .label("HTML")
                             .disabled(!has_report)
@@ -1198,7 +1213,7 @@ impl BinaryView {
                     .child(
                         Button::new("binary-export-md")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label("MD")
                             .disabled(!has_report)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1208,7 +1223,7 @@ impl BinaryView {
                     .child(
                         Button::new("binary-export-json")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label("JSON")
                             .disabled(!has_report)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1236,10 +1251,11 @@ impl BinaryView {
 
         h_flex()
             .id(id)
-            .h(px(26.))
+            .h(px(BTN_SUBTAB_H))
             .px(px(10.))
             .gap(px(6.))
-            .rounded(px(5.))
+            .rounded(px(6.))
+            .flex_shrink_0()
             .bg(bg)
             .border_1()
             .border_color(border)
@@ -1253,28 +1269,34 @@ impl BinaryView {
                     cx.notify();
                 }),
             )
-            .child(icon_14(icon, ic))
+            .child(icon_15(icon, ic))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.5))
+                    .line_height(relative(1.))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
                     .text_color(fg)
+                    .whitespace_nowrap()
                     .child(label),
             )
             .when_some(badge, |el, (txt, color)| {
                 el.child(
                     div()
+                        .h(px(18.))
                         .px(px(5.))
-                        .py(px(1.))
+                        .flex()
+                        .items_center()
                         .rounded(px(4.))
                         .bg(color.opacity(0.18))
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
+                        .line_height(relative(1.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
+                        .whitespace_nowrap()
                         .child(txt),
                 )
             })
@@ -1338,10 +1360,10 @@ impl BinaryView {
                                         h_flex()
                                             .gap(px(8.))
                                             .items_center()
-                                            .child(icon_16(banner_icon, banner_border))
+                                            .child(icon_18(banner_icon, banner_border))
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_size(px(16.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(banner_fg)
                                                     .child(i18n.pick(
@@ -1462,11 +1484,19 @@ impl BinaryView {
                             ))
                             .child(kpi_card(
                                 i18n.pick("字符串 IOC 指标", "String IOCs"),
-                                format!(
-                                    "+{} / -{}",
-                                    report.strings_diff.added_iocs.len(),
-                                    report.strings_diff.removed_iocs.len()
-                                ),
+                                if i18n.locale() == Locale::ZhCn {
+                                    format!(
+                                        "右增 +{} / 左独 -{}",
+                                        report.strings_diff.added_iocs.len(),
+                                        report.strings_diff.removed_iocs.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "R+{} / L-{}",
+                                        report.strings_diff.added_iocs.len(),
+                                        report.strings_diff.removed_iocs.len()
+                                    )
+                                },
                                 format!(
                                     "String Jaccard {:.1}%",
                                     v.string_jaccard * 100.0
@@ -1518,7 +1548,7 @@ impl BinaryView {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(12.))
                     .bg(c.surface_toolbar)
                     .items_center()
@@ -1527,10 +1557,10 @@ impl BinaryView {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
-                            .child(icon_14(IconName::KeyRound, c.accent))
+                            .child(icon_16(IconName::KeyRound, c.accent))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick(
@@ -1585,6 +1615,7 @@ impl BinaryView {
     fn render_metadata_table_card(&self, report: &BinaryCompareReport) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let rows = &report.metadata_diff.metadata_rows;
 
         v_flex()
@@ -1597,7 +1628,7 @@ impl BinaryView {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(12.))
                     .bg(c.surface_toolbar)
                     .items_center()
@@ -1606,10 +1637,10 @@ impl BinaryView {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
-                            .child(icon_14(IconName::Info, c.accent))
+                            .child(icon_16(IconName::Info, c.accent))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick(
@@ -1628,7 +1659,7 @@ impl BinaryView {
             .child(hairline_h(&c))
             .child(
                 h_flex()
-                    .h(px(24.))
+                    .h(px(26.))
                     .px(px(10.))
                     .gap(px(8.))
                     .bg(c.surface_window)
@@ -1640,13 +1671,12 @@ impl BinaryView {
                     .child(div().w(px(190.)).child(i18n.pick("属性", "Attribute")))
                     .child(div().flex_1().min_w_0().child(i18n.pick("左侧 (Left)", "Left")))
                     .child(div().flex_1().min_w_0().child(i18n.pick("右侧 (Right)", "Right")))
-                    .child(div().w(px(72.)).child(i18n.pick("状态", "Status"))),
+                    .child(div().w(px(120.)).flex_shrink_0().child(i18n.pick("状态", "Status"))),
             )
             .children(rows.iter().map(|row| {
                 let row_bg = diff_row_bg(row.status, &c);
-                let (badge_txt, badge_fg) = diff_badge_label_and_color(row.status, &c);
                 h_flex()
-                    .min_h(px(26.))
+                    .min_h(px(30.))
                     .px(px(10.))
                     .py(px(4.))
                     .gap(px(8.))
@@ -1708,12 +1738,13 @@ impl BinaryView {
                     )
                     .child(
                         div()
-                            .w(px(72.))
+                            .w(px(120.))
                             .flex_shrink_0()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(badge_fg)
-                            .child(badge_txt),
+                            .child(side_diff_badge(
+                                diff_kind_to_side_status(row.status),
+                                locale,
+                                &c,
+                            )),
                     )
             }))
     }
@@ -1737,15 +1768,15 @@ impl BinaryView {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(12.))
                     .bg(c.surface_toolbar)
                     .items_center()
                     .gap(px(6.))
-                    .child(icon_14(IconName::ShieldCheck, c.accent))
+                    .child(icon_16(IconName::ShieldCheck, c.accent))
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_primary)
                             .child(i18n.pick(
@@ -1840,15 +1871,15 @@ impl BinaryView {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(12.))
                     .bg(c.surface_toolbar)
                     .items_center()
                     .gap(px(6.))
-                    .child(icon_14(IconName::ShieldCheck, c.accent))
+                    .child(icon_16(IconName::ShieldCheck, c.accent))
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_primary)
                             .child(i18n.pick(
@@ -1909,6 +1940,7 @@ impl BinaryView {
     fn render_ipa_detail_card(&self, report: &BinaryCompareReport) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let ipa = report.metadata_diff.ipa_diff.as_ref();
 
         v_flex()
@@ -1921,7 +1953,7 @@ impl BinaryView {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(12.))
                     .bg(c.surface_toolbar)
                     .items_center()
@@ -1930,10 +1962,10 @@ impl BinaryView {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
-                            .child(icon_14(IconName::FileArchive, c.accent))
+                            .child(icon_16(IconName::FileArchive, c.accent))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick(
@@ -1959,20 +1991,21 @@ impl BinaryView {
             .child(hairline_h(&c))
             .when_some(ipa, |el, d| {
                 el.children(d.permission_diffs.iter().map(|p| {
-                    let (badge, fg) = diff_badge_label_and_color(p.status, &c);
                     h_flex()
+                        .min_h(px(30.))
                         .px(px(10.))
-                        .py(px(5.))
+                        .py(px(4.))
                         .gap(px(8.))
                         .bg(diff_row_bg(p.status, &c))
                         .border_t_1()
                         .border_color(c.border_subtle)
                         .items_center()
                         .text_xs()
-                        .child(div().w(px(86.)).text_color(c.text_muted).child("Permission"))
+                        .child(div().w(px(86.)).flex_shrink_0().text_color(c.text_muted).child("Permission"))
                         .child(
                             div()
                                 .w(px(260.))
+                                .flex_shrink_0()
                                 .text_color(c.text_primary)
                                 .font_weight(FontWeight::MEDIUM)
                                 .truncate()
@@ -1992,27 +2025,31 @@ impl BinaryView {
                         )
                         .child(
                             div()
-                                .w(px(68.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .child(badge),
+                                .w(px(120.))
+                                .flex_shrink_0()
+                                .child(side_diff_badge(
+                                    diff_kind_to_side_status(p.status),
+                                    locale,
+                                    &c,
+                                )),
                         )
                 }))
                 .children(d.entitlement_diffs.iter().map(|e| {
-                    let (badge, fg) = diff_badge_label_and_color(e.status, &c);
                     h_flex()
+                        .min_h(px(30.))
                         .px(px(10.))
-                        .py(px(5.))
+                        .py(px(4.))
                         .gap(px(8.))
                         .bg(diff_row_bg(e.status, &c))
                         .border_t_1()
                         .border_color(c.border_subtle)
                         .items_center()
                         .text_xs()
-                        .child(div().w(px(86.)).text_color(c.text_muted).child("Entitlement"))
+                        .child(div().w(px(86.)).flex_shrink_0().text_color(c.text_muted).child("Entitlement"))
                         .child(
                             div()
                                 .w(px(260.))
+                                .flex_shrink_0()
                                 .text_color(c.text_primary)
                                 .font_weight(FontWeight::MEDIUM)
                                 .truncate()
@@ -2032,10 +2069,13 @@ impl BinaryView {
                         )
                         .child(
                             div()
-                                .w(px(68.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .child(badge),
+                                .w(px(120.))
+                                .flex_shrink_0()
+                                .child(side_diff_badge(
+                                    diff_kind_to_side_status(e.status),
+                                    locale,
+                                    &c,
+                                )),
                         )
                 }))
             })
@@ -2044,6 +2084,7 @@ impl BinaryView {
     fn render_jar_detail_card(&self, report: &BinaryCompareReport) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let jar = report.metadata_diff.jar_diff.as_ref();
 
         v_flex()
@@ -2056,7 +2097,7 @@ impl BinaryView {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(12.))
                     .bg(c.surface_toolbar)
                     .items_center()
@@ -2065,10 +2106,10 @@ impl BinaryView {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
-                            .child(icon_14(IconName::FileArchive, c.accent))
+                            .child(icon_16(IconName::FileArchive, c.accent))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick(
@@ -2078,30 +2119,44 @@ impl BinaryView {
                             ),
                     )
                     .when_some(jar, |el, d| {
+                        let summary_text = if locale == Locale::ZhCn {
+                            format!(
+                                "类: {} -> {} (右增 +{} / 左独 -{} / 两侧改 ~{}) | 依赖库 右增 +{} / 左独 -{}",
+                                d.left_class_count,
+                                d.right_class_count,
+                                d.added_classes.len(),
+                                d.removed_classes.len(),
+                                d.modified_classes.len(),
+                                d.added_libs.len(),
+                                d.removed_libs.len(),
+                            )
+                        } else {
+                            format!(
+                                "Classes: {} -> {} (R+{} / L-{} / ~{}) | Libs R+{} / L-{}",
+                                d.left_class_count,
+                                d.right_class_count,
+                                d.added_classes.len(),
+                                d.removed_classes.len(),
+                                d.modified_classes.len(),
+                                d.added_libs.len(),
+                                d.removed_libs.len(),
+                            )
+                        };
                         el.child(
                             div()
                                 .text_xs()
                                 .text_color(c.text_muted)
-                                .child(format!(
-                                    "Classes: {} -> {} (+{} / -{} / ~{}) | Libs +{} -{}",
-                                    d.left_class_count,
-                                    d.right_class_count,
-                                    d.added_classes.len(),
-                                    d.removed_classes.len(),
-                                    d.modified_classes.len(),
-                                    d.added_libs.len(),
-                                    d.removed_libs.len(),
-                                )),
+                                .child(summary_text),
                         )
                     }),
             )
             .child(hairline_h(&c))
             .when_some(jar, |el, d| {
                 el.children(d.manifest_diffs.iter().map(|m| {
-                    let (badge, fg) = diff_badge_label_and_color(m.status, &c);
                     h_flex()
+                        .min_h(px(30.))
                         .px(px(10.))
-                        .py(px(5.))
+                        .py(px(4.))
                         .gap(px(8.))
                         .bg(diff_row_bg(m.status, &c))
                         .border_t_1()
@@ -2111,6 +2166,7 @@ impl BinaryView {
                         .child(
                             div()
                                 .w(px(200.))
+                                .flex_shrink_0()
                                 .text_color(c.text_primary)
                                 .font_weight(FontWeight::MEDIUM)
                                 .truncate()
@@ -2134,10 +2190,13 @@ impl BinaryView {
                         )
                         .child(
                             div()
-                                .w(px(68.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .child(badge),
+                                .w(px(120.))
+                                .flex_shrink_0()
+                                .child(side_diff_badge(
+                                    diff_kind_to_side_status(m.status),
+                                    locale,
+                                    &c,
+                                )),
                         )
                 }))
             })
@@ -2154,8 +2213,29 @@ impl BinaryView {
     ) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let total = report.section_diffs.len();
         let packed_cnt = report.section_diffs.iter().filter(|s| s.packing_alert).count();
+        let sec_added = report
+            .section_diffs
+            .iter()
+            .filter(|s| s.status == DiffKind::Added)
+            .count();
+        let sec_removed = report
+            .section_diffs
+            .iter()
+            .filter(|s| s.status == DiffKind::Removed)
+            .count();
+        let sec_modified = report
+            .section_diffs
+            .iter()
+            .filter(|s| s.status == DiffKind::Modified)
+            .count();
+        let sec_delta_summary = if locale == Locale::ZhCn {
+            format!("右增 +{sec_added} / 左独 -{sec_removed} / 两侧改 ~{sec_modified}")
+        } else {
+            format!("R+{sec_added} / L-{sec_removed} / ~{sec_modified}")
+        };
 
         v_flex()
             .flex_1()
@@ -2164,7 +2244,7 @@ impl BinaryView {
             // Filter bar
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(px(38.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
@@ -2191,7 +2271,7 @@ impl BinaryView {
                             .child(self.render_section_filter_pill(
                                 "binary-sec-f-same",
                                 SectionFilter::SameOnly,
-                                i18n.pick("仅相同", "Same Only"),
+                                side_diff_short(SideDiffStatus::Same, locale),
                                 cx,
                             ))
                             .child(self.render_section_filter_pill(
@@ -2208,16 +2288,17 @@ impl BinaryView {
                             .text_xs()
                             .text_color(c.text_muted)
                             .child(format!(
-                                "{} / {} {}",
+                                "{} / {} {} · {}",
                                 self.filtered_section_indices.len(),
                                 total,
-                                i18n.pick("个节区", "sections")
+                                i18n.pick("个节区", "sections"),
+                                sec_delta_summary
                             ))
                             .when(packed_cnt > 0, |el| {
                                 el.child(
                                     div()
                                         .px(px(6.))
-                                        .py(px(1.))
+                                        .py(px(2.))
                                         .rounded(px(4.))
                                         .bg(c.del_bg)
                                         .border_1()
@@ -2233,22 +2314,22 @@ impl BinaryView {
             // Column header
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(28.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
                     .gap(px(8.))
                     .bg(c.surface_window)
                     .items_center()
-                    .text_size(px(11.))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.text_muted)
-                    .child(div().w(px(170.)).child(i18n.pick("节区 / 段名", "Section / Segment")))
-                    .child(div().w(px(74.)).child(i18n.pick("状态", "Status")))
-                    .child(div().w(px(86.)).child(i18n.pick("权限标志", "Flags")))
-                    .child(div().w(px(120.)).child(i18n.pick("左侧 Raw/Virt", "Left Raw/Virt")))
-                    .child(div().w(px(120.)).child(i18n.pick("右侧 Raw/Virt", "Right Raw/Virt")))
-                    .child(div().w(px(82.)).child(i18n.pick("体积变化", "Size Delta")))
+                    .child(div().w(px(160.)).flex_shrink_0().child(i18n.pick("节区 / 段名", "Section / Segment")))
+                    .child(div().w(px(120.)).flex_shrink_0().child(i18n.pick("状态", "Status")))
+                    .child(div().w(px(84.)).flex_shrink_0().child(i18n.pick("权限标志", "Flags")))
+                    .child(div().w(px(116.)).flex_shrink_0().child(i18n.pick("左侧 Raw/Virt", "Left Raw/Virt")))
+                    .child(div().w(px(116.)).flex_shrink_0().child(i18n.pick("右侧 Raw/Virt", "Right Raw/Virt")))
+                    .child(div().w(px(80.)).flex_shrink_0().child(i18n.pick("体积变化", "Size Delta")))
                     .child(
                         div()
                             .flex_1()
@@ -2365,6 +2446,7 @@ impl BinaryView {
 
     fn render_section_row(&self, list_ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let c = self.rt.colors;
+        let locale = self.rt.locale;
         let Some(report) = &self.report else {
             return div().h(px(SECTION_ROW_HEIGHT_PX)).into_any_element();
         };
@@ -2380,7 +2462,6 @@ impl BinaryView {
         } else {
             diff_row_bg(sec.status, &c)
         };
-        let (status_txt, status_fg) = diff_badge_label_and_color(sec.status, &c);
         let l_sz = match (sec.left_raw_size, sec.left_virtual_size) {
             (Some(r), Some(v)) => format!("{} / {}", format_bytes_compact(r), format_bytes_compact(v)),
             _ => "-".to_string(),
@@ -2452,7 +2533,7 @@ impl BinaryView {
             )
             .child(
                 div()
-                    .w(px(170.))
+                    .w(px(160.))
                     .flex_shrink_0()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c.text_primary)
@@ -2461,16 +2542,17 @@ impl BinaryView {
             )
             .child(
                 div()
-                    .w(px(74.))
+                    .w(px(120.))
                     .flex_shrink_0()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(status_fg)
-                    .child(status_txt),
+                    .child(side_diff_badge(
+                        diff_kind_to_side_status(sec.status),
+                        locale,
+                        &c,
+                    )),
             )
             .child(
                 div()
-                    .w(px(86.))
+                    .w(px(84.))
                     .flex_shrink_0()
                     .text_size(px(11.))
                     .text_color(if sec.flags_changed {
@@ -2482,7 +2564,7 @@ impl BinaryView {
             )
             .child(
                 div()
-                    .w(px(120.))
+                    .w(px(116.))
                     .flex_shrink_0()
                     .text_size(px(11.))
                     .text_color(c.text_secondary)
@@ -2491,7 +2573,7 @@ impl BinaryView {
             )
             .child(
                 div()
-                    .w(px(120.))
+                    .w(px(116.))
                     .flex_shrink_0()
                     .text_size(px(11.))
                     .text_color(c.text_primary)
@@ -2500,7 +2582,7 @@ impl BinaryView {
             )
             .child(
                 div()
-                    .w(px(82.))
+                    .w(px(80.))
                     .flex_shrink_0()
                     .text_size(px(11.))
                     .text_color(if sec.raw_size_delta > 0 {
@@ -2568,6 +2650,7 @@ impl BinaryView {
     fn render_symbols_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
 
         v_flex()
             .flex_1()
@@ -2576,7 +2659,7 @@ impl BinaryView {
             // Kind + Change + Search filter bar
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(px(38.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
@@ -2612,43 +2695,49 @@ impl BinaryView {
                         "binary-sym-c-all",
                         SymbolChangeFilter::All,
                         i18n.pick("全部", "Any"),
+                        None,
                         cx,
                     ))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-diff",
                         SymbolChangeFilter::DiffsOnly,
                         i18n.pick("仅差异", "Diffs"),
+                        None,
                         cx,
                     ))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-same",
                         SymbolChangeFilter::SameOnly,
-                        i18n.pick("仅相同", "Same"),
+                        side_diff_short(SideDiffStatus::Same, locale),
+                        None,
                         cx,
                     ))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-add",
                         SymbolChangeFilter::Added,
-                        i18n.pick("新增", "+Add"),
+                        side_diff_short(SideDiffStatus::RightOnly, locale),
+                        Some(c.add_gutter),
                         cx,
                     ))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-del",
                         SymbolChangeFilter::Removed,
-                        i18n.pick("删除", "-Del"),
+                        side_diff_short(SideDiffStatus::LeftOnly, locale),
+                        Some(c.del_gutter),
                         cx,
                     ))
                     .child(self.render_symbol_change_pill(
                         "binary-sym-c-mod",
                         SymbolChangeFilter::Modified,
-                        i18n.pick("修改", "~Mod"),
+                        side_diff_short(SideDiffStatus::Modified, locale),
+                        Some(c.mod_gutter),
                         cx,
                     ))
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w(px(120.))
-                            .max_w(px(280.))
+                            .min_w(px(110.))
+                            .max_w(px(260.))
                             .gap(px(5.))
                             .items_center()
                             .child(icon_14(IconName::Search, c.text_muted))
@@ -2676,21 +2765,21 @@ impl BinaryView {
             // Header
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(28.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
                     .gap(px(8.))
                     .bg(c.surface_window)
                     .items_center()
-                    .text_size(px(11.))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.text_muted)
-                    .child(div().w(px(88.)).child(i18n.pick("类别", "Kind")))
-                    .child(div().w(px(74.)).child(i18n.pick("变更", "Change")))
-                    .child(div().w(px(190.)).child(i18n.pick("库 / 目标", "Library / Target")))
+                    .child(div().w(px(88.)).flex_shrink_0().child(i18n.pick("类别", "Kind")))
+                    .child(div().w(px(120.)).flex_shrink_0().child(i18n.pick("状态", "Status")))
+                    .child(div().w(px(180.)).flex_shrink_0().child(i18n.pick("库 / 目标", "Library / Target")))
                     .child(div().flex_1().min_w_0().child(i18n.pick("符号 / 类名", "Symbol / Class")))
-                    .child(div().w(px(180.)).child(i18n.pick("详情", "Detail")))
+                    .child(div().w(px(170.)).flex_shrink_0().child(i18n.pick("详情", "Detail")))
                     .child(diff_scrollbar_header_cap(&c)),
             )
             .child(hairline_h(&c))
@@ -2781,11 +2870,12 @@ impl BinaryView {
         id: &'static str,
         filter: SymbolChangeFilter,
         label: &'static str,
+        dot: Option<Hsla>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = self.rt.colors;
         let active = self.symbol_change_filter == filter;
-        filter_pill(id, label, active, &c).on_mouse_down(
+        filter_pill_with_dot(id, label, active, dot, &c).on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
                 this.symbol_change_filter = filter;
@@ -2797,6 +2887,7 @@ impl BinaryView {
 
     fn render_symbol_row(&self, list_ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let c = self.rt.colors;
+        let locale = self.rt.locale;
         let Some(&row_idx) = self.filtered_symbol_indices.get(list_ix) else {
             return div().h(px(SYMBOL_ROW_HEIGHT_PX)).into_any_element();
         };
@@ -2805,7 +2896,6 @@ impl BinaryView {
         };
 
         let bg = diff_row_bg(row.status, &c);
-        let (badge_txt, badge_fg) = diff_badge_label_and_color(row.status, &c);
         let full_desc = format!(
             "[{}] {} :: {} ({})",
             row.kind_label, row.target, row.name, row.detail
@@ -2855,16 +2945,17 @@ impl BinaryView {
             )
             .child(
                 div()
-                    .w(px(74.))
+                    .w(px(120.))
                     .flex_shrink_0()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(badge_fg)
-                    .child(badge_txt),
+                    .child(side_diff_badge(
+                        diff_kind_to_side_status(row.status),
+                        locale,
+                        &c,
+                    )),
             )
             .child(
                 div()
-                    .w(px(190.))
+                    .w(px(180.))
                     .flex_shrink_0()
                     .text_color(c.text_secondary)
                     .truncate()
@@ -2881,7 +2972,7 @@ impl BinaryView {
             )
             .child(
                 div()
-                    .w(px(180.))
+                    .w(px(170.))
                     .flex_shrink_0()
                     .text_size(px(11.))
                     .text_color(c.text_muted)
@@ -2902,7 +2993,27 @@ impl BinaryView {
     ) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let sd = &report.strings_diff;
+        let ioc_counter_text = if locale == Locale::ZhCn {
+            format!(
+                "{} / {} | IOC 右增 +{} / 左独 -{} / 共有 {}",
+                self.filtered_string_indices.len(),
+                self.all_string_rows.len(),
+                sd.added_iocs.len(),
+                sd.removed_iocs.len(),
+                sd.shared_iocs.len()
+            )
+        } else {
+            format!(
+                "{} / {} | IOC R+{} / L-{} / Shared {}",
+                self.filtered_string_indices.len(),
+                self.all_string_rows.len(),
+                sd.added_iocs.len(),
+                sd.removed_iocs.len(),
+                sd.shared_iocs.len()
+            )
+        };
 
         v_flex()
             .flex_1()
@@ -2911,7 +3022,7 @@ impl BinaryView {
             // Filter pills + search input
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(px(38.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
@@ -2922,43 +3033,49 @@ impl BinaryView {
                         "binary-str-f-all",
                         StringFilter::All,
                         i18n.pick("全部", "All"),
+                        None,
                         cx,
                     ))
                     .child(self.render_string_filter_pill(
                         "binary-str-f-diff",
                         StringFilter::DiffsOnly,
                         i18n.pick("仅差异", "Diffs"),
+                        None,
                         cx,
                     ))
                     .child(self.render_string_filter_pill(
                         "binary-str-f-same",
                         StringFilter::SameOnly,
-                        i18n.pick("仅相同", "Same"),
+                        side_diff_short(SideDiffStatus::Same, locale),
+                        None,
                         cx,
                     ))
                     .child(self.render_string_filter_pill(
                         "binary-str-f-ioc",
                         StringFilter::IocsOnly,
                         i18n.pick("仅 IOC", "IOCs Only"),
+                        Some(c.danger),
                         cx,
                     ))
                     .child(self.render_string_filter_pill(
                         "binary-str-f-add",
                         StringFilter::Added,
-                        i18n.pick("新增", "Added"),
+                        side_diff_short(SideDiffStatus::RightOnly, locale),
+                        Some(c.add_gutter),
                         cx,
                     ))
                     .child(self.render_string_filter_pill(
                         "binary-str-f-del",
                         StringFilter::Removed,
-                        i18n.pick("删除", "Removed"),
+                        side_diff_short(SideDiffStatus::LeftOnly, locale),
+                        Some(c.del_gutter),
                         cx,
                     ))
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w(px(140.))
-                            .max_w(px(340.))
+                            .min_w(px(130.))
+                            .max_w(px(300.))
                             .gap(px(5.))
                             .items_center()
                             .child(icon_14(IconName::Search, c.text_muted))
@@ -2975,33 +3092,26 @@ impl BinaryView {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(c.text_muted)
-                            .child(format!(
-                                "{} / {} | IOC +{} -{} ={}",
-                                self.filtered_string_indices.len(),
-                                self.all_string_rows.len(),
-                                sd.added_iocs.len(),
-                                sd.removed_iocs.len(),
-                                sd.shared_iocs.len()
-                            )),
+                            .child(ioc_counter_text),
                     ),
             )
             .child(hairline_h(&c))
             // Header
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(28.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
                     .gap(px(8.))
                     .bg(c.surface_window)
                     .items_center()
-                    .text_size(px(11.))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.text_muted)
-                    .child(div().w(px(74.)).child(i18n.pick("变更", "Change")))
-                    .child(div().w(px(104.)).child(i18n.pick("取证 IOC 标签", "IOC Tag")))
-                    .child(div().w(px(72.)).child(i18n.pick("编码", "Encoding")))
+                    .child(div().w(px(120.)).flex_shrink_0().child(i18n.pick("状态", "Status")))
+                    .child(div().w(px(104.)).flex_shrink_0().child(i18n.pick("取证 IOC 标签", "IOC Tag")))
+                    .child(div().w(px(72.)).flex_shrink_0().child(i18n.pick("编码", "Encoding")))
                     .child(
                         div()
                             .flex_1()
@@ -3083,11 +3193,12 @@ impl BinaryView {
         id: &'static str,
         filter: StringFilter,
         label: &'static str,
+        dot: Option<Hsla>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = self.rt.colors;
         let active = self.string_filter == filter;
-        filter_pill(id, label, active, &c).on_mouse_down(
+        filter_pill_with_dot(id, label, active, dot, &c).on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
                 this.string_filter = filter;
@@ -3099,6 +3210,7 @@ impl BinaryView {
 
     fn render_string_row(&self, list_ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let c = self.rt.colors;
+        let locale = self.rt.locale;
         let Some(&row_idx) = self.filtered_string_indices.get(list_ix) else {
             return div().h(px(STRING_ROW_HEIGHT_PX)).into_any_element();
         };
@@ -3107,7 +3219,6 @@ impl BinaryView {
         };
 
         let bg = diff_row_bg(row.status, &c);
-        let (badge_txt, badge_fg) = diff_badge_label_and_color(row.status, &c);
         let (left_text, right_text) = match row.status {
             DiffKind::Added => (String::new(), row.entry.value.clone()),
             DiffKind::Removed => (row.entry.value.clone(), String::new()),
@@ -3145,12 +3256,13 @@ impl BinaryView {
             )
             .child(
                 div()
-                    .w(px(74.))
+                    .w(px(120.))
                     .flex_shrink_0()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(badge_fg)
-                    .child(badge_txt),
+                    .child(side_diff_badge(
+                        diff_kind_to_side_status(row.status),
+                        locale,
+                        &c,
+                    )),
             )
             .child(div().w(px(104.)).flex_shrink_0().child(
                 if let Some(ioc) = row.entry.ioc_kind {
@@ -3263,7 +3375,7 @@ impl BinaryView {
                             h_flex().gap(px(6.)).child(
                                 Button::new("binary-error-load-elf")
                                     .secondary()
-                                    .small()
+                                    .lc_toolbar()
                                     .label(i18n.pick("加载 ELF 示例", "Load ELF Demo"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.load_demo(DemoKind::Elf, false, cx);
@@ -3773,14 +3885,24 @@ fn filter_pill(
     active: bool,
     c: &DiffThemeColors,
 ) -> Stateful<Div> {
-    div()
+    filter_pill_with_dot(id, label, active, None, c)
+}
+
+fn filter_pill_with_dot(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    dot: Option<Hsla>,
+    c: &DiffThemeColors,
+) -> Stateful<Div> {
+    h_flex()
         .id(id)
-        .h(px(24.))
-        .px(px(8.))
-        .flex()
+        .h(px(BTN_CHIP_H))
+        .px(px(9.))
+        .gap(px(5.))
         .flex_shrink_0()
         .items_center()
-        .rounded(px(4.))
+        .rounded(px(5.))
         .bg(if active { c.accent_subtle } else { c.surface_window })
         .border_1()
         .border_color(if active { c.accent } else { c.border_default })
@@ -3793,7 +3915,8 @@ fn filter_pill(
             FontWeight::MEDIUM
         })
         .text_color(if active { c.accent } else { c.text_secondary })
-        .child(label)
+        .when_some(dot, |el, color| el.child(status_dot(color)))
+        .child(div().whitespace_nowrap().child(label))
 }
 
 fn entropy_bar(ratio: f32, fill_color: Hsla, c: &DiffThemeColors) -> impl IntoElement {
@@ -3846,14 +3969,14 @@ fn diff_row_bg(kind: DiffKind, c: &DiffThemeColors) -> Hsla {
     }
 }
 
-fn diff_badge_label_and_color(kind: DiffKind, c: &DiffThemeColors) -> (&'static str, Hsla) {
+const fn diff_kind_to_side_status(kind: DiffKind) -> SideDiffStatus {
     match kind {
-        DiffKind::Added => ("+ Added", c.add_fg),
-        DiffKind::Removed => ("- Removed", c.del_fg),
-        DiffKind::Modified => ("~ Modified", c.mod_fg),
-        DiffKind::Moved => ("Moved", c.move_fg),
-        DiffKind::Conflict => ("! Conflict", c.conflict_fg),
-        DiffKind::Unchanged => ("= Equal", c.text_muted),
+        DiffKind::Added => SideDiffStatus::RightOnly,
+        DiffKind::Removed => SideDiffStatus::LeftOnly,
+        DiffKind::Modified => SideDiffStatus::Modified,
+        DiffKind::Moved => SideDiffStatus::Moved,
+        DiffKind::Conflict => SideDiffStatus::Conflict,
+        DiffKind::Unchanged => SideDiffStatus::Same,
     }
 }
 

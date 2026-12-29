@@ -44,7 +44,10 @@ use crate::ui::diff_scrollbar::{
 };
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+use crate::ui::{
+    BTN_CHIP_H, BTN_SUBTAB_H, LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14,
+    icon_15, icon_16, side_diff_badge, side_diff_short, status_dot,
+};
 
 const BLOCK_CARD_HEIGHT_PX: f32 = 108.0;
 const BLOCK_PREVIEW_MAX_CHARS: usize = 340;
@@ -500,7 +503,7 @@ impl DocView {
         if let Some(report) = &self.report {
             let i18n = self.rt.i18n();
             cx.emit(ViewEvent::LogOperation(format!(
-                "{}: {} <-> {} ({:.1}%, ~{} +{} -{}, metadata_flags={})",
+                "{}: {} <-> {} ({:.1}%, ~{} R+{} L-{}, metadata_flags={})",
                 i18n.pick("办公文档对比完成", "Document comparison complete"),
                 report.left.file_name,
                 report.right.file_name,
@@ -624,7 +627,7 @@ impl DocView {
 
         let summary = if i18n.locale() == Locale::ZhCn {
             format!(
-                "{} <-> {} · 相似度 {:.1}% · 块 ~{} +{} -{} · 元数据变更 {} · 修订 L:{}/R:{}",
+                "{} <-> {} · 相似度 {:.1}% · 两侧改 ~{} / 右增 +{} / 左独 -{} · 元数据变更 {} · 修订 L:{}/R:{}",
                 report.left.file_name,
                 report.right.file_name,
                 report.summary.overall_similarity * 100.0,
@@ -637,7 +640,7 @@ impl DocView {
             )
         } else {
             format!(
-                "{} <-> {} | Sim {:.1}% | Blocks ~{} +{} -{} | Meta {} | Revs L:{}/R:{}",
+                "{} <-> {} | Sim {:.1}% | Blocks ~{} / R+{} / L-{} | Meta {} | Revs L:{}/R:{}",
                 report.left.file_name,
                 report.right.file_name,
                 report.summary.overall_similarity * 100.0,
@@ -833,7 +836,7 @@ impl DocView {
         let loading = self.is_loading;
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
@@ -845,13 +848,13 @@ impl DocView {
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(status_dot(c.del_gutter))
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_muted)
                             .child("L"),
                     )
@@ -864,8 +867,9 @@ impl DocView {
                     .child(
                         Button::new("doc-browse-left")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
+                            .tooltip(i18n.pick("浏览左侧文档...", "Browse Left Document..."))
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_side(true, window, cx);
@@ -876,8 +880,9 @@ impl DocView {
             .child(
                 Button::new("doc-swap-sides")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
+                    .tooltip(i18n.pick("交换左右文档", "Swap Left <-> Right"))
                     .disabled(loading)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.swap_sides(window, cx);
@@ -888,13 +893,13 @@ impl DocView {
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(status_dot(c.add_gutter))
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_muted)
                             .child("R"),
                     )
@@ -907,8 +912,9 @@ impl DocView {
                     .child(
                         Button::new("doc-browse-right")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
+                            .tooltip(i18n.pick("浏览右侧文档...", "Browse Right Document..."))
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_side(false, window, cx);
@@ -919,7 +925,7 @@ impl DocView {
             .child(
                 Button::new("doc-compare-btn")
                     .primary()
-                    .small()
+                    .lc_action()
                     .icon(IconName::Play)
                     .label(i18n.t("doc.compare_now"))
                     .disabled(loading)
@@ -931,7 +937,7 @@ impl DocView {
             .child(
                 Button::new("doc-demo-docx")
                     .secondary()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("DOCX 示例", "DOCX Demo"))
                     .disabled(loading)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -941,7 +947,7 @@ impl DocView {
             .child(
                 Button::new("doc-demo-pptx")
                     .secondary()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("PPTX 示例", "PPTX Demo"))
                     .disabled(loading)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -951,7 +957,7 @@ impl DocView {
             .child(
                 Button::new("doc-demo-pdf")
                     .secondary()
-                    .xsmall()
+                    .lc_toolbar()
                     .label(i18n.pick("PDF 示例", "PDF Demo"))
                     .disabled(loading)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -963,10 +969,11 @@ impl DocView {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let has_report = self.report.is_some();
 
         h_flex()
-            .h(px(36.))
+            .h(px(38.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
@@ -977,7 +984,7 @@ impl DocView {
             // Left: Block filters
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(self.render_filter_pill(
                         "doc-filter-all",
@@ -994,7 +1001,7 @@ impl DocView {
                     .child(self.render_filter_pill(
                         "doc-filter-same",
                         DocBlockFilter::SameOnly,
-                        i18n.pick("仅相同", "Same"),
+                        side_diff_short(SideDiffStatus::Same, locale),
                         cx,
                     ))
                     .child(self.render_filter_pill(
@@ -1019,12 +1026,12 @@ impl DocView {
             // Right: Send to Plagiarism + Export HTML/MD/JSON
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(
                         Button::new("doc-send-plagiarism")
                             .secondary()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::ScanSearch)
                             .label(i18n.pick("送入抄袭鉴定", "Send to Plagiarism"))
                             .disabled(!has_report || self.is_loading)
@@ -1032,7 +1039,7 @@ impl DocView {
                                 this.send_to_plagiarism(cx);
                             })),
                     )
-                    .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(c.border_default))
+                    .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(c.border_default))
                     .child(
                         div()
                             .text_xs()
@@ -1043,7 +1050,7 @@ impl DocView {
                     .child(
                         Button::new("doc-export-html")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::Download)
                             .label("HTML")
                             .disabled(!has_report)
@@ -1054,7 +1061,7 @@ impl DocView {
                     .child(
                         Button::new("doc-export-md")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label("MD")
                             .disabled(!has_report)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1064,7 +1071,7 @@ impl DocView {
                     .child(
                         Button::new("doc-export-json")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label("JSON")
                             .disabled(!has_report)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1077,6 +1084,7 @@ impl DocView {
     fn render_subtab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let is_zh = i18n.locale() == Locale::ZhCn;
 
         let block_changes = self
             .report
@@ -1102,17 +1110,17 @@ impl DocView {
             .unwrap_or(0);
 
         h_flex()
-            .h(px(34.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
-            .gap(px(6.))
+            .gap(px(8.))
             .bg(c.surface_panel)
             .items_center()
             .justify_between()
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(6.))
                     .items_center()
                     .child(self.render_subtab_pill(
                         "doc-tab-content",
@@ -1156,6 +1164,7 @@ impl DocView {
                     h_flex()
                         .gap(px(10.))
                         .items_center()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(c.text_secondary)
                         .child(format!(
@@ -1164,19 +1173,52 @@ impl DocView {
                             report.summary.overall_similarity * 100.0
                         ))
                         .child(
-                            div()
-                                .text_color(c.mod_fg)
-                                .child(format!("~{}", report.summary.modified_blocks)),
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
+                                .child(status_dot(c.mod_gutter))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.mod_fg)
+                                        .child(if is_zh {
+                                            format!("两侧改 ~{}", report.summary.modified_blocks)
+                                        } else {
+                                            format!("~{}", report.summary.modified_blocks)
+                                        }),
+                                ),
                         )
                         .child(
-                            div()
-                                .text_color(c.add_fg)
-                                .child(format!("+{}", report.summary.added_blocks)),
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
+                                .child(status_dot(c.add_gutter))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.add_fg)
+                                        .child(if is_zh {
+                                            format!("右增 +{}", report.summary.added_blocks)
+                                        } else {
+                                            format!("R+{}", report.summary.added_blocks)
+                                        }),
+                                ),
                         )
                         .child(
-                            div()
-                                .text_color(c.del_fg)
-                                .child(format!("-{}", report.summary.removed_blocks)),
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
+                                .child(status_dot(c.del_gutter))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.del_fg)
+                                        .child(if is_zh {
+                                            format!("左独 -{}", report.summary.removed_blocks)
+                                        } else {
+                                            format!("L-{}", report.summary.removed_blocks)
+                                        }),
+                                ),
                         ),
                 )
             })
@@ -1193,16 +1235,17 @@ impl DocView {
         let active = self.block_filter == filter;
         h_flex()
             .id(id)
-            .h(px(24.))
-            .px(px(8.))
+            .h(px(BTN_CHIP_H))
+            .px(px(9.))
             .flex_shrink_0()
-            .rounded(px(4.))
+            .rounded(px(5.))
             .bg(if active { c.accent_subtle } else { c.surface_panel })
             .border_1()
             .border_color(if active { c.accent } else { c.border_default })
             .hover(|s| s.bg(c.surface_hover))
             .cursor_pointer()
             .items_center()
+            .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1214,6 +1257,8 @@ impl DocView {
             .child(
                 div()
                     .text_xs()
+                    .line_height(relative(1.))
+                    .whitespace_nowrap()
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -1241,10 +1286,11 @@ impl DocView {
         let active = self.active_tab == tab;
         h_flex()
             .id(id)
-            .h(px(24.))
+            .h(px(BTN_SUBTAB_H))
             .px(px(10.))
             .gap(px(6.))
-            .rounded(px(5.))
+            .flex_shrink_0()
+            .rounded(px(6.))
             .bg(if active { c.accent_subtle } else { c.surface_toolbar })
             .border_1()
             .border_color(if active { c.accent } else { c.border_default })
@@ -1258,10 +1304,12 @@ impl DocView {
                     cx.notify();
                 }),
             )
-            .child(icon_14(icon, if active { c.accent } else { c.text_muted }))
+            .child(icon_15(icon, if active { c.accent } else { c.text_muted }))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.5))
+                    .line_height(relative(1.))
+                    .whitespace_nowrap()
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -1277,11 +1325,15 @@ impl DocView {
             .when_some(badge, |el, (txt, color)| {
                 el.child(
                     div()
+                        .h(px(18.))
                         .px(px(5.))
-                        .py(px(1.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(4.))
                         .bg(color.opacity(0.18))
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
+                        .line_height(relative(1.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
                         .child(txt),
@@ -1309,14 +1361,14 @@ impl DocView {
             // Side-by-side column header bar
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(28.))
                     .w_full()
                     .flex_shrink_0()
                     .bg(c.surface_gutter)
                     .items_center()
                     .child(
                         div()
-                            .w(px(116.))
+                            .w(px(148.))
                             .flex_shrink_0()
                             .px(px(10.))
                             .text_xs()
@@ -1333,6 +1385,14 @@ impl DocView {
                             .gap(px(6.))
                             .items_center()
                             .child(status_dot(c.del_gutter))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.del_fg)
+                                    .flex_shrink_0()
+                                    .child(i18n.pick("左", "L")),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -1355,6 +1415,14 @@ impl DocView {
                             .gap(px(6.))
                             .items_center()
                             .child(status_dot(c.add_gutter))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.add_fg)
+                                    .flex_shrink_0()
+                                    .child(i18n.pick("右", "R")),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -1455,7 +1523,7 @@ impl DocView {
         };
 
         let is_selected = self.selected_block_idx == Some(block_idx);
-        let (left_bg, left_gutter, right_bg, right_gutter, status_fg, status_bg) =
+        let (left_bg, left_gutter, right_bg, right_gutter) =
             block_status_colors(bd.status, is_selected, &c);
 
         let left_styled = build_inline_block_text(
@@ -1472,7 +1540,7 @@ impl DocView {
         );
 
         let kind_badge = block_kind_label(bd.kind, locale);
-        let status_label = block_status_label(bd.status, locale);
+        let side_status = doc_block_side_status(bd.status);
         let sim_text = format!("{:.0}%", bd.similarity * 100.0);
         let block_meta = bd
             .label
@@ -1504,10 +1572,10 @@ impl DocView {
                     this.select_block(block_idx, cx);
                 }),
             )
-            // Left rail: index, kind badge, status badge, similarity
+            // Left rail: index, kind badge, side-explicit status badge, similarity
             .child(
                 v_flex()
-                    .w(px(116.))
+                    .w(px(148.))
                     .h_full()
                     .flex_shrink_0()
                     .px(px(8.))
@@ -1521,47 +1589,37 @@ impl DocView {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_muted)
                                     .child(format!("#{}", bd.index + 1)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(10.5))
                                     .text_color(c.text_muted)
                                     .child(sim_text),
                             ),
                     )
                     .child(
                         div()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(3.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
                             .bg(c.surface_panel)
                             .border_1()
                             .border_color(c.border_default)
-                            .text_size(px(10.))
+                            .text_size(px(10.5))
+                            .line_height(relative(1.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c.text_secondary)
                             .truncate()
                             .child(kind_badge),
                     )
+                    .child(side_diff_badge(side_status, locale, &c))
                     .child(
                         div()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(3.))
-                            .bg(status_bg)
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(status_fg)
-                            .truncate()
-                            .child(status_label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
+                            .text_size(px(10.5))
                             .text_color(c.text_muted)
                             .truncate()
                             .child(block_meta),
@@ -1681,7 +1739,8 @@ impl DocView {
     fn render_metadata_tab(&self, report: &DocCompareReport) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
-        let is_zh = i18n.locale() == Locale::ZhCn;
+        let locale = i18n.locale();
+        let is_zh = locale == Locale::ZhCn;
 
         div()
             .id("doc-metadata-scroll")
@@ -1699,7 +1758,8 @@ impl DocView {
                         el.child(
                             h_flex()
                                 .w_full()
-                                .p(px(10.))
+                                .px(px(12.))
+                                .py(px(10.))
                                 .gap(px(10.))
                                 .rounded(px(6.))
                                 .bg(c.mod_bg)
@@ -1714,7 +1774,7 @@ impl DocView {
                                         .child(icon_16(IconName::TriangleAlert, c.warning))
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(c.mod_fg)
                                                 .child(if is_zh {
@@ -1732,11 +1792,15 @@ impl DocView {
                                 )
                                 .child(
                                     div()
-                                        .px(px(6.))
-                                        .py(px(2.))
+                                        .h(px(22.))
+                                        .px(px(7.))
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
                                         .rounded(px(4.))
                                         .bg(c.warning.opacity(0.20))
-                                        .text_size(px(10.))
+                                        .text_size(px(11.))
+                                        .line_height(relative(1.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c.mod_fg)
                                         .child(if is_zh { "取证关注" } else { "PROVENANCE DIFF" }),
@@ -1781,17 +1845,23 @@ impl DocView {
                             .overflow_hidden()
                             .child(
                                 h_flex()
-                                    .h(px(32.))
+                                    .h(px(36.))
                                     .px(px(12.))
                                     .bg(c.surface_toolbar)
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c.text_primary)
-                                            .child(i18n.t("doc.metadata")),
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .child(icon_16(IconName::ShieldCheck, c.accent))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c.text_primary)
+                                                    .child(i18n.t("doc.metadata")),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -1808,11 +1878,11 @@ impl DocView {
                             .child(hairline_h(&c))
                             .child(
                                 h_flex()
-                                    .h(px(26.))
+                                    .h(px(28.))
                                     .px(px(12.))
                                     .bg(c.surface_gutter)
                                     .items_center()
-                                    .text_size(px(11.))
+                                    .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c.text_muted)
                                     .child(div().w(px(170.)).flex_shrink_0().child(if is_zh {
@@ -1820,17 +1890,27 @@ impl DocView {
                                     } else {
                                         "Property"
                                     }))
-                                    .child(div().flex_1().min_w_0().px(px(8.)).child(if is_zh {
-                                        "左侧值"
-                                    } else {
-                                        "Left Value"
-                                    }))
-                                    .child(div().flex_1().min_w_0().px(px(8.)).child(if is_zh {
-                                        "右侧值"
-                                    } else {
-                                        "Right Value"
-                                    }))
-                                    .child(div().w(px(110.)).flex_shrink_0().child(if is_zh {
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(8.))
+                                            .gap(px(5.))
+                                            .items_center()
+                                            .child(status_dot(c.del_gutter))
+                                            .child(if is_zh { "左侧值" } else { "Left Value" }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(8.))
+                                            .gap(px(5.))
+                                            .items_center()
+                                            .child(status_dot(c.add_gutter))
+                                            .child(if is_zh { "右侧值" } else { "Right Value" }),
+                                    )
+                                    .child(div().w(px(154.)).flex_shrink_0().child(if is_zh {
                                         "取证状态"
                                     } else {
                                         "Status"
@@ -1840,7 +1920,7 @@ impl DocView {
                                 report
                                     .metadata_diffs
                                     .iter()
-                                    .map(|m| render_metadata_diff_row(m, is_zh, &c)),
+                                    .map(|m| render_metadata_diff_row(m, locale, &c)),
                             ),
                     ),
             )
@@ -1881,7 +1961,7 @@ impl DocView {
                             .overflow_hidden()
                             .child(
                                 h_flex()
-                                    .h(px(32.))
+                                    .h(px(36.))
                                     .px(px(12.))
                                     .bg(c.surface_toolbar)
                                     .items_center()
@@ -1890,10 +1970,10 @@ impl DocView {
                                         h_flex()
                                             .gap(px(6.))
                                             .items_center()
-                                            .child(icon_14(IconName::Pencil, c.accent))
+                                            .child(icon_16(IconName::Pencil, c.accent))
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(c.text_primary)
                                                     .child(if is_zh {
@@ -1959,7 +2039,7 @@ impl DocView {
                             .overflow_hidden()
                             .child(
                                 h_flex()
-                                    .h(px(32.))
+                                    .h(px(36.))
                                     .px(px(12.))
                                     .bg(c.surface_toolbar)
                                     .items_center()
@@ -1968,10 +2048,10 @@ impl DocView {
                                         h_flex()
                                             .gap(px(6.))
                                             .items_center()
-                                            .child(icon_14(IconName::Info, c.info))
+                                            .child(icon_16(IconName::Info, c.info))
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(c.text_primary)
                                                     .child(if is_zh {
@@ -2044,7 +2124,7 @@ impl Render for DocView {
                 .child(icon_16(IconName::FileText, c.accent))
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(c.text_secondary)
                         .child(i18n.pick(
                             "正在后台解析文档结构、表格、修订痕迹与取证元数据...",
@@ -2072,7 +2152,7 @@ impl Render for DocView {
                 .child(icon_16(IconName::FileText, c.text_muted))
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(c.text_secondary)
                         .child(self.last_error.clone().unwrap_or_else(|| {
                             i18n.pick(
@@ -2147,20 +2227,26 @@ fn block_kind_label(kind: DocBlockKind, locale: Locale) -> &'static str {
     }
 }
 
-fn block_status_label(status: DocBlockStatus, locale: Locale) -> &'static str {
-    let is_zh = locale == Locale::ZhCn;
+const fn doc_block_side_status(status: DocBlockStatus) -> SideDiffStatus {
     match status {
-        DocBlockStatus::Equal => {
-            if is_zh { "一致" } else { "Equal" }
-        }
-        DocBlockStatus::Modified => {
-            if is_zh { "已修改" } else { "Modified" }
-        }
-        DocBlockStatus::Added => {
-            if is_zh { "新增" } else { "Added" }
-        }
-        DocBlockStatus::Removed => {
-            if is_zh { "删除" } else { "Removed" }
+        DocBlockStatus::Equal => SideDiffStatus::Same,
+        DocBlockStatus::Modified => SideDiffStatus::Modified,
+        DocBlockStatus::Added => SideDiffStatus::RightOnly,
+        DocBlockStatus::Removed => SideDiffStatus::LeftOnly,
+    }
+}
+
+fn metadata_diff_side_status(m: &DocMetadataDiff) -> SideDiffStatus {
+    if !m.changed {
+        SideDiffStatus::Same
+    } else {
+        match (
+            m.left.as_deref().filter(|s| !s.is_empty()),
+            m.right.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(_), None) => SideDiffStatus::LeftOnly,
+            (None, Some(_)) => SideDiffStatus::RightOnly,
+            _ => SideDiffStatus::Modified,
         }
     }
 }
@@ -2169,16 +2255,9 @@ fn block_status_colors(
     status: DocBlockStatus,
     selected: bool,
     c: &DiffThemeColors,
-) -> (Hsla, Hsla, Hsla, Hsla, Hsla, Hsla) {
+) -> (Hsla, Hsla, Hsla, Hsla) {
     if selected {
-        return (
-            c.selection_bg,
-            c.accent,
-            c.selection_bg,
-            c.accent,
-            c.accent,
-            c.accent_subtle,
-        );
+        return (c.selection_bg, c.accent, c.selection_bg, c.accent);
     }
     match status {
         DocBlockStatus::Equal => (
@@ -2186,33 +2265,10 @@ fn block_status_colors(
             c.border_subtle,
             c.surface_editor,
             c.border_subtle,
-            c.text_muted,
-            c.surface_panel,
         ),
-        DocBlockStatus::Modified => (
-            c.mod_bg,
-            c.mod_gutter,
-            c.mod_bg,
-            c.mod_gutter,
-            c.mod_fg,
-            c.mod_bg,
-        ),
-        DocBlockStatus::Added => (
-            c.surface_gutter,
-            c.border_subtle,
-            c.add_bg,
-            c.add_gutter,
-            c.add_fg,
-            c.add_bg,
-        ),
-        DocBlockStatus::Removed => (
-            c.del_bg,
-            c.del_gutter,
-            c.surface_gutter,
-            c.border_subtle,
-            c.del_fg,
-            c.del_bg,
-        ),
+        DocBlockStatus::Modified => (c.mod_bg, c.mod_gutter, c.mod_bg, c.mod_gutter),
+        DocBlockStatus::Added => (c.surface_gutter, c.border_subtle, c.add_bg, c.add_gutter),
+        DocBlockStatus::Removed => (c.del_bg, c.del_gutter, c.surface_gutter, c.border_subtle),
     }
 }
 
@@ -2337,14 +2393,16 @@ fn render_custody_card(
         )
         .child(
             div()
-                .text_size(px(10.5))
+                .font_family("Cascadia Code")
+                .text_size(px(11.))
                 .text_color(c.text_muted)
                 .truncate()
                 .child(format!("SHA-256: {sha256}")),
         )
         .child(
             div()
-                .text_size(px(10.5))
+                .font_family("Cascadia Code")
+                .text_size(px(11.))
                 .text_color(c.text_muted)
                 .truncate()
                 .child(format!("BLAKE3:  {blake3}")),
@@ -2353,7 +2411,7 @@ fn render_custody_card(
 
 fn render_metadata_diff_row(
     m: &DocMetadataDiff,
-    is_zh: bool,
+    locale: Locale,
     c: &DiffThemeColors,
 ) -> impl IntoElement {
     let row_bg = if m.forensic_flag {
@@ -2364,29 +2422,11 @@ fn render_metadata_diff_row(
         c.surface_editor
     };
 
-    let (badge_txt, badge_fg, badge_bg) = if m.forensic_flag {
-        (
-            if is_zh { "取证变更" } else { "FORENSIC" },
-            c.del_fg,
-            c.del_bg,
-        )
-    } else if m.changed {
-        (
-            if is_zh { "已修改" } else { "Changed" },
-            c.mod_fg,
-            c.mod_bg,
-        )
-    } else {
-        (
-            if is_zh { "一致" } else { "Equal" },
-            c.text_muted,
-            c.surface_panel,
-        )
-    };
+    let status = metadata_diff_side_status(m);
 
     h_flex()
         .w_full()
-        .min_h(px(28.))
+        .min_h(px(30.))
         .px(px(12.))
         .py(px(5.))
         .bg(row_bg)
@@ -2428,17 +2468,15 @@ fn render_metadata_diff_row(
                 .child(m.right.clone().unwrap_or_else(|| "—".to_string())),
         )
         .child(
-            div().w(px(110.)).flex_shrink_0().child(
-                div()
-                    .px(px(6.))
-                    .py(px(1.))
-                    .rounded(px(3.))
-                    .bg(badge_bg)
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(badge_fg)
-                    .child(badge_txt),
-            ),
+            h_flex()
+                .w(px(154.))
+                .flex_shrink_0()
+                .gap(px(5.))
+                .items_center()
+                .child(side_diff_badge(status, locale, c))
+                .when(m.forensic_flag, |el| {
+                    el.child(icon_14(IconName::TriangleAlert, c.danger))
+                }),
         )
 }
 
@@ -2469,14 +2507,24 @@ fn render_tracked_changes_column(
                 ),
         )
         .children(items.iter().map(|tc| {
-            let (kind_lbl, fg, bg) = match tc.kind {
+            let (kind_lbl, dot, fg, bg) = match tc.kind {
                 RevisionKind::Insertion => (
-                    if is_zh { "插入 w:ins" } else { "Insert (w:ins)" },
+                    if is_zh {
+                        "修订插入 (w:ins)"
+                    } else {
+                        "Revision Insertion (w:ins)"
+                    },
+                    c.add_gutter,
                     c.add_fg,
                     c.add_bg,
                 ),
                 RevisionKind::Deletion => (
-                    if is_zh { "删除 w:del" } else { "Delete (w:del)" },
+                    if is_zh {
+                        "修订删除 (w:del)"
+                    } else {
+                        "Revision Deletion (w:del)"
+                    },
+                    c.del_gutter,
                     c.del_fg,
                     c.del_bg,
                 ),
@@ -2495,15 +2543,26 @@ fn render_tracked_changes_column(
                         .items_center()
                         .justify_between()
                         .child(
-                            div()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(3.))
+                            h_flex()
+                                .h(px(20.))
+                                .px(px(6.))
+                                .gap(px(4.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .rounded(px(4.))
                                 .bg(bg)
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .child(kind_lbl),
+                                .border_1()
+                                .border_color(dot.opacity(0.35))
+                                .child(status_dot(dot))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .line_height(relative(1.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .whitespace_nowrap()
+                                        .child(kind_lbl),
+                                ),
                         )
                         .child(
                             div()

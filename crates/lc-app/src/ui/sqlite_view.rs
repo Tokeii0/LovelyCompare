@@ -26,7 +26,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use lc_core::{DiffKind, SessionProfile, VfsUri};
+use lc_core::{DiffKind, Locale, SessionProfile, VfsUri};
 use lc_diff::{
     AlignedRow, DiffResult, InlineTag, SyntaxSpan, diff_text_default, highlight_lines,
 };
@@ -47,9 +47,13 @@ use crate::ui::diff_scrollbar::{
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
-use crate::ui::{hairline_h, hairline_v, icon_14, icon_16, status_dot};
+use crate::ui::{
+    BTN_CHIP_H, BTN_SUBTAB_H, LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_12,
+    icon_14, icon_15, icon_16, side_diff_badge, side_diff_badge_compact, side_diff_short,
+    status_dot,
+};
 
-const ROW_GRID_HEIGHT_PX: f32 = 28.0;
+const ROW_GRID_HEIGHT_PX: f32 = 30.0;
 const DDL_ROW_HEIGHT_PX: f32 = 22.0;
 const SQL_PATCH_ROW_HEIGHT_PX: f32 = 21.0;
 const MAX_VISIBLE_GRID_COLUMNS: usize = 6;
@@ -577,21 +581,43 @@ impl SqliteView {
             Some(i18n.pick("完全一致", "Identical").to_string())
         } else if self.is_demo {
             Some(i18n.pick("取证示例", "Forensic Demo").to_string())
+        } else if i18n.locale() == Locale::ZhCn {
+            Some(format!(
+                "右增+{} 左独-{} 改~{}",
+                d.total_added_rows, d.total_removed_rows, d.total_modified_rows
+            ))
         } else {
-            Some(format!("+{} -{} ~{}", d.total_added_rows, d.total_removed_rows, d.total_modified_rows))
+            Some(format!(
+                "R+{} L-{} ~{}",
+                d.total_added_rows, d.total_removed_rows, d.total_modified_rows
+            ))
         };
 
-        let summary = format!(
-            "{} <-> {} | {} {} | Schema {} | Rows +{} -{} ~{}",
-            report.left.label,
-            report.right.label,
-            report.right.total_tables,
-            i18n.t("sqlite.tables"),
-            schema_changes,
-            d.total_added_rows,
-            d.total_removed_rows,
-            d.total_modified_rows,
-        );
+        let summary = if i18n.locale() == Locale::ZhCn {
+            format!(
+                "{} <-> {} | {} {} | Schema {} | 行 右增+{} 左独-{} 改~{}",
+                report.left.label,
+                report.right.label,
+                report.right.total_tables,
+                i18n.t("sqlite.tables"),
+                schema_changes,
+                d.total_added_rows,
+                d.total_removed_rows,
+                d.total_modified_rows,
+            )
+        } else {
+            format!(
+                "{} <-> {} | {} {} | Schema {} | Rows R+{} L-{} ~{}",
+                report.left.label,
+                report.right.label,
+                report.right.total_tables,
+                i18n.t("sqlite.tables"),
+                schema_changes,
+                d.total_added_rows,
+                d.total_removed_rows,
+                d.total_modified_rows,
+            )
+        };
 
         cx.emit(ViewEvent::UpdateStatus {
             tab_id: self.tab_id,
@@ -914,7 +940,7 @@ impl SqliteView {
     }
 
     // ========================================================================
-    // Rendering: Top Path Bar, 36px Toolbar, and Forensic KPI Strip
+    // Rendering: Top Path Bar, 40px Sub-Tab Toolbar, and Forensic KPI Strip
     // ========================================================================
 
     fn render_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -923,7 +949,7 @@ impl SqliteView {
         let loading = self.is_loading;
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
@@ -934,7 +960,7 @@ impl SqliteView {
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(status_dot(c.del_gutter))
                     .child(
@@ -953,7 +979,7 @@ impl SqliteView {
                     .child(
                         Button::new("sqlite-browse-left")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
                             .tooltip(i18n.t("file.browse"))
                             .disabled(loading)
@@ -965,7 +991,7 @@ impl SqliteView {
             .child(
                 Button::new("sqlite-swap-sides")
                     .ghost()
-                    .xsmall()
+                    .lc_icon()
                     .icon(IconName::ArrowLeftRight)
                     .tooltip(i18n.t("toolbar.swap_sides"))
                     .disabled(loading)
@@ -977,7 +1003,7 @@ impl SqliteView {
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(status_dot(c.add_gutter))
                     .child(
@@ -996,7 +1022,7 @@ impl SqliteView {
                     .child(
                         Button::new("sqlite-browse-right")
                             .ghost()
-                            .xsmall()
+                            .lc_icon()
                             .icon(IconName::FolderOpen)
                             .tooltip(i18n.t("file.browse"))
                             .disabled(loading)
@@ -1008,7 +1034,7 @@ impl SqliteView {
             .child(
                 Button::new("sqlite-compare-btn")
                     .primary()
-                    .small()
+                    .lc_action()
                     .icon(IconName::Play)
                     .label(i18n.t("sqlite.compare_now"))
                     .disabled(loading)
@@ -1019,7 +1045,7 @@ impl SqliteView {
             .child(
                 Button::new("sqlite-demo-btn")
                     .secondary()
-                    .small()
+                    .lc_toolbar()
                     .icon(IconName::Database)
                     .label(i18n.pick("加载示例", "Load Demo"))
                     .disabled(loading)
@@ -1051,7 +1077,7 @@ impl SqliteView {
         let sql_line_count = self.migration_lines.len();
 
         h_flex()
-            .h(px(36.))
+            .h(px(40.))
             .w_full()
             .flex_shrink_0()
             .px(px(10.))
@@ -1061,7 +1087,7 @@ impl SqliteView {
             .justify_between()
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
                     .child(self.render_subtab_pill(
                         "sqlite-tab-rows",
@@ -1093,24 +1119,29 @@ impl SqliteView {
             )
             .child(
                 h_flex()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .items_center()
+                    .flex_shrink_0()
                     .when(self.is_demo && has_report, |el| {
                         el.child(
                             div()
-                                .px(px(6.))
-                                .py(px(2.))
+                                .h(px(22.))
+                                .px(px(7.))
                                 .rounded(px(4.))
                                 .bg(c.accent_subtle)
-                                .text_xs()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.accent)
+                                .whitespace_nowrap()
                                 .child(i18n.pick("移动取证示例", "Forensic Demo")),
                         )
                     })
                     .child(
                         Button::new("sqlite-export-sql")
                             .secondary()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::Save)
                             .label(i18n.pick("导出迁移 SQL (.sql)", "Export SQL (.sql)"))
                             .disabled(!has_report)
@@ -1121,7 +1152,7 @@ impl SqliteView {
                     .child(
                         Button::new("sqlite-export-html")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .icon(IconName::Download)
                             .label("HTML")
                             .disabled(!has_report)
@@ -1132,7 +1163,7 @@ impl SqliteView {
                     .child(
                         Button::new("sqlite-export-md")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label("MD")
                             .disabled(!has_report)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1142,7 +1173,7 @@ impl SqliteView {
                     .child(
                         Button::new("sqlite-export-json")
                             .ghost()
-                            .xsmall()
+                            .lc_toolbar()
                             .label("JSON")
                             .disabled(!has_report)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1170,16 +1201,17 @@ impl SqliteView {
 
         h_flex()
             .id(id)
-            .h(px(26.))
+            .h(px(BTN_SUBTAB_H))
             .px(px(10.))
             .gap(px(6.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .bg(bg)
             .border_1()
             .border_color(border)
             .hover(|s| s.bg(c.surface_hover))
             .cursor_pointer()
             .items_center()
+            .flex_shrink_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1187,28 +1219,34 @@ impl SqliteView {
                     cx.notify();
                 }),
             )
-            .child(icon_14(icon, ic))
+            .child(icon_15(icon, ic))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.5))
+                    .line_height(relative(1.))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
                     .text_color(fg)
+                    .whitespace_nowrap()
                     .child(label),
             )
             .when_some(badge, |el, (txt, color)| {
                 el.child(
                     div()
+                        .h(px(18.))
                         .px(px(5.))
-                        .py(px(1.))
                         .rounded(px(4.))
                         .bg(color.opacity(0.18))
-                        .text_size(px(10.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .line_height(relative(1.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
+                        .whitespace_nowrap()
                         .child(txt),
                 )
             })
@@ -1217,6 +1255,7 @@ impl SqliteView {
     fn render_kpi_strip(&self, report: &SqliteCompareReport) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
+        let locale = i18n.locale();
         let s = &report.schema_diff.summary;
         let d = &report.data_summary;
         let freelist_changed = report.left.freelist_count != report.right.freelist_count
@@ -1239,10 +1278,12 @@ impl SqliteView {
                     .items_stretch()
                     .child(kpi_card(
                         i18n.t("sqlite.tables"),
-                        format!("{} -> {}", report.left.total_tables, report.right.total_tables),
-                        format!(
-                            "+{} / -{} / ~{}",
-                            s.tables_added, s.tables_removed, s.tables_modified
+                        format!("L {} -> R {}", report.left.total_tables, report.right.total_tables),
+                        format_side_counts_compact(
+                            s.tables_added,
+                            s.tables_removed,
+                            s.tables_modified,
+                            locale,
                         ),
                         if s.tables_added + s.tables_removed + s.tables_modified > 0 {
                             c.accent
@@ -1269,20 +1310,28 @@ impl SqliteView {
                     ))
                     .child(kpi_card(
                         i18n.t("sqlite.rows"),
-                        format!(
-                            "+{} / -{} / ~{}",
-                            d.total_added_rows, d.total_removed_rows, d.total_modified_rows
-                        ),
-                        format!(
-                            "{} -> {} ({})",
-                            report.left.total_rows,
-                            report.right.total_rows,
-                            if d.any_truncated {
-                                i18n.pick("已截断", "truncated")
-                            } else {
-                                i18n.pick("完整", "complete")
-                            }
-                        ),
+                        if locale == Locale::ZhCn {
+                            format!("右增 +{} / 左独 -{}", d.total_added_rows, d.total_removed_rows)
+                        } else {
+                            format!("R+{} / L-{}", d.total_added_rows, d.total_removed_rows)
+                        },
+                        if locale == Locale::ZhCn {
+                            format!(
+                                "改 ~{} · L {} -> R {} ({})",
+                                d.total_modified_rows,
+                                report.left.total_rows,
+                                report.right.total_rows,
+                                if d.any_truncated { "已截断" } else { "完整" }
+                            )
+                        } else {
+                            format!(
+                                "~{} mod · L {} -> R {} ({})",
+                                d.total_modified_rows,
+                                report.left.total_rows,
+                                report.right.total_rows,
+                                if d.any_truncated { "truncated" } else { "complete" }
+                            )
+                        },
                         if d.total_added_rows + d.total_removed_rows + d.total_modified_rows > 0 {
                             c.mod_fg
                         } else {
@@ -1293,7 +1342,7 @@ impl SqliteView {
                     .child(kpi_card(
                         i18n.pick("空闲页 (Freelist)", "Freelist Pages"),
                         format!(
-                            "{} -> {}",
+                            "L {} -> R {}",
                             report.left.freelist_count, report.right.freelist_count
                         ),
                         format!(
@@ -1404,14 +1453,14 @@ impl SqliteView {
             // Left Table-List Rail
             .child(
                 v_flex()
-                    .w(px(248.))
+                    .w(px(264.))
                     .h_full()
                     .flex_shrink_0()
                     .min_h_0()
                     .bg(c.surface_sidebar)
                     .child(
                         h_flex()
-                            .h(px(30.))
+                            .h(px(34.))
                             .w_full()
                             .flex_shrink_0()
                             .px(px(10.))
@@ -1422,10 +1471,10 @@ impl SqliteView {
                                 h_flex()
                                     .gap(px(6.))
                                     .items_center()
-                                    .child(icon_14(IconName::Database, c.accent))
+                                    .child(icon_16(IconName::Database, c.accent))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c.text_primary)
                                             .child(i18n.t("sqlite.tables")),
@@ -1450,6 +1499,7 @@ impl SqliteView {
                                 report.table_diffs.iter().enumerate().map(|(idx, td)| {
                                     let active = idx == self.selected_table_idx;
                                     let dot_color = schema_status_color(td.status, &c);
+                                    let locale = i18n.locale();
                                     let bg = if active {
                                         c.accent_subtle
                                     } else {
@@ -1507,9 +1557,10 @@ impl SqliteView {
                                                         ),
                                                 )
                                                 .when(td.status != SchemaObjectStatus::Unchanged, |el| {
-                                                    el.child(status_badge(
-                                                        schema_status_short(td.status),
-                                                        dot_color,
+                                                    el.child(side_diff_badge_compact(
+                                                        schema_status_to_side(td.status),
+                                                        locale,
+                                                        &c,
                                                     ))
                                                 }),
                                         )
@@ -1524,19 +1575,31 @@ impl SqliteView {
                                                         .gap(px(4.))
                                                         .items_center()
                                                         .child(mini_delta_pill(
-                                                            format!("+{}", td.added_rows),
+                                                            if locale == Locale::ZhCn {
+                                                                format!("右+{}", td.added_rows)
+                                                            } else {
+                                                                format!("R+{}", td.added_rows)
+                                                            },
                                                             c.add_fg,
                                                             td.added_rows > 0,
                                                             &c,
                                                         ))
                                                         .child(mini_delta_pill(
-                                                            format!("-{}", td.removed_rows),
+                                                            if locale == Locale::ZhCn {
+                                                                format!("左-{}", td.removed_rows)
+                                                            } else {
+                                                                format!("L-{}", td.removed_rows)
+                                                            },
                                                             c.del_fg,
                                                             td.removed_rows > 0,
                                                             &c,
                                                         ))
                                                         .child(mini_delta_pill(
-                                                            format!("~{}", td.modified_rows),
+                                                            if locale == Locale::ZhCn {
+                                                                format!("改~{}", td.modified_rows)
+                                                            } else {
+                                                                format!("~{}", td.modified_rows)
+                                                            },
                                                             c.mod_fg,
                                                             td.modified_rows > 0,
                                                             &c,
@@ -1544,10 +1607,10 @@ impl SqliteView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.))
+                                                        .text_size(px(10.5))
                                                         .text_color(c.text_muted)
                                                         .child(format!(
-                                                            "{}->{}",
+                                                            "L{}→R{}",
                                                             td.left_rows, td.right_rows
                                                         )),
                                                 ),
@@ -1599,10 +1662,10 @@ impl SqliteView {
             .min_h_0()
             .h_full()
             .bg(c.surface_editor)
-            // Table header + PK badge + Status filter pills + Search
+            // Table header + PK badge + Search bar
             .child(
                 h_flex()
-                    .h(px(34.))
+                    .h(px(36.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
@@ -1612,13 +1675,15 @@ impl SqliteView {
                     .justify_between()
                     .child(
                         h_flex()
+                            .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .gap(px(6.))
                             .items_center()
+                            .child(icon_16(IconName::Table, c.accent))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .truncate()
@@ -1626,17 +1691,20 @@ impl SqliteView {
                             )
                             .child(
                                 h_flex()
+                                    .h(px(22.))
                                     .px(px(6.))
-                                    .py(px(2.))
                                     .gap(px(4.))
                                     .rounded(px(4.))
                                     .bg(c.accent_subtle)
                                     .items_center()
-                                    .child(icon_14(IconName::KeyRound, c.accent))
+                                    .flex_shrink_0()
+                                    .child(icon_12(IconName::KeyRound, c.accent))
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .line_height(relative(1.))
                                             .text_color(c.accent)
+                                            .whitespace_nowrap()
                                             .child(pk_label),
                                     ),
                             )
@@ -1649,7 +1717,8 @@ impl SqliteView {
                             .when(hidden_cols > 0, |el| {
                                 el.child(
                                     div()
-                                        .text_size(px(10.))
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
                                         .text_color(c.text_muted)
                                         .child(format!("+{hidden_cols} cols")),
                                 )
@@ -1657,63 +1726,92 @@ impl SqliteView {
                     )
                     .child(
                         h_flex()
-                            .gap(px(4.))
+                            .w(px(220.))
+                            .flex_shrink_0()
+                            .gap(px(5.))
                             .items_center()
-                            .child(self.render_row_filter_pill(
-                                "sqlite-rf-all",
-                                RowStatusFilter::All,
-                                i18n.pick("全部", "All"),
-                                td.rows.len(),
-                                cx,
-                            ))
-                            .child(self.render_row_filter_pill(
-                                "sqlite-rf-diff",
-                                RowStatusFilter::DiffsOnly,
-                                i18n.pick("仅差异", "Diffs"),
-                                td.added_rows + td.removed_rows + td.modified_rows,
-                                cx,
-                            ))
-                            .child(self.render_row_filter_pill(
-                                "sqlite-rf-same",
-                                RowStatusFilter::SameOnly,
-                                i18n.pick("仅相同", "Same"),
-                                td.unchanged_rows,
-                                cx,
-                            ))
-                            .child(self.render_row_filter_pill(
-                                "sqlite-rf-add",
-                                RowStatusFilter::Added,
-                                i18n.pick("新增", "Add"),
-                                td.added_rows,
-                                cx,
-                            ))
-                            .child(self.render_row_filter_pill(
-                                "sqlite-rf-del",
-                                RowStatusFilter::Removed,
-                                i18n.pick("删除", "Del"),
-                                td.removed_rows,
-                                cx,
-                            ))
-                            .child(self.render_row_filter_pill(
-                                "sqlite-rf-mod",
-                                RowStatusFilter::Modified,
-                                i18n.pick("修改", "Mod"),
-                                td.modified_rows,
-                                cx,
-                            ))
+                            .child(icon_14(IconName::Search, c.text_muted))
                             .child(
                                 div()
-                                    .w(px(155.))
-                                    .flex_shrink_0()
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(Input::new(&self.row_search_input).small().cleanable(true)),
                             ),
+                    ),
+            )
+            .child(hairline_h(&c))
+            // Side-explicit status filter bar
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .gap(px(5.))
+                    .bg(c.surface_panel)
+                    .items_center()
+                    .child(self.render_row_filter_pill(
+                        "sqlite-rf-all",
+                        RowStatusFilter::All,
+                        i18n.pick("全部", "All"),
+                        td.rows.len(),
+                        None,
+                        cx,
+                    ))
+                    .child(self.render_row_filter_pill(
+                        "sqlite-rf-diff",
+                        RowStatusFilter::DiffsOnly,
+                        i18n.pick("仅差异", "Diffs"),
+                        td.added_rows + td.removed_rows + td.modified_rows,
+                        None,
+                        cx,
+                    ))
+                    .child(self.render_row_filter_pill(
+                        "sqlite-rf-same",
+                        RowStatusFilter::SameOnly,
+                        side_diff_short(SideDiffStatus::Same, i18n.locale()),
+                        td.unchanged_rows,
+                        None,
+                        cx,
+                    ))
+                    .child(self.render_row_filter_pill(
+                        "sqlite-rf-add",
+                        RowStatusFilter::Added,
+                        side_diff_short(SideDiffStatus::RightOnly, i18n.locale()),
+                        td.added_rows,
+                        Some(c.add_gutter),
+                        cx,
+                    ))
+                    .child(self.render_row_filter_pill(
+                        "sqlite-rf-del",
+                        RowStatusFilter::Removed,
+                        side_diff_short(SideDiffStatus::LeftOnly, i18n.locale()),
+                        td.removed_rows,
+                        Some(c.del_gutter),
+                        cx,
+                    ))
+                    .child(self.render_row_filter_pill(
+                        "sqlite-rf-mod",
+                        RowStatusFilter::Modified,
+                        side_diff_short(SideDiffStatus::Modified, i18n.locale()),
+                        td.modified_rows,
+                        Some(c.mod_gutter),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(format!("{row_count} rows")),
                     ),
             )
             .child(hairline_h(&c))
             // Column Headers
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(28.))
                     .w_full()
                     .flex_shrink_0()
                     .bg(c.surface_toolbar)
@@ -1721,10 +1819,10 @@ impl SqliteView {
                     .child(div().w(px(3.)).h_full().flex_shrink_0())
                     .child(
                         div()
-                            .w(px(58.))
+                            .w(px(128.))
                             .px(px(6.))
                             .flex_shrink_0()
-                            .text_size(px(11.))
+                            .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text_muted)
                             .child(i18n.pick("状态", "Status")),
@@ -1736,7 +1834,7 @@ impl SqliteView {
                             .flex_shrink_0()
                             .border_l_1()
                             .border_color(c.border_subtle)
-                            .text_size(px(11.))
+                            .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.accent)
                             .truncate()
@@ -1750,7 +1848,7 @@ impl SqliteView {
                             .px(px(8.))
                             .border_l_1()
                             .border_color(c.border_subtle)
-                            .text_size(px(11.))
+                            .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_pk { c.accent } else { c.text_secondary })
                             .truncate()
@@ -1828,20 +1926,21 @@ impl SqliteView {
         filter: RowStatusFilter,
         label: &'static str,
         count: usize,
+        dot: Option<Hsla>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = self.rt.colors;
         let active = self.row_filter == filter;
         h_flex()
             .id(id)
-            .h(px(22.))
-            .px(px(6.))
-            .gap(px(4.))
+            .h(px(BTN_CHIP_H))
+            .px(px(9.))
+            .gap(px(5.))
             .flex_shrink_0()
-            .rounded(px(4.))
+            .rounded(px(5.))
             .bg(if active { c.accent_subtle } else { c.surface_editor })
             .border_1()
-            .border_color(if active { c.accent } else { c.border_subtle })
+            .border_color(if active { c.accent } else { c.border_default })
             .hover(|s| s.bg(c.surface_hover))
             .cursor_pointer()
             .items_center()
@@ -1853,15 +1952,24 @@ impl SqliteView {
                     cx.notify();
                 }),
             )
+            .when_some(dot, |el, dot_color| el.child(status_dot(dot_color)))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(if active { c.text_primary } else { c.text_secondary })
+                    .text_xs()
+                    .line_height(relative(1.))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { c.accent } else { c.text_secondary })
+                    .whitespace_nowrap()
                     .child(label),
             )
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(11.))
+                    .line_height(relative(1.))
                     .text_color(c.text_muted)
                     .child(count.to_string()),
             )
@@ -1869,6 +1977,7 @@ impl SqliteView {
 
     fn render_table_data_row(&self, filtered_pos: usize, cx: &mut Context<Self>) -> AnyElement {
         let c = self.rt.colors;
+        let locale = self.rt.i18n().locale();
         let Some(report) = &self.report else {
             return div().h(px(ROW_GRID_HEIGHT_PX)).into_any_element();
         };
@@ -1883,10 +1992,10 @@ impl SqliteView {
         };
 
         let selected = self.selected_row_pos == Some(filtered_pos);
-        let (row_bg, gutter_color, badge_fg, badge_text) = match row.status {
-            RowDiffStatus::Added => (c.add_bg, c.add_gutter, c.add_fg, "ADD"),
-            RowDiffStatus::Removed => (c.del_bg, c.del_gutter, c.del_fg, "DEL"),
-            RowDiffStatus::Modified => (c.mod_bg, c.mod_gutter, c.mod_fg, "MOD"),
+        let (row_bg, gutter_color) = match row.status {
+            RowDiffStatus::Added => (c.add_bg, c.add_gutter),
+            RowDiffStatus::Removed => (c.del_bg, c.del_gutter),
+            RowDiffStatus::Modified => (c.mod_bg, c.mod_gutter),
             RowDiffStatus::Unchanged => (
                 if filtered_pos.is_multiple_of(2) {
                     c.surface_editor
@@ -1894,8 +2003,6 @@ impl SqliteView {
                     c.surface_panel
                 },
                 c.border_subtle,
-                c.text_muted,
-                "EQ",
             ),
         };
         let bg = if selected { c.selection_bg } else { row_bg };
@@ -1922,10 +2029,10 @@ impl SqliteView {
             .child(div().w(px(3.)).h_full().bg(gutter_color).flex_shrink_0())
             .child(
                 div()
-                    .w(px(58.))
-                    .px(px(6.))
+                    .w(px(128.))
+                    .px(px(4.))
                     .flex_shrink_0()
-                    .child(status_badge(badge_text, badge_fg)),
+                    .child(side_diff_badge(row_status_to_side(row.status), locale, &c)),
             )
             .child(
                 div()
@@ -1992,7 +2099,7 @@ impl SqliteView {
             // Left Schema Navigator Rail (Tables / Indexes / Triggers / Views)
             .child(
                 v_flex()
-                    .w(px(248.))
+                    .w(px(264.))
                     .h_full()
                     .flex_shrink_0()
                     .min_h_0()
@@ -2083,10 +2190,10 @@ impl SqliteView {
                                             h_flex()
                                                 .gap(px(6.))
                                                 .items_center()
-                                                .child(icon_14(IconName::Table, c.accent))
+                                                .child(icon_16(IconName::Table, c.accent))
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_sm()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(c.text_primary)
                                                         .child(format!(
@@ -2096,9 +2203,10 @@ impl SqliteView {
                                                         )),
                                                 ),
                                         )
-                                        .child(status_badge(
-                                            schema_status_short(td.status),
-                                            schema_status_color(td.status, &c),
+                                        .child(side_diff_badge(
+                                            schema_status_to_side(td.status),
+                                            i18n.locale(),
+                                            &c,
                                         )),
                                 )
                                 .child(
@@ -2113,7 +2221,6 @@ impl SqliteView {
                                         .border_color(c.border_default)
                                         .child(v_flex().w_full().children(
                                             td.column_diffs.iter().enumerate().map(|(ci, cd)| {
-                                                let col_color = column_status_color(cd.status, &c);
                                                 let row_bg = match cd.status {
                                                     ColumnDiffStatus::Added => c.add_bg,
                                                     ColumnDiffStatus::Removed => c.del_bg,
@@ -2143,13 +2250,19 @@ impl SqliteView {
                                                     .border_b_1()
                                                     .border_color(c.border_subtle)
                                                     .items_center()
-                                                    .child(status_badge(
-                                                        column_status_short(cd.status),
-                                                        col_color,
-                                                    ))
                                                     .child(
                                                         div()
-                                                            .w(px(140.))
+                                                            .w(px(124.))
+                                                            .flex_shrink_0()
+                                                            .child(side_diff_badge(
+                                                                col_status_to_side(cd.status),
+                                                                i18n.locale(),
+                                                                &c,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(148.))
                                                             .flex_shrink_0()
                                                             .text_xs()
                                                             .font_weight(FontWeight::MEDIUM)
@@ -2413,7 +2526,11 @@ impl SqliteView {
                             ),
                     )
                     .when(status != SchemaObjectStatus::Unchanged, |el| {
-                        el.child(status_badge(schema_status_short(status), dot_color))
+                        el.child(side_diff_badge_compact(
+                            schema_status_to_side(status),
+                            i18n.locale(),
+                            &c,
+                        ))
                     })
             }))
     }
@@ -2592,7 +2709,7 @@ impl SqliteView {
             .bg(c.surface_editor)
             .child(
                 h_flex()
-                    .h(px(34.))
+                    .h(px(40.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(12.))
@@ -2604,10 +2721,10 @@ impl SqliteView {
                         h_flex()
                             .gap(px(8.))
                             .items_center()
-                            .child(icon_14(IconName::Code, c.accent))
+                            .child(icon_16(IconName::Code, c.accent))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.text_primary)
                                     .child(i18n.pick(
@@ -2633,7 +2750,7 @@ impl SqliteView {
                             .child(
                                 Button::new("sqlite-copy-sql")
                                     .secondary()
-                                    .xsmall()
+                                    .lc_toolbar()
                                     .icon(IconName::ClipboardPaste)
                                     .label(i18n.pick("复制 SQL", "Copy SQL"))
                                     .disabled(self.migration_sql.is_empty())
@@ -2644,7 +2761,7 @@ impl SqliteView {
                             .child(
                                 Button::new("sqlite-save-sql")
                                     .primary()
-                                    .xsmall()
+                                    .lc_action()
                                     .icon(IconName::Save)
                                     .label(i18n.t("sqlite.export_sql"))
                                     .disabled(self.migration_sql.is_empty())
@@ -3079,15 +3196,15 @@ fn kpi_card(
         .flex_1()
         .min_w_0()
         .px(px(10.))
-        .py(px(6.))
-        .gap(px(2.))
-        .rounded(px(5.))
+        .py(px(8.))
+        .gap(px(3.))
+        .rounded(px(6.))
         .bg(c.surface_editor)
         .border_1()
         .border_color(c.border_default)
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(11.))
                 .text_color(c.text_muted)
                 .truncate()
                 .child(label.into()),
@@ -3102,7 +3219,7 @@ fn kpi_card(
         )
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(11.))
                 .text_color(c.text_secondary)
                 .truncate()
                 .child(sub.into()),
@@ -3111,14 +3228,18 @@ fn kpi_card(
 
 fn status_badge(label: &'static str, color: Hsla) -> impl IntoElement {
     div()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(3.))
+        .h(px(20.))
+        .px(px(6.))
+        .rounded(px(4.))
         .bg(color.opacity(0.18))
-        .text_size(px(10.))
+        .flex()
+        .items_center()
+        .text_size(px(10.5))
+        .line_height(relative(1.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
         .flex_shrink_0()
+        .whitespace_nowrap()
         .child(label)
 }
 
@@ -3129,16 +3250,20 @@ fn mini_delta_pill(
     c: &DiffThemeColors,
 ) -> impl IntoElement {
     div()
-        .px(px(4.))
-        .py(px(1.))
-        .rounded(px(3.))
+        .h(px(18.))
+        .px(px(5.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
         .bg(if active {
             color.opacity(0.16)
         } else {
             c.surface_editor
         })
-        .text_size(px(10.))
+        .text_size(px(10.5))
+        .line_height(relative(1.))
         .text_color(if active { color } else { c.text_muted })
+        .whitespace_nowrap()
         .child(label)
 }
 
@@ -3151,30 +3276,43 @@ fn schema_status_color(status: SchemaObjectStatus, c: &DiffThemeColors) -> Hsla 
     }
 }
 
-fn schema_status_short(status: SchemaObjectStatus) -> &'static str {
+fn schema_status_to_side(status: SchemaObjectStatus) -> SideDiffStatus {
     match status {
-        SchemaObjectStatus::Added => "ADD",
-        SchemaObjectStatus::Removed => "DEL",
-        SchemaObjectStatus::Modified => "MOD",
-        SchemaObjectStatus::Unchanged => "EQ",
+        SchemaObjectStatus::Added => SideDiffStatus::RightOnly,
+        SchemaObjectStatus::Removed => SideDiffStatus::LeftOnly,
+        SchemaObjectStatus::Modified => SideDiffStatus::Modified,
+        SchemaObjectStatus::Unchanged => SideDiffStatus::Same,
     }
 }
 
-fn column_status_color(status: ColumnDiffStatus, c: &DiffThemeColors) -> Hsla {
+fn row_status_to_side(status: RowDiffStatus) -> SideDiffStatus {
     match status {
-        ColumnDiffStatus::Added => c.add_fg,
-        ColumnDiffStatus::Removed => c.del_fg,
-        ColumnDiffStatus::Modified => c.mod_fg,
-        ColumnDiffStatus::Unchanged => c.text_muted,
+        RowDiffStatus::Added => SideDiffStatus::RightOnly,
+        RowDiffStatus::Removed => SideDiffStatus::LeftOnly,
+        RowDiffStatus::Modified => SideDiffStatus::Modified,
+        RowDiffStatus::Unchanged => SideDiffStatus::Same,
     }
 }
 
-fn column_status_short(status: ColumnDiffStatus) -> &'static str {
+fn col_status_to_side(status: ColumnDiffStatus) -> SideDiffStatus {
     match status {
-        ColumnDiffStatus::Added => "ADD",
-        ColumnDiffStatus::Removed => "DEL",
-        ColumnDiffStatus::Modified => "MOD",
-        ColumnDiffStatus::Unchanged => "EQ",
+        ColumnDiffStatus::Added => SideDiffStatus::RightOnly,
+        ColumnDiffStatus::Removed => SideDiffStatus::LeftOnly,
+        ColumnDiffStatus::Modified => SideDiffStatus::Modified,
+        ColumnDiffStatus::Unchanged => SideDiffStatus::Same,
+    }
+}
+
+fn format_side_counts_compact(
+    right_added: usize,
+    left_only: usize,
+    modified: usize,
+    locale: Locale,
+) -> String {
+    if locale == Locale::ZhCn {
+        format!("右增 +{right_added} / 左独 -{left_only} / 改 ~{modified}")
+    } else {
+        format!("R+{right_added} / L-{left_only} / ~{modified}")
     }
 }
 
