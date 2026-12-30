@@ -2,7 +2,7 @@
 name = "lc-sqlite"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "SQLite database schema, row-level diff, and migration SQL generator for LovelyCompare."
 

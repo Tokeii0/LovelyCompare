@@ -12,7 +12,7 @@
     <img src="https://img.shields.io/badge/Tests-327%2B%20Passing-16a34a?style=flat-square" alt="327+ Tests" />
     <img src="https://img.shields.io/badge/Binary-~44%20MB%20Single%20Exe-4f46e5?style=flat-square" alt="~44 MB Single Exe" />
     <img src="https://img.shields.io/badge/Crypto-Zero%20OpenSSL-059669?style=flat-square" alt="Zero OpenSSL" />
-    <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-64748b?style=flat-square" alt="MIT / Apache-2.0" />
+    <img src="https://img.shields.io/badge/License-MITNC-64748b?style=flat-square" alt="MITNC" />
   </p>
 </div>
 
@@ -154,7 +154,7 @@
 ```text
 LovelyCompare/
 ├── Cargo.toml                                # Workspace 清单（13 Crates，Rust 2024，Fat LTO）
-├── LICENSE-MIT / LICENSE-APACHE              # MIT OR Apache-2.0 双重开源许可
+├── LICENSE                                   # MITNC 自定义许可（MIT + Anthropic 排除条款）
 ├── README.md / README_EN.md                  # 中英双语旗舰文档
 ├── assets/                                   # 吉祥物图标（128px / 原图 / 多分辨率 Windows .ico）
 ├── docs/
@@ -327,4 +327,4 @@ dry_run = true
 
 ## License
 
-本项目采用 **[MIT](LICENSE-MIT)** 与 **[Apache-2.0](LICENSE-APACHE)** 双重开源许可协议，你可以根据需要任选其一使用或分发。
+本项目采用 **[MITNC](LICENSE)**（MIT + Anthropic 排除自定义许可证）许可协议，详见根目录 [LICENSE](LICENSE) 文件。

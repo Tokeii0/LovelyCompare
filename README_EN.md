@@ -12,7 +12,7 @@
     <img src="https://img.shields.io/badge/Tests-327%2B%20Passing-16a34a?style=flat-square" alt="327+ Tests" />
     <img src="https://img.shields.io/badge/Binary-~44%20MB%20Single%20Exe-4f46e5?style=flat-square" alt="~44 MB Single Exe" />
     <img src="https://img.shields.io/badge/Crypto-Zero%20OpenSSL-059669?style=flat-square" alt="Zero OpenSSL" />
-    <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-64748b?style=flat-square" alt="MIT / Apache-2.0" />
+    <img src="https://img.shields.io/badge/License-MITNC-64748b?style=flat-square" alt="MITNC" />
   </p>
 </div>
 
@@ -154,7 +154,7 @@ Measured on Windows x64 using `--release` (`lto = "fat"`, `codegen-units = 1`, `
 ```text
 LovelyCompare/
 ├── Cargo.toml                                # 13-crate workspace manifest (Rust 2024, Fat LTO)
-├── LICENSE-MIT / LICENSE-APACHE              # Dual MIT OR Apache-2.0 licenses
+├── LICENSE                                   # MITNC custom license (MIT + Anthropic Exclusion)
 ├── README.md / README_EN.md                  # Bilingual documentation
 ├── assets/                                   # Mascot icons (128px / full-res / multi-size Windows .ico)
 ├── docs/
@@ -327,4 +327,4 @@ Launch-time overrides via environment variables:
 
 ## License
 
-Dual-licensed under either **[MIT](LICENSE-MIT)** or **[Apache-2.0](LICENSE-APACHE)** at your option.
+This project is licensed exclusively under the **[MITNC](LICENSE)** custom license (MIT + Anthropic Exclusion). See [LICENSE](LICENSE) for full terms.

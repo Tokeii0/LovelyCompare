@@ -2,7 +2,7 @@
 name = "lc-ai"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "OpenAI-compatible BYOK AI assistant for diff summarization and merge conflict suggestions (manual-trigger-only privacy policy)."
 

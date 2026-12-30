@@ -2,7 +2,7 @@
 name = "lc-plagiarism"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Forensic code plagiarism detection, AST/token canonicalization, and batch similarity engine for LovelyCompare."
 

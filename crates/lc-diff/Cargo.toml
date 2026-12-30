@@ -2,7 +2,7 @@
 name = "lc-diff"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Text diff (Myers/Patience/Histogram), inline word/char diff, move detection, 3-way merge, Tree-sitter AST semantic diff, and encoding/EOL engine."
 

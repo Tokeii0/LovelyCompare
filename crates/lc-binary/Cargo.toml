@@ -2,7 +2,7 @@
 name = "lc-binary"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Executable & package forensics (PE/ELF/Mach-O/IPA/JAR/WAR) comparison engine for LovelyCompare."
 

@@ -2,7 +2,7 @@
 name = "lc-cli"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "CLI argument parsing, Beyond Compare and git difftool/mergetool compatibility, headless report export, headless 3-way merge, and git-setup."
 

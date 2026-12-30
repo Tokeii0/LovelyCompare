@@ -2,7 +2,7 @@
 name = "lc-data"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Table (CSV/TSV/Excel), Structured (JSON/YAML/TOML/XML), Hex/Binary mmap + Data Inspector, and Image (4 modes + SSIM/PSNR) comparison engines."
 

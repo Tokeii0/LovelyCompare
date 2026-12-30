@@ -2,7 +2,7 @@
 name = "lc-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Core domain models, VFS URIs, theme palettes, localization, configuration persistence, and report exporters for LovelyCompare."
 

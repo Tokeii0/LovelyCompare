@@ -2,7 +2,7 @@
 name = "lc-media"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Audio waveform, FFT spectrum, loudness, and metadata comparison engine for LovelyCompare."
 

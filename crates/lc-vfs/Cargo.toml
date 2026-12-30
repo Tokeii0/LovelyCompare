@@ -2,7 +2,7 @@
 name = "lc-vfs"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Virtual filesystem providers (LocalFS, ArchiveFS, SftpFS, GitFS), .gitignore filtering, parallel BLAKE3 scanner, and Dry-Run sync engine."
 
