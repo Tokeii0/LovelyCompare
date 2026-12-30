@@ -1355,11 +1355,11 @@ fn standalone_dex_unpacked_folder_and_gbk_zip_bundle_support() {
 
     std::fs::write(left_dir.join("classes.dex"), &dex_v1).unwrap();
     std::fs::write(left_dir.join("classes2.dex"), &dex_extra).unwrap();
-    std::fs::write(left_dir.join("说明.txt"), "样本脱壳说明").unwrap();
+    std::fs::write(left_dir.join("说明.txt"), "左侧脱壳说明").unwrap();
 
     std::fs::write(right_dir.join("classes.dex"), &dex_v2).unwrap();
     std::fs::write(right_dir.join("classes2.dex"), &dex_extra).unwrap();
-    std::fs::write(right_dir.join("说明.txt"), "检材脱壳说明").unwrap();
+    std::fs::write(right_dir.join("说明.txt"), "右侧脱壳说明").unwrap();
 
     let dir_rep = compare_apk_files(&left_dir, &right_dir).expect("unpacked DEX folder compare");
     assert_eq!(dir_rep.left.dex.dex_count, 2);
@@ -1405,7 +1405,7 @@ fn standalone_dex_unpacked_folder_and_gbk_zip_bundle_support() {
 
     let zip_l = build_gbk_dex_zip(&dex_v1);
     let zip_r = build_gbk_dex_zip(&dex_v2);
-    let zip_rep = compare_apk_bytes("样本脱壳.zip", &zip_l, "检材脱壳.zip", &zip_r)
+    let zip_rep = compare_apk_bytes("sample_dex.zip", &zip_l, "target_dex.zip", &zip_r)
         .expect("unpacked DEX GBK zip compare");
     assert!(
         zip_rep.left.entries.contains_key("说明.txt"),
@@ -1520,19 +1520,27 @@ fn standalone_dex_unpacked_folder_and_gbk_zip_bundle_support() {
 }
 
 #[test]
-fn real_world_forensics_apk_and_unpacked_dex_smoke() {
-    use std::path::Path;
+fn opt_in_corpus_apk_and_unpacked_dex_smoke() {
+    use std::path::PathBuf;
     use std::time::Instant;
 
-    let sample_apk = Path::new(r"E:\相似性\样本\样本.apk");
-    let evidence_apk = Path::new(r"E:\相似性\检材\检材.apk");
-    if sample_apk.exists() && evidence_apk.exists() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let corpus_root = PathBuf::from(corpus_env);
+    if !corpus_root.exists() {
+        return;
+    }
+
+    let sample_apk = corpus_root.join("sample.apk");
+    let target_apk = corpus_root.join("target.apk");
+    if sample_apk.exists() && target_apk.exists() {
         let t0 = Instant::now();
-        let rep = compare_apk_files(sample_apk, evidence_apk)
-            .expect("real APK pair compare_apk_files must succeed");
+        let rep = compare_apk_files(&sample_apk, &target_apk)
+            .expect("corpus APK pair compare_apk_files must succeed");
         let elapsed = t0.elapsed();
         eprintln!(
-            "[REAL APK] {:?} | L: pkg={:?} entries={} dex={} classes={} methods={} warns={:?} | R: pkg={:?} entries={} dex={} classes={} methods={} warns={:?} | diff: +{}c -{}c ~{}c ={}c sim={:.3} sig={:?}",
+            "[CORPUS APK] {:?} | L: pkg={:?} entries={} dex={} classes={} methods={} warns={:?} | R: pkg={:?} entries={} dex={} classes={} methods={} warns={:?} | diff: +{}c -{}c ~{}c ={}c sim={:.3} sig={:?}",
             elapsed,
             rep.left.manifest.as_ref().map(|m| &m.package),
             rep.left.entry_count,
@@ -1557,38 +1565,20 @@ fn real_world_forensics_apk_and_unpacked_dex_smoke() {
         assert!(rep.right.manifest.is_some(), "right APK manifest must parse");
         assert!(rep.left.resources.is_some(), "left APK resources.arsc must parse");
         assert!(rep.right.resources.is_some(), "right APK resources.arsc must parse");
-        assert!(rep.left.signature.is_signed(), "left APK signature must be detected");
-        assert!(rep.right.signature.is_signed(), "right APK signature must be detected");
-        assert!(!rep.left.signature.certificates.is_empty());
-        assert!(!rep.right.signature.certificates.is_empty());
         assert!(rep.left.dex.dex_count >= 1);
         assert!(rep.right.dex.dex_count >= 1);
-        eprintln!(
-            "  [REAL APK DETAILS] L: perms={} comps={} schemes={:?} certs={} res_strs={} | R: perms={} comps={} schemes={:?} certs={} res_strs={}",
-            rep.left.manifest.as_ref().unwrap().permissions.len(),
-            rep.left.manifest.as_ref().unwrap().components.len(),
-            rep.left.signature.active_schemes(),
-            rep.left.signature.certificates.len(),
-            rep.left.resources.as_ref().unwrap().string_pool_count,
-            rep.right.manifest.as_ref().unwrap().permissions.len(),
-            rep.right.manifest.as_ref().unwrap().components.len(),
-            rep.right.signature.active_schemes(),
-            rep.right.signature.certificates.len(),
-            rep.right.resources.as_ref().unwrap().string_pool_count,
-        );
     }
 
-    let sample_zip = Path::new(r"E:\相似性\样本\样本脱壳.zip");
-    let evidence_zip = Path::new(r"E:\相似性\检材\检材脱壳.zip");
-    if sample_zip.exists() && evidence_zip.exists() {
+    let sample_zip = corpus_root.join("sample_dex.zip");
+    let target_zip = corpus_root.join("target_dex.zip");
+    if sample_zip.exists() && target_zip.exists() {
         let t0 = Instant::now();
-        let rep = compare_apk_files(sample_zip, evidence_zip)
-            .expect("real unpacked DEX zip pair must succeed");
+        let rep = compare_apk_files(&sample_zip, &target_zip)
+            .expect("corpus unpacked DEX zip pair must succeed");
         let elapsed = t0.elapsed();
         eprintln!(
-            "[REAL DEX ZIP] {:?} | L entries={:?} dex={} classes={} methods={} warns={:?} | R dex={} classes={} methods={} warns={:?} | diff: +{}c -{}c ~{}c ={}c method_diffs={} sim={:.3}",
+            "[CORPUS DEX ZIP] {:?} | L dex={} classes={} methods={} warns={:?} | R dex={} classes={} methods={} warns={:?} | diff: +{}c -{}c ~{}c ={}c method_diffs={} sim={:.3}",
             elapsed,
-            rep.left.entries.keys().collect::<Vec<_>>(),
             rep.left.dex.dex_count,
             rep.left.dex.total_classes,
             rep.left.dex.total_methods,
@@ -1604,25 +1594,21 @@ fn real_world_forensics_apk_and_unpacked_dex_smoke() {
             rep.dex_diff.method_diffs.len(),
             rep.dex_diff.dex_similarity,
         );
-        assert!(rep.left.entries.contains_key("说明.txt"));
-        assert!(rep.right.entries.contains_key("说明.txt"));
-        assert_eq!(rep.left.dex.dex_count, 3);
-        assert_eq!(rep.right.dex.dex_count, 3);
+        assert!(rep.left.dex.dex_count >= 1);
+        assert!(rep.right.dex.dex_count >= 1);
         assert!(rep.left.warnings.is_empty(), "left warnings: {:?}", rep.left.warnings);
         assert!(rep.right.warnings.is_empty(), "right warnings: {:?}", rep.right.warnings);
-        assert!(rep.left.dex.total_classes > 100);
-        assert!(!rep.dex_diff.method_diffs.is_empty());
     }
 
-    let sample_dir = Path::new(r"E:\相似性\样本\样本脱壳");
-    let evidence_dir = Path::new(r"E:\相似性\检材\检材脱壳");
-    if sample_dir.exists() && evidence_dir.exists() {
+    let sample_dir = corpus_root.join("sample_dex");
+    let target_dir = corpus_root.join("target_dex");
+    if sample_dir.exists() && target_dir.exists() {
         let t0 = Instant::now();
-        let rep = compare_apk_files(sample_dir, evidence_dir)
-            .expect("real unpacked DEX folder pair must succeed");
+        let rep = compare_apk_files(&sample_dir, &target_dir)
+            .expect("corpus unpacked DEX folder pair must succeed");
         let elapsed = t0.elapsed();
         eprintln!(
-            "[REAL DEX DIR] {:?} | L dex={} classes={} methods={} | R dex={} classes={} methods={} | diff: +{}c -{}c ~{}c ={}c sim={:.3}",
+            "[CORPUS DEX DIR] {:?} | L dex={} classes={} methods={} | R dex={} classes={} methods={} | diff: +{}c -{}c ~{}c ={}c sim={:.3}",
             elapsed,
             rep.left.dex.dex_count,
             rep.left.dex.total_classes,
@@ -1636,19 +1622,18 @@ fn real_world_forensics_apk_and_unpacked_dex_smoke() {
             rep.dex_diff.unchanged_class_count,
             rep.dex_diff.dex_similarity,
         );
-        assert_eq!(rep.left.dex.dex_count, 3);
-        assert_eq!(rep.right.dex.dex_count, 3);
-        assert!(rep.left.entries.contains_key("说明.txt"));
+        assert!(rep.left.dex.dex_count >= 1);
+        assert!(rep.right.dex.dex_count >= 1);
     }
 
-    let unpacked_apk_dir = Path::new(r"E:\相似性\检材\检材");
+    let unpacked_apk_dir = corpus_root.join("unpacked_apk");
     if unpacked_apk_dir.exists() {
         let t0 = Instant::now();
-        let analysis = lc_apk::analyze_apk_file(unpacked_apk_dir)
-            .expect("real unpacked APK directory must succeed");
+        let analysis = lc_apk::analyze_apk_file(&unpacked_apk_dir)
+            .expect("corpus unpacked APK directory must succeed");
         let elapsed = t0.elapsed();
         eprintln!(
-            "[REAL UNPACKED APK DIR] {:?} | pkg={:?} entries={} dex={} classes={} resources={} warns={:?}",
+            "[CORPUS UNPACKED APK DIR] {:?} | pkg={:?} entries={} dex={} classes={} resources={} warns={:?}",
             elapsed,
             analysis.manifest.as_ref().map(|m| &m.package),
             analysis.entry_count,
@@ -1658,17 +1643,16 @@ fn real_world_forensics_apk_and_unpacked_dex_smoke() {
             analysis.warnings,
         );
         assert!(analysis.manifest.is_some());
-        assert!(analysis.resources.is_some());
         assert!(analysis.dex.dex_count >= 1);
     }
 
-    let dex_l = Path::new(r"E:\相似性\样本\样本脱壳\classes3.dex");
-    let dex_r = Path::new(r"E:\相似性\检材\检材脱壳\classes3.dex");
+    let dex_l = corpus_root.join("sample_dex").join("classes.dex");
+    let dex_r = corpus_root.join("target_dex").join("classes.dex");
     if dex_l.exists() && dex_r.exists() {
         let t0 = Instant::now();
-        let rep = compare_apk_files(dex_l, dex_r).expect("real standalone classes3.dex compare");
+        let rep = compare_apk_files(&dex_l, &dex_r).expect("corpus standalone classes.dex compare");
         eprintln!(
-            "[REAL STANDALONE DEX] {:?} | classes={} methods={} sim={:.3}",
+            "[CORPUS STANDALONE DEX] {:?} | classes={} methods={} sim={:.3}",
             t0.elapsed(),
             rep.left.dex.total_classes,
             rep.left.dex.total_methods,

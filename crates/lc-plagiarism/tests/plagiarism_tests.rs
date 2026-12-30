@@ -2400,7 +2400,7 @@ server {
         try_files $uri $uri/ /index.html;
     }
     location /prod-api/ {
-        proxy_pass http://yb-backend:8080/;
+        proxy_pass http://app-backend:8080/;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
     }
@@ -2551,18 +2551,18 @@ fn jar_archive_extracts_configs_sql_and_skips_binary_classes() {
     let app_yml = "\
 spring:
   application:
-    name: attendance-service
+    name: order-service
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://db:3306/attendance_db?useUnicode=true
+    url: jdbc:mysql://db:3306/orders_db?useUnicode=true
 mybatis:
   mapperLocations: classpath*:mapper/**/*Mapper.xml
 ";
     let messages_props = "\
 user.login.success=Login successful
 user.login.locked=Account is temporarily locked after repeated failures
-attendance.punch.outside=Location is outside the configured geofence radius
-attendance.punch.duplicate=Duplicate punch within cooldown window
+order.checkout.outside=Shipping address is outside the configured service area
+order.checkout.duplicate=Duplicate order within cooldown window
 ";
     let fake_class = [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D, 0x00, 0x10];
 
@@ -2604,93 +2604,68 @@ attendance.punch.duplicate=Duplicate punch within cooldown window
 }
 
 #[test]
-fn real_corpus_e_similarity_integration_smoke() {
-    let corpus_root = std::path::Path::new(r"E:\相似性");
+fn opt_in_corpus_similarity_integration_smoke() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let corpus_root = std::path::PathBuf::from(corpus_env);
     if !corpus_root.exists() {
         return;
     }
 
     let cfg = SimilarityConfig::default();
 
-    // 1. html.zip vs html.zip (contains minified .js, .js.gz, .html.gz)
-    let left_html = corpus_root.join(r"样本\html.zip");
-    let right_html = corpus_root.join(r"检材\html.zip");
-    if left_html.is_file() && right_html.is_file() {
+    // 1. left.zip vs right.zip (web bundle archives with nested compressed assets)
+    let left_zip = corpus_root.join("left.zip");
+    let right_zip = corpus_root.join("right.zip");
+    if left_zip.is_file() && right_zip.is_file() {
         let rep = compare_batch_directories(
-            &[CodeSource::path(&left_html)],
-            &[CodeSource::path(&right_html)],
+            &[CodeSource::path(&left_zip)],
+            &[CodeSource::path(&right_zip)],
             &cfg,
             None,
             None,
         )
-        .expect("scan html.zip vs html.zip");
+        .expect("scan left.zip vs right.zip");
         eprintln!(
-            "[E:\\相似性] html.zip vs html.zip: left={} right={} matches={} top={:.3} elapsed={}ms",
+            "[CORPUS] left.zip vs right.zip: left={} right={} matches={} top={:.3} elapsed={}ms",
             rep.left_file_count,
             rep.right_file_count,
             rep.matches.len(),
             rep.matches.first().map_or(0.0, |m| m.breakdown.overall),
             rep.elapsed_ms
-        );
-        assert!(
-            rep.left_file_count >= 10 && rep.right_file_count >= 10,
-            "expected html.zip to extract web bundle files"
-        );
-        assert!(
-            rep.skipped_files
-                .iter()
-                .any(|s| s.contains(".js.gz!") || s.contains(".html.gz!"))
-                || rep
-                    .evidence_manifest
-                    .iter()
-                    .any(|e| e.id.contains(".js.gz!") || e.id.contains(".html.gz!")),
-            "expected .js.gz / .html.gz pre-compressed siblings in html.zip to be inspected and deduplicated cleanly"
         );
         assert!(
             rep.matches.iter().all(|m| m.passages.len() <= 20),
             "expected every match to be bounded to <= 20 coalesced passages"
         );
-        assert!(
-            !rep.matches.is_empty() && rep.matches[0].breakdown.overall >= 0.80,
-            "expected high-similarity matches between 样本\\html.zip and 检材\\html.zip"
-        );
     }
 
-    // 2. YB-web-1.0.tar vs JC-web-1.0.tar (73 MB Docker/OCI image tar streaming!)
-    let left_web_tar = corpus_root.join(r"样本\YB-web-1.0.tar");
-    let right_web_tar = corpus_root.join(r"检材\JC-web-1.0.tar");
-    if left_web_tar.is_file() && right_web_tar.is_file() {
+    // 2. left.tar vs right.tar (Docker/OCI image tar streaming)
+    let left_tar = corpus_root.join("left.tar");
+    let right_tar = corpus_root.join("right.tar");
+    if left_tar.is_file() && right_tar.is_file() {
         let rep = compare_batch_directories(
-            &[CodeSource::path(&left_web_tar)],
-            &[CodeSource::path(&right_web_tar)],
+            &[CodeSource::path(&left_tar)],
+            &[CodeSource::path(&right_tar)],
             &cfg,
             None,
             None,
         )
-        .expect("scan YB-web-1.0.tar vs JC-web-1.0.tar");
+        .expect("scan left.tar vs right.tar");
         eprintln!(
-            "[E:\\相似性] YB-web-1.0.tar vs JC-web-1.0.tar: left={} right={} matches={} top={:.3} elapsed={}ms",
+            "[CORPUS] left.tar vs right.tar: left={} right={} matches={} top={:.3} elapsed={}ms",
             rep.left_file_count,
             rep.right_file_count,
             rep.matches.len(),
             rep.matches.first().map_or(0.0, |m| m.breakdown.overall),
             rep.elapsed_ms
         );
-        assert!(
-            rep.left_file_count >= 20 && rep.right_file_count >= 20,
-            "expected OCI tar layers to yield web/nginx files"
-        );
-        assert!(
-            rep.matches
-                .iter()
-                .any(|m| m.left_id.contains("nginx") && m.breakdown.overall >= 0.70),
-            "expected matching nginx/web files inside OCI tar layers"
-        );
     }
 
-    // 3. attendance_db.sql vs init.sql
-    let left_sql = corpus_root.join(r"样本\attendance_db.sql");
-    let right_sql = corpus_root.join(r"检材\init.sql");
+    // 3. left.sql vs right.sql
+    let left_sql = corpus_root.join("left.sql");
+    let right_sql = corpus_root.join("right.sql");
     if left_sql.is_file() && right_sql.is_file() {
         let rep = compare_batch_directories(
             &[CodeSource::path(&left_sql)],
@@ -2699,24 +2674,18 @@ fn real_corpus_e_similarity_integration_smoke() {
             None,
             None,
         )
-        .expect("scan attendance_db.sql vs init.sql");
+        .expect("scan left.sql vs right.sql");
         eprintln!(
-            "[E:\\相似性] attendance_db.sql vs init.sql: matches={} top={:.3} elapsed={}ms",
+            "[CORPUS] left.sql vs right.sql: matches={} top={:.3} elapsed={}ms",
             rep.matches.len(),
             rep.matches.first().map_or(0.0, |m| m.breakdown.overall),
             rep.elapsed_ms
         );
-        assert_eq!(rep.matches.len(), 1);
-        assert!(
-            rep.matches[0].breakdown.overall >= 0.80,
-            "expected high SQL similarity between attendance_db.sql and init.sql, got {:.3}",
-            rep.matches[0].breakdown.overall
-        );
     }
 
-    // 4. 样本脱壳.zip vs 检材脱壳.zip (verifies Chinese filename decoding & binary .dex skip)
-    let left_unpack = corpus_root.join(r"样本\样本脱壳.zip");
-    let right_unpack = corpus_root.join(r"检材\检材脱壳.zip");
+    // 4. sample_dex.zip vs target_dex.zip (binary .dex skip & text decoding)
+    let left_unpack = corpus_root.join("sample_dex.zip");
+    let right_unpack = corpus_root.join("target_dex.zip");
     if left_unpack.is_file() && right_unpack.is_file() {
         let rep = compare_batch_directories(
             &[CodeSource::path(&left_unpack)],
@@ -2725,53 +2694,39 @@ fn real_corpus_e_similarity_integration_smoke() {
             None,
             None,
         )
-        .expect("scan 样本脱壳.zip vs 检材脱壳.zip");
+        .expect("scan sample_dex.zip vs target_dex.zip");
         eprintln!(
-            "[E:\\相似性] 样本脱壳.zip vs 检材脱壳.zip: left={} right={} matches={} elapsed={}ms",
+            "[CORPUS] sample_dex.zip vs target_dex.zip: left={} right={} matches={} elapsed={}ms",
             rep.left_file_count,
             rep.right_file_count,
             rep.matches.len(),
             rep.elapsed_ms
         );
-        assert!(
-            rep.evidence_manifest.iter().any(|e| e.id.contains("说明.txt")),
-            "expected '说明.txt' decoded cleanly from 样本脱壳.zip: {:?}",
-            rep.evidence_manifest
-                .iter()
-                .map(|e| &e.id)
-                .collect::<Vec<_>>()
-        );
     }
 
-    // 5. Extracted OCI directories: 样本\YB-web-1.0 vs 检材\JC-web-1.0 (nginx conf + html)
-    let left_web_dir = corpus_root.join(r"样本\YB-web-1.0");
-    let right_web_dir = corpus_root.join(r"检材\JC-web-1.0");
-    if left_web_dir.is_dir() && right_web_dir.is_dir() {
+    // 5. Extracted OCI directories: left_oci_dir vs right_oci_dir
+    let left_oci_dir = corpus_root.join("left_oci_dir");
+    let right_oci_dir = corpus_root.join("right_oci_dir");
+    if left_oci_dir.is_dir() && right_oci_dir.is_dir() {
         let oci_cfg = SimilarityConfig {
             include_extensions: vec!["conf".into(), "html".into()],
             ..cfg.clone()
         };
         let rep = compare_batch_directories(
-            &[CodeSource::path(&left_web_dir)],
-            &[CodeSource::path(&right_web_dir)],
+            &[CodeSource::path(&left_oci_dir)],
+            &[CodeSource::path(&right_oci_dir)],
             &oci_cfg,
             None,
             None,
         )
-        .expect("scan extracted OCI dir YB-web-1.0 vs JC-web-1.0");
+        .expect("scan extracted OCI dirs");
         eprintln!(
-            "[E:\\相似性] YB-web-1.0/ vs JC-web-1.0/ (conf+html): left={} right={} matches={} top={:.3} elapsed={}ms",
+            "[CORPUS] left_oci_dir/ vs right_oci_dir/ (conf+html): left={} right={} matches={} top={:.3} elapsed={}ms",
             rep.left_file_count,
             rep.right_file_count,
             rep.matches.len(),
             rep.matches.first().map_or(0.0, |m| m.breakdown.overall),
             rep.elapsed_ms
-        );
-        assert!(
-            rep.matches
-                .iter()
-                .any(|m| m.left_id.contains("default.conf") && m.breakdown.overall >= 0.80),
-            "expected nginx default.conf match in extracted OCI directory"
         );
     }
 }
@@ -2922,10 +2877,14 @@ fn inverted_index_df_pruning_and_streaming_json_writer_parity() {
 }
 
 #[test]
-#[ignore = "Release-mode performance benchmark against E:\\相似性\\样本\\html.zip vs 检材\\html.zip at th=0.30"]
-fn bench_real_corpus_html_zip_th030() {
-    let left = std::path::Path::new(r"E:\相似性\样本\html.zip");
-    let right = std::path::Path::new(r"E:\相似性\检材\html.zip");
+#[ignore = "Release-mode performance benchmark against $LOVELYCOMPARE_CORPUS_DIR/left.zip vs right.zip at th=0.30"]
+fn bench_opt_in_corpus_web_zip_th030() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(corpus_env);
+    let left = root.join("left.zip");
+    let right = root.join("right.zip");
     if !left.is_file() || !right.is_file() {
         return;
     }
@@ -2934,19 +2893,19 @@ fn bench_real_corpus_html_zip_th030() {
         ..SimilarityConfig::default()
     };
     let rep = compare_batch_directories(
-        &[CodeSource::path(left)],
-        &[CodeSource::path(right)],
+        &[CodeSource::path(&left)],
+        &[CodeSource::path(&right)],
         &cfg,
         None,
         None,
     )
-    .expect("html.zip th=0.30");
+    .expect("left.zip vs right.zip th=0.30");
     let total_passages: usize = rep.matches.iter().map(|m| m.passages.len()).sum();
     let max_passages: usize = rep.matches.iter().map(|m| m.passages.len()).max().unwrap_or(0);
     let json = export_forensic_json(&rep).expect("json");
     let html = export_forensic_html(&rep, ThemeId::default(), Locale::EnUs);
     eprintln!(
-        "[BENCH html.zip th=0.30] left={} right={} candidates={} matches={} passages={} (max/pair={}) json={}KB html={}KB elapsed={}ms",
+        "[BENCH left.zip th=0.30] left={} right={} candidates={} matches={} passages={} (max/pair={}) json={}KB html={}KB elapsed={}ms",
         rep.left_file_count,
         rep.right_file_count,
         rep.candidate_pairs_evaluated,
@@ -2962,10 +2921,14 @@ fn bench_real_corpus_html_zip_th030() {
 }
 
 #[test]
-#[ignore = "Release-mode performance benchmark against E:\\相似性\\样本\\project vs 检材\\project at th=1.0"]
-fn bench_real_corpus_project_th100() {
-    let left = std::path::Path::new(r"E:\相似性\样本\project");
-    let right = std::path::Path::new(r"E:\相似性\检材\project");
+#[ignore = "Release-mode performance benchmark against $LOVELYCOMPARE_CORPUS_DIR/left_project vs right_project at th=1.0"]
+fn bench_opt_in_corpus_project_th100() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(corpus_env);
+    let left = root.join("left_project");
+    let right = root.join("right_project");
     if !left.is_dir() || !right.is_dir() {
         return;
     }
@@ -2975,8 +2938,8 @@ fn bench_real_corpus_project_th100() {
         ..SimilarityConfig::default()
     };
     let rep = compare_batch_directories(
-        &[CodeSource::path(left)],
-        &[CodeSource::path(right)],
+        &[CodeSource::path(&left)],
+        &[CodeSource::path(&right)],
         &cfg,
         None,
         None,
@@ -2996,10 +2959,14 @@ fn bench_real_corpus_project_th100() {
 }
 
 #[test]
-#[ignore = "Release-mode performance benchmark against E:\\相似性\\样本\\project vs 检材\\project at th=0.30"]
-fn bench_real_corpus_project_th030() {
-    let left = std::path::Path::new(r"E:\相似性\样本\project");
-    let right = std::path::Path::new(r"E:\相似性\检材\project");
+#[ignore = "Release-mode performance benchmark against $LOVELYCOMPARE_CORPUS_DIR/left_project vs right_project at th=0.30"]
+fn bench_opt_in_corpus_project_th030() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(corpus_env);
+    let left = root.join("left_project");
+    let right = root.join("right_project");
     if !left.is_dir() || !right.is_dir() {
         return;
     }
@@ -3008,8 +2975,8 @@ fn bench_real_corpus_project_th030() {
         ..SimilarityConfig::default()
     };
     let rep = compare_batch_directories(
-        &[CodeSource::path(left)],
-        &[CodeSource::path(right)],
+        &[CodeSource::path(&left)],
+        &[CodeSource::path(&right)],
         &cfg,
         None,
         None,
@@ -3029,10 +2996,14 @@ fn bench_real_corpus_project_th030() {
 }
 
 #[test]
-#[ignore = "Release-mode performance benchmark against YB-web-1.0.tar vs JC-web-1.0.tar at th=0.30"]
-fn bench_real_corpus_yb_web_tar_th030() {
-    let left = std::path::Path::new(r"E:\相似性\样本\YB-web-1.0.tar");
-    let right = std::path::Path::new(r"E:\相似性\检材\JC-web-1.0.tar");
+#[ignore = "Release-mode performance benchmark against $LOVELYCOMPARE_CORPUS_DIR/left.tar vs right.tar at th=0.30"]
+fn bench_opt_in_corpus_oci_web_tar_th030() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(corpus_env);
+    let left = root.join("left.tar");
+    let right = root.join("right.tar");
     if !left.is_file() || !right.is_file() {
         return;
     }
@@ -3041,16 +3012,16 @@ fn bench_real_corpus_yb_web_tar_th030() {
         ..SimilarityConfig::default()
     };
     let rep = compare_batch_directories(
-        &[CodeSource::path(left)],
-        &[CodeSource::path(right)],
+        &[CodeSource::path(&left)],
+        &[CodeSource::path(&right)],
         &cfg,
         None,
         None,
     )
-    .expect("YB-web-1.0.tar th=0.30");
+    .expect("left.tar vs right.tar th=0.30");
     let total_passages: usize = rep.matches.iter().map(|m| m.passages.len()).sum();
     eprintln!(
-        "[BENCH YB-web-1.0.tar th=0.30] left={} right={} candidates={} matches={} passages={} elapsed={}ms",
+        "[BENCH left.tar th=0.30] left={} right={} candidates={} matches={} passages={} elapsed={}ms",
         rep.left_file_count,
         rep.right_file_count,
         rep.candidate_pairs_evaluated,
@@ -3062,10 +3033,14 @@ fn bench_real_corpus_yb_web_tar_th030() {
 }
 
 #[test]
-#[ignore = "Release-mode performance benchmark against YB-bk-1.0.tar vs JC-bk-1.0.tar at th=0.30"]
-fn bench_real_corpus_yb_bk_tar_th030() {
-    let left = std::path::Path::new(r"E:\相似性\样本\YB-bk-1.0.tar");
-    let right = std::path::Path::new(r"E:\相似性\检材\JC-bk-1.0.tar");
+#[ignore = "Release-mode performance benchmark against $LOVELYCOMPARE_CORPUS_DIR/left_backend.tar vs right_backend.tar at th=0.30"]
+fn bench_opt_in_corpus_oci_backend_tar_th030() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(corpus_env);
+    let left = root.join("left_backend.tar");
+    let right = root.join("right_backend.tar");
     if !left.is_file() || !right.is_file() {
         return;
     }
@@ -3074,16 +3049,16 @@ fn bench_real_corpus_yb_bk_tar_th030() {
         ..SimilarityConfig::default()
     };
     let rep = compare_batch_directories(
-        &[CodeSource::path(left)],
-        &[CodeSource::path(right)],
+        &[CodeSource::path(&left)],
+        &[CodeSource::path(&right)],
         &cfg,
         None,
         None,
     )
-    .expect("YB-bk-1.0.tar th=0.30");
+    .expect("left_backend.tar vs right_backend.tar th=0.30");
     let total_passages: usize = rep.matches.iter().map(|m| m.passages.len()).sum();
     eprintln!(
-        "[BENCH YB-bk-1.0.tar th=0.30] left={} right={} candidates={} matches={} passages={} elapsed={}ms",
+        "[BENCH left_backend.tar th=0.30] left={} right={} candidates={} matches={} passages={} elapsed={}ms",
         rep.left_file_count,
         rep.right_file_count,
         rep.candidate_pairs_evaluated,

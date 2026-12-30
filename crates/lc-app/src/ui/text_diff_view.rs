@@ -4816,12 +4816,12 @@ mod tests {
         }
 
         let gz_html = gzip_stored(b"<h1>Hello</h1>\n");
-        let uri = VfsUri::zip("E:/html.zip", "index.html.gz");
+        let uri = VfsUri::zip("/demo/bundle.zip", "index.html.gz");
         let decoded = maybe_decompress_single_stream(&uri, gz_html.clone());
         assert_eq!(String::from_utf8_lossy(&decoded), "<h1>Hello</h1>\n");
 
         // Non-compressed URI leaves bytes untouched.
-        let plain_uri = VfsUri::zip("E:/html.zip", "index.html");
+        let plain_uri = VfsUri::zip("/demo/bundle.zip", "index.html");
         assert_eq!(maybe_decompress_single_stream(&plain_uri, gz_html.clone()), gz_html);
     }
 

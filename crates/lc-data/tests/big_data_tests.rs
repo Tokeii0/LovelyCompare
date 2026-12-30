@@ -617,24 +617,29 @@ fn big_data_edge_cases_gzip_parquet_timestamps_insert_without_create_and_errors(
 }
 
 #[test]
-fn real_world_mysql8_sql_dump_smoke() {
+fn opt_in_corpus_sql_dump_smoke() {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
     use std::time::Instant;
 
-    let sample_sql = Path::new(r"E:\相似性\样本\attendance_db.sql");
-    let evidence_sql = Path::new(r"E:\相似性\检材\init.sql");
-    if !sample_sql.exists() || !evidence_sql.exists() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let corpus_root = PathBuf::from(corpus_env);
+    let left_sql = corpus_root.join("left.sql");
+    let right_sql = corpus_root.join("right.sql");
+    if !left_sql.exists() || !right_sql.exists() {
         return;
     }
 
     let t0 = Instant::now();
-    let left_text = std::fs::read_to_string(sample_sql).expect("read attendance_db.sql");
-    let right_text = std::fs::read_to_string(evidence_sql).expect("read init.sql");
-    let left_parsed = parse_sql_dump(&left_text).expect("parse attendance_db.sql");
-    let right_parsed = parse_sql_dump(&right_text).expect("parse init.sql");
+    let left_text = std::fs::read_to_string(&left_sql).expect("read left.sql");
+    let right_text = std::fs::read_to_string(&right_sql).expect("read right.sql");
+    let left_parsed = parse_sql_dump(&left_text).expect("parse left.sql");
+    let right_parsed = parse_sql_dump(&right_text).expect("parse right.sql");
 
-    let left_wb = lc_data::load_sql_dump_file(sample_sql).expect("load_sql_dump_file left");
-    let right_wb = lc_data::load_sql_dump_file(evidence_sql).expect("load_sql_dump_file right");
+    let left_wb = lc_data::load_sql_dump_file(&left_sql).expect("load_sql_dump_file left");
+    let right_wb = lc_data::load_sql_dump_file(&right_sql).expect("load_sql_dump_file right");
     assert_eq!(left_wb.sheets.len(), left_parsed.workbook.sheets.len());
     assert_eq!(right_wb.sheets.len(), right_parsed.workbook.sheets.len());
 
@@ -684,32 +689,17 @@ fn real_world_mysql8_sql_dump_smoke() {
                 || diff.stats.right_only_rows > 0
             {
                 tables_with_diffs += 1;
-                eprintln!(
-                    "  [SQL TABLE DIFF] {} (cols={}): L={} R={} | eq={} chg={} L-only={} R-only={}",
-                    l_sheet.name,
-                    l_sheet.headers.len(),
-                    l_sheet.row_count(),
-                    r_sheet.row_count(),
-                    diff.stats.equal_rows,
-                    diff.stats.changed_rows,
-                    diff.stats.left_only_rows,
-                    diff.stats.right_only_rows,
-                );
             }
-        } else {
-            eprintln!("  [SQL TABLE LEFT ONLY] {}", l_sheet.name);
         }
     }
     for (key, &r_idx) in &right_map {
         if !left_map.contains_key(key) {
-            let r_sheet = &right_wb.sheets[r_idx];
-            total_right_rows += r_sheet.row_count();
-            eprintln!("  [SQL TABLE RIGHT ONLY] {}", r_sheet.name);
+            total_right_rows += right_wb.sheets[r_idx].row_count();
         }
     }
 
     eprintln!(
-        "[REAL MYSQL8 SQL] {:?} | L tables={} rows={} | R tables={} rows={} | diff_tables={} | eq={} chg={} L-only={} R-only={}",
+        "[CORPUS SQL] {:?} | L tables={} rows={} | R tables={} rows={} | diff_tables={} | eq={} chg={} L-only={} R-only={}",
         t0.elapsed(),
         left_wb.sheets.len(),
         total_left_rows,
@@ -722,14 +712,9 @@ fn real_world_mysql8_sql_dump_smoke() {
         right_only_rows,
     );
 
-    assert!(left_wb.sheets.len() >= 30, "expected >=30 tables in attendance_db.sql, got {}", left_wb.sheets.len());
-    assert!(right_wb.sheets.len() >= 30, "expected >=30 tables in init.sql, got {}", right_wb.sheets.len());
-    assert_eq!(left_wb.sheets.len(), 50);
-    assert_eq!(right_wb.sheets.len(), 50);
-    assert!(total_left_rows > 100);
-    assert!(total_right_rows > 100);
+    assert!(!left_wb.sheets.is_empty(), "left.sql must contain at least one table");
+    assert!(!right_wb.sheets.is_empty(), "right.sql must contain at least one table");
 
-    // Verify zero fallback `col_N` headers across all 50 tables and valid unescaping on JSON/escaped quotes
     for sheet in &left_wb.sheets {
         assert!(!sheet.headers.is_empty(), "table {} must have columns", sheet.name);
         assert!(
@@ -739,32 +724,6 @@ fn real_world_mysql8_sql_dump_smoke() {
             sheet.headers
         );
     }
-
-    let wf_tpl = left_wb
-        .sheets
-        .iter()
-        .find(|s| s.name == "wf_template")
-        .expect("wf_template sheet");
-    assert!(
-        wf_tpl
-            .rows
-            .iter()
-            .any(|r| r.iter().any(|c| c.contains(r#"{"roleId":1,"roleName":"管理员"}"#))),
-        "wf_template escaped JSON quotes must unescape cleanly"
-    );
-
-    let sys_job = left_wb
-        .sheets
-        .iter()
-        .find(|s| s.name == "sys_job")
-        .expect("sys_job sheet");
-    assert!(
-        sys_job
-            .rows
-            .iter()
-            .any(|r| r.iter().any(|c| c == "ryTask.ryParams('ry')")),
-        "sys_job escaped single quotes must unescape cleanly"
-    );
 }
 
 #[test]

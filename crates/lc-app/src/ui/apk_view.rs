@@ -235,12 +235,12 @@ impl ApkView {
 
         let left_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("app.apk | classes.dex | 样本脱壳.zip | unpacked_dir/ (Left)")
+                .placeholder("app.apk | classes.dex | unpacked_dex.zip | unpacked_dir/ (Left)")
                 .default_value(initial_left)
         });
         let right_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("app-v2.apk | classes.dex | 检材脱壳.zip | unpacked_dir/ (Right)")
+                .placeholder("app-v2.apk | classes.dex | unpacked_dex_v2.zip | unpacked_dir/ (Right)")
                 .default_value(initial_right)
         });
         let dex_search_input = cx.new(|cx| {

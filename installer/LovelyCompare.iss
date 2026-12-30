@@ -7,7 +7,7 @@
 
 #define MyAppName "LovelyCompare"
 #define MyAppPublisher "LovelyCompare Contributors"
-#define MyAppURL "https://github.com/LovelyCompare/LovelyCompare"
+#define MyAppURL "https://github.com/Tokeii0/LovelyCompare"
 #define MyAppExeName "lovelycompare.exe"
 
 [Setup]
@@ -22,7 +22,7 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
-LicenseFile=..\README.md
+LicenseFile=..\LICENSE-MIT
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist

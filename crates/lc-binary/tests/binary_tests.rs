@@ -726,49 +726,40 @@ fn shared_strings_prioritize_iocs_under_cap_and_jar_tracks_unchanged_classes() {
 }
 
 #[test]
-fn real_world_spring_boot_fat_jar_smoke() {
-    use std::path::Path;
+fn opt_in_corpus_fat_jar_smoke() {
+    use std::path::PathBuf;
     use std::time::Instant;
 
-    let sample_jar = Path::new(r"E:\相似性\样本\app.jar");
-    let evidence_jar = Path::new(r"E:\相似性\检材\app.jar");
-    if !sample_jar.exists() || !evidence_jar.exists() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let corpus_root = PathBuf::from(corpus_env);
+    let left_jar = corpus_root.join("left.jar");
+    let right_jar = corpus_root.join("right.jar");
+    if !left_jar.exists() || !right_jar.exists() {
         return;
     }
 
     let t0 = Instant::now();
-    let report = compare_binary_files(sample_jar, evidence_jar)
-        .expect("real Spring Boot fat JAR comparison must succeed");
+    let report = compare_binary_files(&left_jar, &right_jar)
+        .expect("corpus JAR comparison must succeed");
     let elapsed = t0.elapsed();
 
     let lj = report.left.jar.as_ref().expect("left JAR metadata");
     let rj = report.right.jar.as_ref().expect("right JAR metadata");
     let jd = report.metadata_diff.jar_diff.as_ref().expect("jar_diff");
 
-    let l_boot_classes = lj
-        .classes
-        .keys()
-        .filter(|k| k.starts_with("BOOT-INF/classes/"))
-        .count();
-    let r_boot_classes = rj
-        .classes
-        .keys()
-        .filter(|k| k.starts_with("BOOT-INF/classes/"))
-        .count();
-
     eprintln!(
-        "[REAL FAT JAR] {:?} | format={:?} | L: entries={} classes={} (boot={}) libs={} jvm={:?} warns={:?} | R: entries={} classes={} (boot={}) libs={} jvm={:?} warns={:?} | class_diff: +{} -{} ~{} ={} | lib_diff: +{} -{} ~{} | manifest_diffs={} | sim={:.3}",
+        "[CORPUS JAR] {:?} | format={:?} | L: entries={} classes={} libs={} jvm={:?} warns={:?} | R: entries={} classes={} libs={} jvm={:?} warns={:?} | class_diff: +{} -{} ~{} ={} | lib_diff: +{} -{} ~{} | manifest_diffs={} | sim={:.3}",
         elapsed,
         report.left.format,
         lj.total_entry_count,
         lj.total_class_count,
-        l_boot_classes,
         lj.embedded_libs.len(),
         lj.jvm_versions,
         report.left.warnings,
         rj.total_entry_count,
         rj.total_class_count,
-        r_boot_classes,
         rj.embedded_libs.len(),
         rj.jvm_versions,
         report.right.warnings,
@@ -786,15 +777,8 @@ fn real_world_spring_boot_fat_jar_smoke() {
     assert_eq!(report.left.format, BinaryFormat::Jar);
     assert_eq!(report.right.format, BinaryFormat::Jar);
     assert!(lj.manifest_present && rj.manifest_present);
-    assert!(l_boot_classes > 0 && r_boot_classes > 0);
-    assert!(lj.embedded_libs.len() >= 100);
-    assert!(rj.embedded_libs.len() >= 100);
     assert!(report.left.warnings.is_empty(), "left warnings: {:?}", report.left.warnings);
     assert!(report.right.warnings.is_empty(), "right warnings: {:?}", report.right.warnings);
-    assert!(
-        jd.manifest_diffs.iter().any(|m| m.key == "Start-Class"),
-        "Start-Class manifest change must be detected"
-    );
 }
 
 #[test]

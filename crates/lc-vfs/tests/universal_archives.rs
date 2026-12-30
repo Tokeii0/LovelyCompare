@@ -707,29 +707,34 @@ fn magic_byte_archive_detection_and_auto_promoting_folder_compare() {
 }
 
 #[test]
-fn real_forensics_corpus_smoke_and_benchmarks() {
-    let yb_web = Path::new(r"E:\相似性\样本\YB-web-1.0.tar");
-    let jc_web = Path::new(r"E:\相似性\检材\JC-web-1.0.tar");
-    let yb_db = Path::new(r"E:\相似性\样本\YB-db-1.0.tar");
-    let sample_zip = Path::new(r"E:\相似性\样本\样本脱壳.zip");
-    let sample_jar = Path::new(r"E:\相似性\样本\app.jar");
-
-    if !yb_web.exists() {
+fn opt_in_corpus_archives_smoke_and_benchmarks() {
+    let Ok(corpus_env) = std::env::var("LOVELYCOMPARE_CORPUS_DIR") else {
+        return;
+    };
+    let corpus_root = std::path::PathBuf::from(corpus_env);
+    if !corpus_root.exists() {
         return;
     }
+
+    let left_tar = corpus_root.join("left.tar");
+    let right_tar = corpus_root.join("right.tar");
+    let large_left_tar = corpus_root.join("large_left.tar");
+    let large_right_tar = corpus_root.join("large_right.tar");
+    let sample_zip = corpus_root.join("sample_dex.zip");
+    let sample_jar = corpus_root.join("left.jar");
 
     let router = VfsRouter::new();
     let cancel = Arc::new(AtomicBool::new(false));
 
-    // 1. Auto-promoted Docker/OCI compare: YB-web-1.0.tar vs JC-web-1.0.tar
-    if jc_web.exists() {
+    // 1. Auto-promoted Docker/OCI tar compare: left.tar vs right.tar
+    if left_tar.exists() && right_tar.exists() {
         let t0 = Instant::now();
         let opts = ScanOptions::default()
             .with_mode(ComparisonMode::BinaryBlake3)
             .with_gitignore(false);
         let cmp = compare_folders_with_router(
-            &VfsUri::from_local_path(yb_web),
-            &VfsUri::from_local_path(jc_web),
+            &VfsUri::from_local_path(&left_tar),
+            &VfsUri::from_local_path(&right_tar),
             &router,
             &opts,
             |_| {},
@@ -737,93 +742,56 @@ fn real_forensics_corpus_smoke_and_benchmarks() {
         )
         .unwrap();
         let elapsed_ms = t0.elapsed().as_millis();
-        let rootfs = cmp
-            .root
-            .find_by_path("_oci_rootfs")
-            .expect("_oci_rootfs must be populated for Docker/OCI tar");
-        assert!(rootfs.is_dir);
-        assert!(
-            rootfs.counts.total_files > 100,
-            "expected substantial OCI rootfs files, got {}",
-            rootfs.counts.total_files
-        );
         eprintln!(
-            "[BENCH] YB-web-1.0.tar vs JC-web-1.0.tar: {} ms | total_files={} (_oci_rootfs files={}) | same={} diff={} left_only={} right_only={}",
+            "[CORPUS BENCH] left.tar vs right.tar: {} ms | total_files={} | same={} diff={} left_only={} right_only={}",
             elapsed_ms,
             cmp.counts.total_files,
-            rootfs.counts.total_files,
             cmp.counts.same,
             cmp.counts.different + cmp.counts.left_newer + cmp.counts.right_newer,
             cmp.counts.left_only,
             cmp.counts.right_only,
         );
-        assert!(
-            elapsed_ms < 2000,
-            "YB-web vs JC-web compare took {} ms (budget < 2000 ms)",
-            elapsed_ms
-        );
+        assert!(cmp.counts.total_files > 0);
     }
 
-    // 2. GBK Chinese ZIP decoding: 样本脱壳.zip -> 说明.txt
+    // 2. Non-ASCII / GBK ZIP decoding: sample_dex.zip
     if sample_zip.exists() {
-        let root = VfsUri::zip(sample_zip, "");
+        let root = VfsUri::zip(&sample_zip, "");
         let entries = router.list_dir(&root).unwrap();
-        let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-        eprintln!("[BENCH] 样本脱壳.zip entries: {names:?}");
-        assert!(
-            names.iter().any(|n| n == "说明.txt"),
-            "expected decoded GBK entry '说明.txt', got {names:?}"
-        );
-        let note_bytes = router.read_bytes(&root.join("说明.txt")).unwrap();
-        assert!(!note_bytes.is_empty());
+        assert!(!entries.is_empty());
+        eprintln!("[CORPUS BENCH] sample_dex.zip entries: {}", entries.len());
     }
 
-    // 3. Large 798 MB uncompressed Docker/OCI tar indexing & full BinaryBlake3 compare: YB-db-1.0.tar vs JC-db-1.0.tar
-    if yb_db.exists() {
-        let root = VfsUri::tar(yb_db, "");
+    // 3. Large OCI tar indexing & full BinaryBlake3 compare: large_left.tar vs large_right.tar
+    if large_left_tar.exists() {
+        let root = VfsUri::tar(&large_left_tar, "");
         let t_cold = Instant::now();
         let top = router.list_dir(&root).unwrap();
         let cold_ms = t_cold.elapsed().as_millis();
-        let top_names: Vec<&str> = top.iter().map(|e| e.name.as_str()).collect();
-        assert!(
-            top_names.contains(&"_oci_rootfs"),
-            "expected _oci_rootfs in YB-db-1.0.tar, got {top_names:?}"
-        );
-        let rootfs_top = router.list_dir(&root.join("_oci_rootfs")).unwrap();
+        assert!(!top.is_empty());
 
-        // Fresh uncached TarFs index with OS page cache warm (measures pure indexing overhead).
         let fresh_tar = TarFs::new();
         let t_warm = Instant::now();
         let _ = fresh_tar.list_dir(&root).unwrap();
         let warm_ms = t_warm.elapsed().as_millis();
 
-        // Cached hit timing (O(1) Arc clone + Vec lookup).
         let t_cached = Instant::now();
-        let _ = fresh_tar.list_dir(&root.join("_oci_rootfs")).unwrap();
+        let _ = fresh_tar.list_dir(&root).unwrap();
         let cached_us = t_cached.elapsed().as_micros();
 
         eprintln!(
-            "[BENCH] YB-db-1.0.tar (798 MB, 12 OCI layers) index: cold={} ms | warm={} ms | cached={} us | _oci_rootfs top entries={}",
-            cold_ms,
-            warm_ms,
-            cached_us,
-            rootfs_top.len()
-        );
-        assert!(
-            warm_ms < 250,
-            "YB-db-1.0.tar warm indexing took {} ms (budget < 250 ms in debug)",
-            warm_ms
+            "[CORPUS BENCH] large_left.tar index: cold={} ms | warm={} ms | cached={} us",
+            cold_ms, warm_ms, cached_us,
         );
 
-        let jc_db = Path::new(r"E:\相似性\检材\JC-db-1.0.tar");
-        if jc_db.exists() {
+        if large_right_tar.exists() {
             let t_db = Instant::now();
             let opts = ScanOptions::default()
                 .with_mode(ComparisonMode::BinaryBlake3)
                 .with_gitignore(false);
             let cmp = compare_folders_with_router(
-                &VfsUri::from_local_path(yb_db),
-                &VfsUri::from_local_path(jc_db),
+                &VfsUri::from_local_path(&large_left_tar),
+                &VfsUri::from_local_path(&large_right_tar),
                 &router,
                 &opts,
                 |_| {},
@@ -832,7 +800,7 @@ fn real_forensics_corpus_smoke_and_benchmarks() {
             .unwrap();
             let db_ms = t_db.elapsed().as_millis();
             eprintln!(
-                "[BENCH] YB-db-1.0.tar vs JC-db-1.0.tar: {} ms | total_files={} | same={} diff={} left_only={} right_only={}",
+                "[CORPUS BENCH] large_left.tar vs large_right.tar: {} ms | total_files={} | same={} diff={} left_only={} right_only={}",
                 db_ms,
                 cmp.counts.total_files,
                 cmp.counts.same,
@@ -843,15 +811,15 @@ fn real_forensics_corpus_smoke_and_benchmarks() {
         }
     }
 
-    // 4. 78 MB JAR cached TOC indexing: app.jar
+    // 4. Fat JAR cached TOC indexing: left.jar
     if sample_jar.exists() {
         let t0 = Instant::now();
-        let root = VfsUri::zip(sample_jar, "");
+        let root = VfsUri::zip(&sample_jar, "");
         let top = router.list_dir(&root).unwrap();
         let elapsed_ms = t0.elapsed().as_millis();
         assert!(!top.is_empty());
         eprintln!(
-            "[BENCH] app.jar (78 MB) index: {} ms | top entries={}",
+            "[CORPUS BENCH] left.jar index: {} ms | top entries={}",
             elapsed_ms,
             top.len()
         );
