@@ -112,6 +112,14 @@ impl StructuredValue {
         }
     }
 
+    /// Returns `true` if this value can serve as a scalar identity key (zero-allocation).
+    pub const fn is_scalar_key(&self) -> bool {
+        matches!(
+            self,
+            Self::String(_) | Self::Integer(_) | Self::Float(_) | Self::Bool(_)
+        )
+    }
+
     /// Extract a scalar string representation if this value is a scalar (used for array key matching).
     pub fn as_scalar_key(&self) -> Option<String> {
         match self {
@@ -458,26 +466,38 @@ fn format_xml_pretty(value: &StructuredValue) -> String {
     out
 }
 
+fn write_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push_str("  ");
+    }
+}
+
 fn write_xml_node(out: &mut String, tag: &str, value: &StructuredValue, indent: usize) {
-    let pad = "  ".repeat(indent);
     match value {
         StructuredValue::Null => {
-            let _ = writeln!(out, "{pad}<{tag}/>");
+            write_indent(out, indent);
+            let _ = writeln!(out, "<{tag}/>");
         }
         StructuredValue::Bool(b) => {
-            let _ = writeln!(out, "{pad}<{tag}>{b}</{tag}>");
+            write_indent(out, indent);
+            let _ = writeln!(out, "<{tag}>{b}</{tag}>");
         }
         StructuredValue::Integer(i) => {
-            let _ = writeln!(out, "{pad}<{tag}>{i}</{tag}>");
+            write_indent(out, indent);
+            let _ = writeln!(out, "<{tag}>{i}</{tag}>");
         }
         StructuredValue::Float(f) => {
-            let _ = writeln!(out, "{pad}<{tag}>{f}</{tag}>");
+            write_indent(out, indent);
+            let _ = writeln!(out, "<{tag}>{f}</{tag}>");
         }
         StructuredValue::String(s) => {
+            write_indent(out, indent);
             if s.is_empty() {
-                let _ = writeln!(out, "{pad}<{tag}/>");
+                let _ = writeln!(out, "<{tag}/>");
             } else {
-                let _ = writeln!(out, "{pad}<{tag}>{}</{tag}>", escape_xml_text(s));
+                let _ = write!(out, "<{tag}>");
+                write_xml_escaped_text(out, s);
+                let _ = writeln!(out, "</{tag}>");
             }
         }
         StructuredValue::Array(items) => {
@@ -500,15 +520,20 @@ fn write_xml_node(out: &mut String, tag: &str, value: &StructuredValue, indent: 
                 }
             }
 
-            let _ = write!(out, "{pad}<{tag}");
+            write_indent(out, indent);
+            let _ = write!(out, "<{tag}");
             for (ak, av) in &attrs {
-                let _ = write!(out, " {ak}=\"{}\"", escape_xml_attr(av));
+                let _ = write!(out, " {ak}=\"");
+                write_xml_escaped_attr(out, av);
+                out.push('"');
             }
 
             if children.is_empty() {
                 match text {
                     Some(t) if !t.is_empty() => {
-                        let _ = writeln!(out, ">{}</{tag}>", escape_xml_text(&t));
+                        out.push('>');
+                        write_xml_escaped_text(out, &t);
+                        let _ = writeln!(out, "</{tag}>");
                     }
                     _ => {
                         let _ = writeln!(out, "/>");
@@ -519,27 +544,60 @@ fn write_xml_node(out: &mut String, tag: &str, value: &StructuredValue, indent: 
                 if let Some(t) = text
                     && !t.is_empty()
                 {
-                    let _ = writeln!(out, "{}  {}", pad, escape_xml_text(&t));
+                    write_indent(out, indent + 1);
+                    write_xml_escaped_text(out, &t);
+                    out.push('\n');
                 }
                 for (ck, cv) in children {
                     write_xml_node(out, ck, cv, indent + 1);
                 }
-                let _ = writeln!(out, "{pad}</{tag}>");
+                write_indent(out, indent);
+                let _ = writeln!(out, "</{tag}>");
             }
         }
     }
 }
 
-fn escape_xml_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn write_xml_escaped_text(out: &mut String, s: &str) {
+    let mut last = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        if last < idx {
+            out.push_str(&s[last..idx]);
+        }
+        out.push_str(esc);
+        last = idx + 1;
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
 }
 
-fn escape_xml_attr(s: &str) -> String {
-    escape_xml_text(s)
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+fn write_xml_escaped_attr(out: &mut String, s: &str) {
+    let mut last = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        if last < idx {
+            out.push_str(&s[last..idx]);
+        }
+        out.push_str(esc);
+        last = idx + 1;
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
 }
 
 /// Options governing structured tree diffing.
@@ -692,7 +750,7 @@ pub fn compare_structured_str(
 ) -> DataResult<StructuredDiffResult> {
     let left_val = parse_structured(left, format)?;
     let right_val = parse_structured(right, format)?;
-    compare_structured_values(&left_val, &right_val, format, options)
+    compare_structured_values_owned(left_val, right_val, format, options)
 }
 
 /// Load, auto-detect format, parse, and compare two structured files from disk.
@@ -720,24 +778,34 @@ pub fn compare_structured_files(
 
     let left_val = parse_structured(&left_text, left_fmt)?;
     let right_val = parse_structured(&right_text, right_fmt)?;
-    compare_structured_values(&left_val, &right_val, left_fmt, options)
+    compare_structured_values_owned(left_val, right_val, left_fmt, options)
 }
 
-/// Compare two already-parsed [`StructuredValue`] trees.
+/// Compare two already-parsed [`StructuredValue`] trees without consuming them.
 pub fn compare_structured_values(
     left: &StructuredValue,
     right: &StructuredValue,
     format: StructuredFormat,
     options: &StructuredDiffOptions,
 ) -> DataResult<StructuredDiffResult> {
-    let mut stats = StructuredDiffStats::default();
-    let root = diff_values("(root)", "", 0, left, right, options, &mut stats);
+    compare_structured_values_owned(left.clone(), right.clone(), format, options)
+}
 
-    let mut flat_rows = Vec::new();
+/// Compare two owned [`StructuredValue`] trees, avoiding deep AST clones.
+pub fn compare_structured_values_owned(
+    left: StructuredValue,
+    right: StructuredValue,
+    format: StructuredFormat,
+    options: &StructuredDiffOptions,
+) -> DataResult<StructuredDiffResult> {
+    let mut stats = StructuredDiffStats::default();
+    let root = diff_values("(root)", "", 0, &left, &right, options, &mut stats);
+
+    let mut flat_rows = Vec::with_capacity(stats.total_nodes);
     flatten_tree(&root, &mut flat_rows);
 
-    let left_pretty = format_pretty(left, format)?;
-    let right_pretty = format_pretty(right, format)?;
+    let left_pretty = format_pretty(&left, format)?;
+    let right_pretty = format_pretty(&right, format)?;
 
     Ok(StructuredDiffResult {
         format,
@@ -746,8 +814,8 @@ pub fn compare_structured_values(
         stats,
         left_pretty,
         right_pretty,
-        left_value: left.clone(),
-        right_value: right.clone(),
+        left_value: left,
+        right_value: right,
     })
 }
 
@@ -940,8 +1008,8 @@ fn diff_arrays(
         }
 
         let mut matched_right = vec![false; r_items.len()];
-        let mut left_steps: Vec<(String, usize, Option<(usize, &StructuredValue)>)> =
-            Vec::with_capacity(l_items.len());
+        type ArrayKeyStep<'a> = (String, usize, Option<(usize, &'a StructuredValue)>);
+        let mut left_steps: Vec<ArrayKeyStep<'_>> = Vec::with_capacity(l_items.len());
 
         for (li, l_item) in l_items.iter().enumerate() {
             let key_label = l_item
@@ -1222,16 +1290,90 @@ fn detect_array_key_field(
     for candidate in candidates {
         let left_has_all = left
             .iter()
-            .all(|v| v.get_field(candidate).and_then(StructuredValue::as_scalar_key).is_some());
+            .all(|v| v.get_field(candidate).is_some_and(StructuredValue::is_scalar_key));
         let right_has_all = right
             .iter()
-            .all(|v| v.get_field(candidate).and_then(StructuredValue::as_scalar_key).is_some());
+            .all(|v| v.get_field(candidate).is_some_and(StructuredValue::is_scalar_key));
         if left_has_all && right_has_all {
             return Some(candidate.clone());
         }
     }
 
     None
+}
+
+#[inline]
+fn mix_hash(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27)
+}
+
+fn hash_bytes_fnv(bytes: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Structural hash guaranteed to match whenever `values_deep_equal(a, b, options)` is true.
+fn hash_structured_value(val: &StructuredValue, options: &StructuredDiffOptions) -> u64 {
+    match val {
+        StructuredValue::Null => 0x1001_0001_0001_0001,
+        StructuredValue::Bool(b) => 0x2002_0002_0002_0000 | (*b as u64),
+        StructuredValue::Integer(_) | StructuredValue::Float(_) => {
+            if options.float_tolerance.is_some() {
+                0x3003_0003_0003_0003
+            } else if let Some(f) = val.as_f64() {
+                let canon = if f == 0.0 { 0.0f64 } else { f };
+                mix_hash(0x3003_0003_0003_0000, canon.to_bits())
+            } else {
+                0x3003_0003_0003_FFFF
+            }
+        }
+        StructuredValue::String(s) => {
+            if options.ignore_case_strings {
+                let mut h = 0x4004_0004_0004_0004u64;
+                for ch in s.chars().flat_map(char::to_lowercase) {
+                    h = mix_hash(h, ch as u64);
+                }
+                h
+            } else {
+                mix_hash(0x4004_0004_0004_0000, hash_bytes_fnv(s.as_bytes()))
+            }
+        }
+        StructuredValue::Array(items) => {
+            let mut h = mix_hash(0x5005_0005_0005_0005, items.len() as u64);
+            for item in items {
+                h = mix_hash(h, hash_structured_value(item, options));
+            }
+            h
+        }
+        StructuredValue::Object(entries) => {
+            if options.ignore_key_order {
+                let mut acc_xor = 0u64;
+                let mut acc_sum = 0u64;
+                for (k, v) in entries {
+                    let kh = hash_bytes_fnv(k.as_bytes());
+                    let vh = hash_structured_value(v, options);
+                    let pair = mix_hash(kh, vh);
+                    acc_xor ^= pair;
+                    acc_sum = acc_sum.wrapping_add(pair);
+                }
+                mix_hash(
+                    mix_hash(0x6006_0006_0006_0006, entries.len() as u64),
+                    acc_xor ^ acc_sum.rotate_left(19),
+                )
+            } else {
+                let mut h = mix_hash(0x6006_0006_0006_0000, entries.len() as u64);
+                for (k, v) in entries {
+                    h = mix_hash(h, hash_bytes_fnv(k.as_bytes()));
+                    h = mix_hash(h, hash_structured_value(v, options));
+                }
+                h
+            }
+        }
+    }
 }
 
 fn align_array_lcs(
@@ -1241,14 +1383,27 @@ fn align_array_lcs(
 ) -> Vec<(Option<usize>, Option<usize>)> {
     let m = left.len();
     let n = right.len();
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
+    let left_hashes: Vec<u64> = left
+        .iter()
+        .map(|v| hash_structured_value(v, options))
+        .collect();
+    let right_hashes: Vec<u64> = right
+        .iter()
+        .map(|v| hash_structured_value(v, options))
+        .collect();
+
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
 
     for i in (0..m).rev() {
+        let lh = left_hashes[i];
+        let row_off = i * cols;
+        let next_off = (i + 1) * cols;
         for j in (0..n).rev() {
-            if values_deep_equal(&left[i], &right[j], options) {
-                dp[i][j] = dp[i + 1][j + 1] + 1;
+            if lh == right_hashes[j] && values_deep_equal(&left[i], &right[j], options) {
+                dp[row_off + j] = dp[next_off + j + 1] + 1;
             } else {
-                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+                dp[row_off + j] = dp[next_off + j].max(dp[row_off + j + 1]);
             }
         }
     }
@@ -1256,11 +1411,11 @@ fn align_array_lcs(
     let mut anchors = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < m && j < n {
-        if values_deep_equal(&left[i], &right[j], options) {
+        if left_hashes[i] == right_hashes[j] && values_deep_equal(&left[i], &right[j], options) {
             anchors.push((i, j));
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
             i += 1;
         } else {
             j += 1;
@@ -1315,6 +1470,12 @@ fn values_deep_equal(
                 l.iter()
                     .zip(r.iter())
                     .all(|((lk, lv), (rk, rv))| lk == rk && values_deep_equal(lv, rv, options))
+            } else if l.len() <= 8 {
+                l.iter().all(|(lk, lv)| {
+                    r.iter()
+                        .find(|(rk, _)| rk == lk)
+                        .is_some_and(|(_, rv)| values_deep_equal(lv, rv, options))
+                })
             } else {
                 let rmap: HashMap<&str, &StructuredValue> =
                     r.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -1374,23 +1535,59 @@ fn scalars_equal(
     }
 }
 
+/// O(K log K) Patience-sorting LIS computation of LCS length for shared object key sequences.
 fn str_slice_lcs_len(a: &[&str], b: &[&str]) -> usize {
-    let m = a.len();
-    let n = b.len();
-    let mut prev = vec![0usize; n + 1];
-    let mut curr = vec![0usize; n + 1];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            curr[j] = if a[i] == b[j] {
-                prev[j + 1] + 1
-            } else {
-                prev[j].max(curr[j + 1])
-            };
-        }
-        std::mem::swap(&mut prev, &mut curr);
-        curr.fill(0);
+    if a.is_empty() || b.is_empty() {
+        return 0;
     }
-    prev[0]
+
+    let mut pos_in_b: HashMap<&str, usize> = HashMap::with_capacity(b.len());
+    let mut has_dups = false;
+    for (idx, &k) in b.iter().enumerate() {
+        if pos_in_b.insert(k, idx).is_some() {
+            has_dups = true;
+            break;
+        }
+    }
+
+    let mut tails: Vec<usize> = Vec::with_capacity(a.len().min(b.len()));
+    if !has_dups {
+        for &k in a {
+            if let Some(&pos) = pos_in_b.get(k) {
+                let idx = tails.partition_point(|&x| x < pos);
+                if idx == tails.len() {
+                    tails.push(pos);
+                } else {
+                    tails[idx] = pos;
+                }
+            }
+        }
+        return tails.len();
+    }
+
+    // Fallback when input object contains duplicate keys: Hunt-Szymanski descending position LIS.
+    let mut positions: HashMap<&str, Vec<usize>> = HashMap::with_capacity(b.len());
+    for (idx, &k) in b.iter().enumerate().rev() {
+        positions.entry(k).or_default().push(idx);
+    }
+    let mut ops = 0usize;
+    for &k in a {
+        if let Some(pos_list) = positions.get(k) {
+            for &pos in pos_list {
+                let idx = tails.partition_point(|&x| x < pos);
+                if idx == tails.len() {
+                    tails.push(pos);
+                } else {
+                    tails[idx] = pos;
+                }
+                ops += 1;
+                if ops >= 2_000_000 {
+                    return tails.len();
+                }
+            }
+        }
+    }
+    tails.len()
 }
 
 fn join_dotted_path(parent: &str, key: &str) -> String {
@@ -1716,5 +1913,102 @@ host = "127.0.0.1"
         assert!(parse_structured("{bad json", StructuredFormat::Json).is_err());
         assert!(parse_structured("<unclosed>", StructuredFormat::Xml).is_err());
         assert!(parse_structured("= invalid toml", StructuredFormat::Toml).is_err());
+    }
+
+    #[test]
+    fn key_order_lis_handles_20k_reordered_keys_in_o_k_log_k() {
+        use std::time::Instant;
+
+        // 20,000 keys reversed -> exact LIS length = 1, ignored_key_order_diffs = 19,999.
+        let n = 20_000usize;
+        let left_entries: Vec<(String, StructuredValue)> = (0..n)
+            .map(|i| (format!("k_{i:05}"), StructuredValue::Integer(i as i64)))
+            .collect();
+        let right_entries: Vec<(String, StructuredValue)> = (0..n)
+            .rev()
+            .map(|i| (format!("k_{i:05}"), StructuredValue::Integer(i as i64)))
+            .collect();
+
+        let left = StructuredValue::Object(left_entries);
+        let right = StructuredValue::Object(right_entries);
+
+        let t0 = Instant::now();
+        let res = compare_structured_values_owned(
+            left,
+            right,
+            StructuredFormat::Json,
+            &StructuredDiffOptions::default(),
+        )
+        .unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(res.root.status, StructuredNodeStatus::Equal);
+        assert!(res.root.key_order_changed);
+        assert_eq!(res.stats.ignored_key_order_diffs, n - 1);
+        assert!(
+            elapsed.as_secs() < 5,
+            "20k reordered keys should complete quickly with O(K log K) LIS, took {elapsed:?}"
+        );
+
+        // Verify str_slice_lcs_len exactness on rotated sequence and duplicate keys.
+        let rot_a = ["a", "b", "c", "d", "e", "f"];
+        let rot_b = ["d", "e", "f", "a", "b", "c"];
+        assert_eq!(str_slice_lcs_len(&rot_a, &rot_b), 3);
+
+        let dup_a = ["a", "b", "a", "c", "b"];
+        let dup_b = ["b", "a", "b", "a", "c"];
+        // LCS is ["a", "b", "a", "c"] -> length 4.
+        assert_eq!(str_slice_lcs_len(&dup_a, &dup_b), 4);
+
+        // Verify single-pass XML escaping & zero-alloc is_scalar_key().
+        assert!(StructuredValue::String("x".into()).is_scalar_key());
+        assert!(StructuredValue::Integer(1).is_scalar_key());
+        assert!(!StructuredValue::Null.is_scalar_key());
+        assert!(!StructuredValue::Array(vec![]).is_scalar_key());
+
+        let xml_val = StructuredValue::Object(vec![(
+            "root".into(),
+            StructuredValue::Object(vec![
+                ("@attr".into(), StructuredValue::String("a\"b'c&<d>".into())),
+                ("#text".into(), StructuredValue::String("1 < 2 & 3 > 0".into())),
+            ]),
+        )]);
+        let xml_out = format_pretty(&xml_val, StructuredFormat::Xml).unwrap();
+        assert!(xml_out.contains("attr=\"a&quot;b&apos;c&amp;&lt;d&gt;\""));
+        assert!(xml_out.contains("1 &lt; 2 &amp; 3 &gt; 0"));
+    }
+
+    #[test]
+    fn array_lcs_prehashed_nested_objects_and_float_tolerance() {
+        let left = r#"[
+            {"meta": {"a": 1, "b": 2}, "val": 10.0},
+            {"meta": {"a": 3, "b": 4}, "val": 20.0},
+            {"meta": {"a": 5, "b": 6}, "val": 30.0}
+        ]"#;
+        let right = r#"[
+            {"meta": {"b": 2, "a": 1}, "val": 10.0005},
+            {"meta": {"a": 99, "b": 99}, "val": 99.0},
+            {"meta": {"b": 4, "a": 3}, "val": 20.0002},
+            {"meta": {"b": 6, "a": 5}, "val": 30.0}
+        ]"#;
+        let opts = StructuredDiffOptions {
+            float_tolerance: Some(0.001),
+            ..Default::default()
+        };
+        let res = compare_structured_str(left, right, StructuredFormat::Json, &opts).unwrap();
+        let added = res
+            .root
+            .children
+            .iter()
+            .filter(|c| c.status == StructuredNodeStatus::Added)
+            .count();
+        let equal = res
+            .root
+            .children
+            .iter()
+            .filter(|c| c.status == StructuredNodeStatus::Equal)
+            .count();
+        assert_eq!(added, 1);
+        assert_eq!(equal, 3);
     }
 }

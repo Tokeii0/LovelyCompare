@@ -10,8 +10,7 @@
 //! All decoding is strictly bounds-checked: malformed or truncated bytecode emits
 //! `.word 0xXXXX # truncated` (or diagnostic comments) and **never panics**.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use lc_core::DiffKind;
 use serde::{Deserialize, Serialize};
@@ -110,6 +109,163 @@ impl DexTables {
         match self.methods.get(idx) {
             Some(m) => m.to_smali(),
             None => format!("method@{idx}"),
+        }
+    }
+}
+
+/// Zero-allocation symbol resolver trait abstracting over public [`DexTables`] and compact
+/// internal `IndexedDexTables` for both direct `fmt::Write` Smali disassembly and zero-alloc
+/// symbolic bytecode BLAKE3 hashing.
+pub(crate) trait DexSymbolResolver {
+    fn write_string(&self, out: &mut String, idx: usize);
+    fn write_type(&self, out: &mut String, idx: usize);
+    fn write_proto(&self, out: &mut String, idx: usize);
+    fn write_field(&self, out: &mut String, idx: usize);
+    fn write_method(&self, out: &mut String, idx: usize);
+
+    fn hash_string(&self, hasher: &mut blake3::Hasher, idx: usize);
+    fn hash_type(&self, hasher: &mut blake3::Hasher, idx: usize);
+    fn hash_proto(&self, hasher: &mut blake3::Hasher, idx: usize);
+    fn hash_field(&self, hasher: &mut blake3::Hasher, idx: usize);
+    fn hash_method(&self, hasher: &mut blake3::Hasher, idx: usize);
+}
+
+impl DexSymbolResolver for DexTables {
+    fn write_string(&self, out: &mut String, idx: usize) {
+        match self.strings.get(idx) {
+            Some(s) => {
+                out.push('"');
+                escape_smali_string_into(s, out);
+                out.push('"');
+            }
+            None => {
+                let _ = write!(out, "string@{idx} # out-of-bounds");
+            }
+        }
+    }
+
+    fn write_type(&self, out: &mut String, idx: usize) {
+        match self.types.get(idx) {
+            Some(t) if !t.is_empty() => out.push_str(t),
+            _ => {
+                let _ = write!(out, "type@{idx}");
+            }
+        }
+    }
+
+    fn write_proto(&self, out: &mut String, idx: usize) {
+        match self.protos.get(idx) {
+            Some(p) if !p.is_empty() => out.push_str(p),
+            _ => {
+                let _ = write!(out, "proto@{idx}");
+            }
+        }
+    }
+
+    fn write_field(&self, out: &mut String, idx: usize) {
+        match self.fields.get(idx) {
+            Some(f) => {
+                out.push_str(&f.class_descriptor);
+                out.push_str("->");
+                out.push_str(&f.name);
+                out.push(':');
+                out.push_str(&f.type_descriptor);
+            }
+            None => {
+                let _ = write!(out, "field@{idx}");
+            }
+        }
+    }
+
+    fn write_method(&self, out: &mut String, idx: usize) {
+        match self.methods.get(idx) {
+            Some(m) => {
+                out.push_str(&m.class_descriptor);
+                out.push_str("->");
+                out.push_str(&m.name);
+                out.push_str(&m.proto_descriptor);
+            }
+            None => {
+                let _ = write!(out, "method@{idx}");
+            }
+        }
+    }
+
+    fn hash_string(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.strings.get(idx) {
+            Some(s) => {
+                hasher.update(&[0x11]);
+                hasher.update(s.as_bytes());
+                hasher.update(&[0x00]);
+            }
+            None => {
+                hasher.update(&[0x21]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+
+    fn hash_type(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.types.get(idx) {
+            Some(t) if !t.is_empty() => {
+                hasher.update(&[0x12]);
+                hasher.update(t.as_bytes());
+                hasher.update(&[0x00]);
+            }
+            _ => {
+                hasher.update(&[0x22]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+
+    fn hash_proto(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.protos.get(idx) {
+            Some(p) if !p.is_empty() => {
+                hasher.update(&[0x15]);
+                hasher.update(p.as_bytes());
+                hasher.update(&[0x00]);
+            }
+            _ => {
+                hasher.update(&[0x25]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+
+    fn hash_field(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.fields.get(idx) {
+            Some(f) => {
+                hasher.update(&[0x13]);
+                hasher.update(f.class_descriptor.as_bytes());
+                hasher.update(&[0x00]);
+                hasher.update(f.name.as_bytes());
+                hasher.update(&[0x00]);
+                hasher.update(f.type_descriptor.as_bytes());
+                hasher.update(&[0x00]);
+            }
+            None => {
+                hasher.update(&[0x23]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+
+    fn hash_method(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.methods.get(idx) {
+            Some(m) => {
+                hasher.update(&[0x14]);
+                hasher.update(m.class_descriptor.as_bytes());
+                hasher.update(&[0x00]);
+                hasher.update(m.name.as_bytes());
+                hasher.update(&[0x00]);
+                hasher.update(m.proto_descriptor.as_bytes());
+                hasher.update(&[0x00]);
+            }
+            None => {
+                hasher.update(&[0x24]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
         }
     }
 }
@@ -502,6 +658,12 @@ pub fn format_access_flags(access_flags: u32) -> String {
 /// Escape a UTF-8 string into Smali double-quoted literal contents.
 pub fn escape_smali_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    escape_smali_string_into(s, &mut out);
+    out
+}
+
+/// Append Smali-escaped string contents directly into `out` with zero extra allocation.
+pub(crate) fn escape_smali_string_into(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -515,7 +677,6 @@ pub fn escape_smali_string(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -530,11 +691,6 @@ enum LabelKind {
 }
 
 impl LabelKind {
-    fn format_label(self, pc: usize) -> String {
-        let prefix = self.prefix();
-        format!(":{prefix}_{pc:04x}")
-    }
-
     const fn prefix(self) -> &'static str {
         match self {
             Self::Goto => "goto",
@@ -551,6 +707,15 @@ impl LabelKind {
 /// Disassemble a complete Dalvik method (`code_item`) into authentic Smali syntax wrapped in
 /// `.method ...` / `.end method`.
 pub fn disassemble_method(input: &SmaliMethodInput<'_>, tables: &DexTables) -> String {
+    disassemble_method_with(input, tables)
+}
+
+/// Internal generic Smali disassembler operating on any [`DexSymbolResolver`] (zero intermediate
+/// `DexTables` construction for lazy method disassembly).
+pub(crate) fn disassemble_method_with<R: DexSymbolResolver>(
+    input: &SmaliMethodInput<'_>,
+    tables: &R,
+) -> String {
     let mut out = String::with_capacity(input.insns.len().saturating_mul(24).saturating_add(96));
     let flags = format_access_flags(input.access_flags);
     if flags.is_empty() {
@@ -563,15 +728,14 @@ pub fn disassemble_method(input: &SmaliMethodInput<'_>, tables: &DexTables) -> S
         );
     }
     let _ = writeln!(out, "    .registers {}", input.registers_size);
-    let body = disassemble_insns(
-        input.insns,
-        input.registers_size,
-        input.ins_size,
-        input.outs_size,
-        tables,
-    );
-    if !body.is_empty() {
-        out.push_str(&body);
+    if !input.insns.is_empty() {
+        disassemble_insns_into(
+            &mut out,
+            input.insns,
+            input.registers_size,
+            input.ins_size,
+            tables,
+        );
     }
     out.push_str(".end method");
     out
@@ -592,17 +756,28 @@ pub fn disassemble_insns(
     if insns.is_empty() {
         return String::new();
     }
+    let mut out = String::with_capacity(insns.len().saturating_mul(20));
+    disassemble_insns_into(&mut out, insns, registers_size, ins_size, tables);
+    out
+}
 
+fn disassemble_insns_into<R: DexSymbolResolver>(
+    out: &mut String,
+    insns: &[u16],
+    registers_size: u16,
+    ins_size: u16,
+    tables: &R,
+) {
     let reg_ctx = RegFormatter::new(registers_size, ins_size);
 
-    // Pass 1: discover valid instruction PCs, branch targets, and switch/array payload origins.
-    let mut valid_pcs: BTreeSet<usize> = BTreeSet::new();
+    // Pass 1: discover valid instruction PCs via O(1) `Vec<bool>`, branch targets, and switch origins.
+    let mut valid_pcs = vec![false; insns.len()];
     let mut pending_targets: Vec<(i64, LabelKind)> = Vec::new();
-    let mut switch_origins: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut switch_origins: Vec<(usize, usize)> = Vec::new();
 
     let mut pc = 0usize;
     while pc < insns.len() {
-        valid_pcs.insert(pc);
+        valid_pcs[pc] = true;
         let u0 = insns[pc];
         let op = (u0 & 0x00FF) as u8;
 
@@ -612,7 +787,6 @@ pub fn disassemble_insns(
                 continue;
             }
             if matches!(u0, 0x0100 | 0x0200 | 0x0300) {
-                // Truncated payload header/body — step 1 unit safely.
                 pc += 1;
                 continue;
             }
@@ -656,7 +830,10 @@ pub fn disassemble_insns(
                     && target >= 0
                     && (target as usize) < insns.len()
                 {
-                    switch_origins.entry(target as usize).or_insert(pc);
+                    let target_pc = target as usize;
+                    if !switch_origins.iter().any(|&(p, _)| p == target_pc) {
+                        switch_origins.push((target_pc, pc));
+                    }
                 }
             }
             _ => {}
@@ -666,8 +843,8 @@ pub fn disassemble_insns(
     }
 
     // Pass 1b: collect branch labels referenced from packed-switch and sparse-switch payloads.
-    for (&payload_pc, &switch_pc) in &switch_origins {
-        if !valid_pcs.contains(&payload_pc) {
+    for &(payload_pc, switch_pc) in &switch_origins {
+        if !is_valid_pc(&valid_pcs, payload_pc) {
             continue;
         }
         if valid_payload_units(insns, payload_pc).is_some() {
@@ -697,24 +874,29 @@ pub fn disassemble_insns(
         }
     }
 
-    let mut labels_at_pc: BTreeMap<usize, BTreeSet<LabelKind>> = BTreeMap::new();
+    let mut labels: Vec<(usize, LabelKind)> = Vec::with_capacity(pending_targets.len());
     for (target, kind) in pending_targets {
         if target >= 0 {
             let t = target as usize;
-            if valid_pcs.contains(&t) {
-                labels_at_pc.entry(t).or_default().insert(kind);
+            if is_valid_pc(&valid_pcs, t) {
+                labels.push((t, kind));
             }
         }
     }
+    labels.sort_unstable();
+    labels.dedup();
+    let mut label_idx = 0usize;
 
-    // Pass 2: emit instructions, labels, and payloads.
-    let mut out = String::with_capacity(insns.len().saturating_mul(20));
+    // Pass 2: emit instructions, labels, and payloads directly via `fmt::Write` (zero per-operand Strings).
     pc = 0;
     while pc < insns.len() {
-        if let Some(lbls) = labels_at_pc.get(&pc) {
-            for &kind in lbls {
-                let _ = writeln!(out, "    {}", kind.format_label(pc));
-            }
+        while label_idx < labels.len() && labels[label_idx].0 < pc {
+            label_idx += 1;
+        }
+        while label_idx < labels.len() && labels[label_idx].0 == pc {
+            let kind = labels[label_idx].1;
+            let _ = writeln!(out, "    :{}_{pc:04x}", kind.prefix());
+            label_idx += 1;
         }
 
         let u0 = insns[pc];
@@ -723,14 +905,11 @@ pub fn disassemble_insns(
         // Pseudo-instruction payloads (`0x0100`, `0x0200`, `0x0300`).
         if op == 0x00 && matches!(u0, 0x0100 | 0x0200 | 0x0300) {
             if let Some(payload_len) = valid_payload_units(insns, pc) {
-                emit_payload(
-                    &mut out,
-                    insns,
-                    pc,
-                    payload_len,
-                    switch_origins.get(&pc).copied(),
-                    &valid_pcs,
-                );
+                let switch_origin = switch_origins
+                    .iter()
+                    .find(|&&(p, _)| p == pc)
+                    .map(|&(_, orig)| orig);
+                emit_payload(out, insns, pc, payload_len, switch_origin, &valid_pcs);
                 pc = pc.saturating_add(payload_len);
             } else {
                 let _ = writeln!(out, "    .word 0x{u0:04x} # truncated");
@@ -754,7 +933,7 @@ pub fn disassemble_insns(
         }
 
         emit_instruction(
-            &mut out,
+            out,
             pc,
             spec,
             &insns[pc..pc + width],
@@ -764,8 +943,286 @@ pub fn disassemble_insns(
         );
         pc += width;
     }
+}
 
-    out
+#[inline]
+fn is_valid_pc(valid_pcs: &[bool], pc: usize) -> bool {
+    valid_pcs.get(pc).copied().unwrap_or(false)
+}
+
+/// Single-pass zero-allocation analyzer over raw `code_item.insns` bytes computing BOTH:
+/// 1. `opcode_hash` (BLAKE3 hex digest of canonical Dalvik opcode stream, matching `extract_dalvik_opcodes`),
+/// 2. `symbolic_hash` (32-byte BLAKE3 digest over opcodes, registers, literals, payloads, and
+///    resolved string/type/field/method/proto bytes from `tables`, completely immune to DEX
+///    constant-pool index renumbering across builds with ZERO Smali heap allocations).
+pub(crate) fn hash_insns_opcodes_and_symbolic<R: DexSymbolResolver>(
+    raw_insns: &[u8],
+    little_endian: bool,
+    registers_size: u16,
+    ins_size: u16,
+    tables: &R,
+) -> (String, [u8; 32]) {
+    let unit_count = raw_insns.len() / 2;
+    let mut op_hasher = blake3::Hasher::new();
+    let mut op_buf = [0u8; 64];
+    let mut op_buf_len = 0usize;
+    let mut op_diverged = false;
+
+    let mut sym_hasher = blake3::Hasher::new();
+    sym_hasher.update(&registers_size.to_le_bytes());
+    sym_hasher.update(&ins_size.to_le_bytes());
+    sym_hasher.update(&(unit_count as u32).to_le_bytes());
+
+    let mut pc = 0usize;
+    while pc < unit_count {
+        let u0 = read_unit_raw(raw_insns, pc, little_endian);
+        let op = (u0 & 0x00FF) as u8;
+
+        if op == 0x00 && matches!(u0, 0x0100 | 0x0200 | 0x0300) {
+            if let Some(plen) = valid_payload_units_raw(raw_insns, unit_count, pc, little_endian) {
+                sym_hasher.update(&[0xF1]);
+                if little_endian {
+                    sym_hasher.update(&raw_insns[pc * 2..(pc + plen) * 2]);
+                } else {
+                    for k in 0..plen {
+                        let u = read_unit_raw(raw_insns, pc + k, false);
+                        sym_hasher.update(&u.to_le_bytes());
+                    }
+                }
+                pc = pc.saturating_add(plen);
+                continue;
+            } else {
+                // Truncated payload header/body — mark opcode stream for exact fallback pass.
+                op_diverged = true;
+                sym_hasher.update(&[0xF2]);
+                sym_hasher.update(&u0.to_le_bytes());
+                pc += 1;
+                continue;
+            }
+        }
+
+        let spec = opcode_spec(op);
+        if spec.format == InsnFormat::Unused {
+            op_buf[op_buf_len] = op;
+            op_buf_len += 1;
+            if op_buf_len == op_buf.len() {
+                op_hasher.update(&op_buf);
+                op_buf_len = 0;
+            }
+            sym_hasher.update(&[0xF3]);
+            sym_hasher.update(&u0.to_le_bytes());
+            pc += 1;
+            continue;
+        }
+
+        let width = spec.width_units();
+        if pc.saturating_add(width) > unit_count {
+            op_diverged = true;
+            sym_hasher.update(&[0xF4]);
+            sym_hasher.update(&u0.to_le_bytes());
+            pc += 1;
+            continue;
+        }
+
+        op_buf[op_buf_len] = op;
+        op_buf_len += 1;
+        if op_buf_len == op_buf.len() {
+            op_hasher.update(&op_buf);
+            op_buf_len = 0;
+        }
+
+        sym_hasher.update(&[0x01]);
+        match spec.format {
+            InsnFormat::F21c | InsnFormat::F22c => {
+                sym_hasher.update(&u0.to_le_bytes());
+                let idx = usize::from(read_unit_raw(raw_insns, pc + 1, little_endian));
+                hash_ref(&mut sym_hasher, spec.ref_kind, idx, tables);
+            }
+            InsnFormat::F31c => {
+                sym_hasher.update(&u0.to_le_bytes());
+                let lo = usize::from(read_unit_raw(raw_insns, pc + 1, little_endian));
+                let hi = usize::from(read_unit_raw(raw_insns, pc + 2, little_endian));
+                hash_ref(&mut sym_hasher, spec.ref_kind, lo | (hi << 16), tables);
+            }
+            InsnFormat::F35c | InsnFormat::F3rc => {
+                let u2 = read_unit_raw(raw_insns, pc + 2, little_endian);
+                sym_hasher.update(&u0.to_le_bytes());
+                sym_hasher.update(&u2.to_le_bytes());
+                let idx = usize::from(read_unit_raw(raw_insns, pc + 1, little_endian));
+                hash_ref(&mut sym_hasher, spec.ref_kind, idx, tables);
+            }
+            InsnFormat::F45cc | InsnFormat::F4rcc => {
+                let u2 = read_unit_raw(raw_insns, pc + 2, little_endian);
+                sym_hasher.update(&u0.to_le_bytes());
+                sym_hasher.update(&u2.to_le_bytes());
+                let method_idx = usize::from(read_unit_raw(raw_insns, pc + 1, little_endian));
+                let proto_idx = usize::from(read_unit_raw(raw_insns, pc + 3, little_endian));
+                tables.hash_method(&mut sym_hasher, method_idx);
+                tables.hash_proto(&mut sym_hasher, proto_idx);
+            }
+            _ => {
+                // Non-reference instruction formats carry only opcode, registers, literals, and
+                // relative offsets — zero constant-pool indices to resolve.
+                if little_endian {
+                    sym_hasher.update(&raw_insns[pc * 2..(pc + width) * 2]);
+                } else {
+                    for k in 0..width {
+                        let u = read_unit_raw(raw_insns, pc + k, false);
+                        sym_hasher.update(&u.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        pc += width;
+    }
+
+    let opcode_hash = if !op_diverged {
+        if op_buf_len > 0 {
+            op_hasher.update(&op_buf[..op_buf_len]);
+        }
+        op_hasher.finalize().to_hex().to_string()
+    } else {
+        hash_dalvik_opcodes_exact(raw_insns, little_endian)
+    };
+
+    let symbolic_hash = *sym_hasher.finalize().as_bytes();
+    (opcode_hash, symbolic_hash)
+}
+
+#[inline]
+fn read_unit_raw(raw_insns: &[u8], pc: usize, little_endian: bool) -> u16 {
+    let off = pc * 2;
+    let b0 = raw_insns[off];
+    let b1 = raw_insns[off + 1];
+    if little_endian {
+        u16::from_le_bytes([b0, b1])
+    } else {
+        u16::from_be_bytes([b0, b1])
+    }
+}
+
+fn valid_payload_units_raw(
+    raw_insns: &[u8],
+    unit_count: usize,
+    pc: usize,
+    little_endian: bool,
+) -> Option<usize> {
+    if pc >= unit_count {
+        return None;
+    }
+    let ident = read_unit_raw(raw_insns, pc, little_endian);
+    let total = match ident {
+        0x0100 => {
+            if pc.checked_add(4)? > unit_count {
+                return None;
+            }
+            let size = usize::from(read_unit_raw(raw_insns, pc + 1, little_endian));
+            4usize.checked_add(size.checked_mul(2)?)?
+        }
+        0x0200 => {
+            if pc.checked_add(2)? > unit_count {
+                return None;
+            }
+            let size = usize::from(read_unit_raw(raw_insns, pc + 1, little_endian));
+            2usize.checked_add(size.checked_mul(4)?)?
+        }
+        0x0300 => {
+            if pc.checked_add(4)? > unit_count {
+                return None;
+            }
+            let elem_width = usize::from(read_unit_raw(raw_insns, pc + 1, little_endian));
+            let lo = usize::from(read_unit_raw(raw_insns, pc + 2, little_endian));
+            let hi = usize::from(read_unit_raw(raw_insns, pc + 3, little_endian));
+            let count = lo | (hi << 16);
+            let data_bytes = elem_width.checked_mul(count)?;
+            let data_units = data_bytes.checked_add(1)? / 2;
+            4usize.checked_add(data_units)?
+        }
+        _ => return None,
+    };
+
+    if pc.checked_add(total)? <= unit_count {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+fn hash_dalvik_opcodes_exact(raw_insns: &[u8], little_endian: bool) -> String {
+    let unit_count = raw_insns.len() / 2;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+    let mut idx = 0usize;
+
+    while idx < unit_count {
+        let unit = read_unit_raw(raw_insns, idx, little_endian);
+        let op = (unit & 0x00FF) as u8;
+        if op == 0x00 {
+            match unit {
+                0x0100 if idx + 1 < unit_count => {
+                    let size = usize::from(read_unit_raw(raw_insns, idx + 1, little_endian));
+                    idx = idx.saturating_add(4usize.saturating_add(size.saturating_mul(2)).max(1));
+                    continue;
+                }
+                0x0200 if idx + 1 < unit_count => {
+                    let size = usize::from(read_unit_raw(raw_insns, idx + 1, little_endian));
+                    idx = idx.saturating_add(2usize.saturating_add(size.saturating_mul(4)).max(1));
+                    continue;
+                }
+                0x0300 if idx + 3 < unit_count => {
+                    let elem_width = usize::from(read_unit_raw(raw_insns, idx + 1, little_endian));
+                    let count = usize::from(read_unit_raw(raw_insns, idx + 2, little_endian))
+                        | (usize::from(read_unit_raw(raw_insns, idx + 3, little_endian)) << 16);
+                    let payload_units = elem_width.saturating_mul(count).saturating_add(1) / 2;
+                    idx = idx.saturating_add(4usize.saturating_add(payload_units).max(1));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        buf[buf_len] = op;
+        buf_len += 1;
+        if buf_len == buf.len() {
+            hasher.update(&buf);
+            buf_len = 0;
+        }
+        let step = instruction_width_units(op);
+        idx = idx.saturating_add(step);
+    }
+    if buf_len > 0 {
+        hasher.update(&buf[..buf_len]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+#[inline]
+fn hash_ref<R: DexSymbolResolver>(
+    hasher: &mut blake3::Hasher,
+    kind: RefKind,
+    idx: usize,
+    tables: &R,
+) {
+    match kind {
+        RefKind::String => tables.hash_string(hasher, idx),
+        RefKind::Type => tables.hash_type(hasher, idx),
+        RefKind::Field => tables.hash_field(hasher, idx),
+        RefKind::Method => tables.hash_method(hasher, idx),
+        RefKind::Proto => tables.hash_proto(hasher, idx),
+        RefKind::CallSite => {
+            hasher.update(&[0x31]);
+            hasher.update(&(idx as u64).to_le_bytes());
+        }
+        RefKind::MethodHandle => {
+            hasher.update(&[0x32]);
+            hasher.update(&(idx as u64).to_le_bytes());
+        }
+        _ => {
+            hasher.update(&[0x33]);
+            hasher.update(&(idx as u64).to_le_bytes());
+        }
+    }
 }
 
 /// Check if a pseudo-instruction payload at `pc` (`0x0100`, `0x0200`, `0x0300`) fits completely
@@ -816,23 +1273,25 @@ fn emit_payload(
     pc: usize,
     payload_len: usize,
     switch_origin: Option<usize>,
-    valid_pcs: &BTreeSet<usize>,
+    valid_pcs: &[bool],
 ) {
     match insns[pc] {
         0x0100 => {
             let size = usize::from(insns[pc + 1]);
             let first_key = read_i32_units(insns[pc + 2], insns[pc + 3]);
-            let _ = writeln!(out, "    .packed-switch {}", format_signed_i32(first_key));
+            let _ = writeln!(out, "    .packed-switch {}", HexI32(first_key));
             for k in 0..size {
                 let base = pc + 4 + k * 2;
                 let rel = read_i32_units(insns[base], insns[base + 1]);
-                let lbl = format_switch_case_target(
+                out.push_str("        ");
+                write_switch_case_target(
+                    out,
                     switch_origin,
                     rel,
                     LabelKind::PackedSwitchCase,
                     valid_pcs,
                 );
-                let _ = writeln!(out, "        {lbl}");
+                out.push('\n');
             }
             let _ = writeln!(out, "    .end packed-switch");
         }
@@ -845,13 +1304,15 @@ fn emit_payload(
                 let t_base = targets_base + k * 2;
                 let key = read_i32_units(insns[k_base], insns[k_base + 1]);
                 let rel = read_i32_units(insns[t_base], insns[t_base + 1]);
-                let lbl = format_switch_case_target(
+                let _ = write!(out, "        {} -> ", HexI32(key));
+                write_switch_case_target(
+                    out,
                     switch_origin,
                     rel,
                     LabelKind::SparseSwitchCase,
                     valid_pcs,
                 );
-                let _ = writeln!(out, "        {} -> {lbl}", format_signed_i32(key));
+                out.push('\n');
             }
             let _ = writeln!(out, "    .end sparse-switch");
         }
@@ -892,11 +1353,11 @@ fn emit_payload(
                             let _ = writeln!(out, "        0x{v:016x}L");
                         }
                         _ => {
-                            let mut hex = String::with_capacity(chunk.len() * 2);
+                            out.push_str("        0x");
                             for b in chunk {
-                                let _ = write!(hex, "{b:02x}");
+                                let _ = write!(out, "{b:02x}");
                             }
-                            let _ = writeln!(out, "        0x{hex}");
+                            out.push('\n');
                         }
                     }
                 }
@@ -918,34 +1379,37 @@ fn emit_payload(
     }
 }
 
-fn format_switch_case_target(
+fn write_switch_case_target(
+    out: &mut String,
     switch_origin: Option<usize>,
     rel: i32,
     kind: LabelKind,
-    valid_pcs: &BTreeSet<usize>,
-) -> String {
+    valid_pcs: &[bool],
+) {
     match switch_origin {
-        Some(origin) => format_branch_target(origin as i64 + i64::from(rel), kind, valid_pcs),
-        None => format!(":{}_rel # {:+}", kind.prefix(), rel),
+        Some(origin) => write_branch_target(out, origin as i64 + i64::from(rel), kind, valid_pcs),
+        None => {
+            let _ = write!(out, ":{}_rel # {:+}", kind.prefix(), rel);
+        }
     }
 }
 
-fn format_branch_target(target: i64, kind: LabelKind, valid_pcs: &BTreeSet<usize>) -> String {
-    if target >= 0 && valid_pcs.contains(&(target as usize)) {
-        kind.format_label(target as usize)
+fn write_branch_target(out: &mut String, target: i64, kind: LabelKind, valid_pcs: &[bool]) {
+    if target >= 0 && is_valid_pc(valid_pcs, target as usize) {
+        let _ = write!(out, ":{}_{:04x}", kind.prefix(), target as usize);
     } else {
-        format!(":{}_invalid # target {target}", kind.prefix())
+        let _ = write!(out, ":{}_invalid # target {target}", kind.prefix());
     }
 }
 
-fn emit_instruction(
+fn emit_instruction<R: DexSymbolResolver>(
     out: &mut String,
     pc: usize,
     spec: OpcodeSpec,
     units: &[u16],
     regs: &RegFormatter,
-    tables: &DexTables,
-    valid_pcs: &BTreeSet<usize>,
+    tables: &R,
+    valid_pcs: &[bool],
 ) {
     let u0 = units[0];
     let mn = spec.mnemonic;
@@ -957,37 +1421,40 @@ fn emit_instruction(
         InsnFormat::F12x => {
             let a = u32::from((u0 >> 8) & 0x0F);
             let b = u32::from((u0 >> 12) & 0x0F);
-            let _ = writeln!(out, "    {mn} {}, {}", regs.fmt(a), regs.fmt(b));
+            let _ = writeln!(out, "    {mn} {}, {}", regs.disp(a), regs.disp(b));
         }
         InsnFormat::F11n => {
             let a = u32::from((u0 >> 8) & 0x0F);
             let lit = i32::from((u0 as i16) >> 12);
-            let _ = writeln!(out, "    {mn} {}, {}", regs.fmt(a), format_signed_i32(lit));
+            let _ = writeln!(out, "    {mn} {}, {}", regs.disp(a), HexI32(lit));
         }
         InsnFormat::F11x => {
             let aa = u32::from((u0 >> 8) & 0xFF);
-            let _ = writeln!(out, "    {mn} {}", regs.fmt(aa));
+            let _ = writeln!(out, "    {mn} {}", regs.disp(aa));
         }
         InsnFormat::F10t => {
             let off = i64::from(((u0 >> 8) as u8) as i8);
-            let target = format_branch_target(pc as i64 + off, LabelKind::Goto, valid_pcs);
-            let _ = writeln!(out, "    {mn} {target}");
+            let _ = write!(out, "    {mn} ");
+            write_branch_target(out, pc as i64 + off, LabelKind::Goto, valid_pcs);
+            out.push('\n');
         }
         InsnFormat::F20t => {
             let off = i64::from(units[1] as i16);
-            let target = format_branch_target(pc as i64 + off, LabelKind::Goto, valid_pcs);
-            let _ = writeln!(out, "    {mn} {target}");
+            let _ = write!(out, "    {mn} ");
+            write_branch_target(out, pc as i64 + off, LabelKind::Goto, valid_pcs);
+            out.push('\n');
         }
         InsnFormat::F22x => {
             let aa = u32::from((u0 >> 8) & 0xFF);
             let bbbb = u32::from(units[1]);
-            let _ = writeln!(out, "    {mn} {}, {}", regs.fmt(aa), regs.fmt(bbbb));
+            let _ = writeln!(out, "    {mn} {}, {}", regs.disp(aa), regs.disp(bbbb));
         }
         InsnFormat::F21t => {
             let aa = u32::from((u0 >> 8) & 0xFF);
             let off = i64::from(units[1] as i16);
-            let target = format_branch_target(pc as i64 + off, LabelKind::Cond, valid_pcs);
-            let _ = writeln!(out, "    {mn} {}, {target}", regs.fmt(aa));
+            let _ = write!(out, "    {mn} {}, ", regs.disp(aa));
+            write_branch_target(out, pc as i64 + off, LabelKind::Cond, valid_pcs);
+            out.push('\n');
         }
         InsnFormat::F21s => {
             let aa = u32::from((u0 >> 8) & 0xFF);
@@ -996,15 +1463,15 @@ fn emit_instruction(
                 let _ = writeln!(
                     out,
                     "    {mn} {}, {}",
-                    regs.fmt(aa),
-                    format_signed_i64(i64::from(lit_i16))
+                    regs.disp(aa),
+                    HexI64(i64::from(lit_i16))
                 );
             } else {
                 let _ = writeln!(
                     out,
                     "    {mn} {}, {}",
-                    regs.fmt(aa),
-                    format_signed_i32(i32::from(lit_i16))
+                    regs.disp(aa),
+                    HexI32(i32::from(lit_i16))
                 );
             }
         }
@@ -1012,27 +1479,18 @@ fn emit_instruction(
             let aa = u32::from((u0 >> 8) & 0xFF);
             if spec.ref_kind == RefKind::WideLiteral {
                 let val = (u64::from(units[1]) << 48) as i64;
-                let _ = writeln!(
-                    out,
-                    "    {mn} {}, {}",
-                    regs.fmt(aa),
-                    format_signed_i64(val)
-                );
+                let _ = writeln!(out, "    {mn} {}, {}", regs.disp(aa), HexI64(val));
             } else {
                 let val = (u32::from(units[1]) << 16) as i32;
-                let _ = writeln!(
-                    out,
-                    "    {mn} {}, {}",
-                    regs.fmt(aa),
-                    format_signed_i32(val)
-                );
+                let _ = writeln!(out, "    {mn} {}, {}", regs.disp(aa), HexI32(val));
             }
         }
         InsnFormat::F21c => {
             let aa = u32::from((u0 >> 8) & 0xFF);
             let idx = usize::from(units[1]);
-            let operand = format_ref(spec.ref_kind, idx, tables);
-            let _ = writeln!(out, "    {mn} {}, {operand}", regs.fmt(aa));
+            let _ = write!(out, "    {mn} {}, ", regs.disp(aa));
+            write_ref(out, spec.ref_kind, idx, tables);
+            out.push('\n');
         }
         InsnFormat::F23x => {
             let aa = u32::from((u0 >> 8) & 0xFF);
@@ -1041,9 +1499,9 @@ fn emit_instruction(
             let _ = writeln!(
                 out,
                 "    {mn} {}, {}, {}",
-                regs.fmt(aa),
-                regs.fmt(bb),
-                regs.fmt(cc)
+                regs.disp(aa),
+                regs.disp(bb),
+                regs.disp(cc)
             );
         }
         InsnFormat::F22b => {
@@ -1053,17 +1511,18 @@ fn emit_instruction(
             let _ = writeln!(
                 out,
                 "    {mn} {}, {}, {}",
-                regs.fmt(aa),
-                regs.fmt(bb),
-                format_signed_i32(lit)
+                regs.disp(aa),
+                regs.disp(bb),
+                HexI32(lit)
             );
         }
         InsnFormat::F22t => {
             let a = u32::from((u0 >> 8) & 0x0F);
             let b = u32::from((u0 >> 12) & 0x0F);
             let off = i64::from(units[1] as i16);
-            let target = format_branch_target(pc as i64 + off, LabelKind::Cond, valid_pcs);
-            let _ = writeln!(out, "    {mn} {}, {}, {target}", regs.fmt(a), regs.fmt(b));
+            let _ = write!(out, "    {mn} {}, {}, ", regs.disp(a), regs.disp(b));
+            write_branch_target(out, pc as i64 + off, LabelKind::Cond, valid_pcs);
+            out.push('\n');
         }
         InsnFormat::F22s => {
             let a = u32::from((u0 >> 8) & 0x0F);
@@ -1072,27 +1531,29 @@ fn emit_instruction(
             let _ = writeln!(
                 out,
                 "    {mn} {}, {}, {}",
-                regs.fmt(a),
-                regs.fmt(b),
-                format_signed_i32(lit)
+                regs.disp(a),
+                regs.disp(b),
+                HexI32(lit)
             );
         }
         InsnFormat::F22c => {
             let a = u32::from((u0 >> 8) & 0x0F);
             let b = u32::from((u0 >> 12) & 0x0F);
             let idx = usize::from(units[1]);
-            let operand = format_ref(spec.ref_kind, idx, tables);
-            let _ = writeln!(out, "    {mn} {}, {}, {operand}", regs.fmt(a), regs.fmt(b));
+            let _ = write!(out, "    {mn} {}, {}, ", regs.disp(a), regs.disp(b));
+            write_ref(out, spec.ref_kind, idx, tables);
+            out.push('\n');
         }
         InsnFormat::F30t => {
             let off = i64::from(read_i32_units(units[1], units[2]));
-            let target = format_branch_target(pc as i64 + off, LabelKind::Goto, valid_pcs);
-            let _ = writeln!(out, "    {mn} {target}");
+            let _ = write!(out, "    {mn} ");
+            write_branch_target(out, pc as i64 + off, LabelKind::Goto, valid_pcs);
+            out.push('\n');
         }
         InsnFormat::F32x => {
             let aaaa = u32::from(units[1]);
             let bbbb = u32::from(units[2]);
-            let _ = writeln!(out, "    {mn} {}, {}", regs.fmt(aaaa), regs.fmt(bbbb));
+            let _ = writeln!(out, "    {mn} {}, {}", regs.disp(aaaa), regs.disp(bbbb));
         }
         InsnFormat::F31i => {
             let aa = u32::from((u0 >> 8) & 0xFF);
@@ -1101,16 +1562,11 @@ fn emit_instruction(
                 let _ = writeln!(
                     out,
                     "    {mn} {}, {}",
-                    regs.fmt(aa),
-                    format_signed_i64(i64::from(val))
+                    regs.disp(aa),
+                    HexI64(i64::from(val))
                 );
             } else {
-                let _ = writeln!(
-                    out,
-                    "    {mn} {}, {}",
-                    regs.fmt(aa),
-                    format_signed_i32(val)
-                );
+                let _ = writeln!(out, "    {mn} {}, {}", regs.disp(aa), HexI32(val));
             }
         }
         InsnFormat::F31t => {
@@ -1122,52 +1578,62 @@ fn emit_instruction(
                 RefKind::SparseSwitch => LabelKind::SparseSwitchData,
                 _ => LabelKind::Goto,
             };
-            let target = format_branch_target(pc as i64 + off, kind, valid_pcs);
-            let _ = writeln!(out, "    {mn} {}, {target}", regs.fmt(aa));
+            let _ = write!(out, "    {mn} {}, ", regs.disp(aa));
+            write_branch_target(out, pc as i64 + off, kind, valid_pcs);
+            out.push('\n');
         }
         InsnFormat::F31c => {
             let aa = u32::from((u0 >> 8) & 0xFF);
             let idx = (usize::from(units[1])) | (usize::from(units[2]) << 16);
-            let operand = format_ref(spec.ref_kind, idx, tables);
-            let _ = writeln!(out, "    {mn} {}, {operand}", regs.fmt(aa));
+            let _ = write!(out, "    {mn} {}, ", regs.disp(aa));
+            write_ref(out, spec.ref_kind, idx, tables);
+            out.push('\n');
         }
         InsnFormat::F35c => {
-            let (reg_list, extra_comment) = format_35c_regs(u0, units[2], regs);
+            let _ = write!(out, "    {mn} ");
+            let invalid_cnt = write_35c_regs(out, u0, units[2], regs);
+            out.push_str(", ");
             let idx = usize::from(units[1]);
-            let operand = format_ref(spec.ref_kind, idx, tables);
-            let _ = writeln!(out, "    {mn} {reg_list}, {operand}{extra_comment}");
+            write_ref(out, spec.ref_kind, idx, tables);
+            if let Some(raw_count) = invalid_cnt {
+                let _ = write!(out, " # invalid arg count {raw_count}");
+            }
+            out.push('\n');
         }
         InsnFormat::F3rc => {
             let count = usize::from((u0 >> 8) & 0xFF);
             let idx = usize::from(units[1]);
             let first = u32::from(units[2]);
-            let reg_range = format_3rc_regs(first, count, regs);
-            let operand = format_ref(spec.ref_kind, idx, tables);
-            let _ = writeln!(out, "    {mn} {reg_range}, {operand}");
+            let _ = write!(out, "    {mn} ");
+            write_3rc_regs(out, first, count, regs);
+            out.push_str(", ");
+            write_ref(out, spec.ref_kind, idx, tables);
+            out.push('\n');
         }
         InsnFormat::F45cc => {
-            let (reg_list, extra_comment) = format_35c_regs(u0, units[2], regs);
-            let method_idx = usize::from(units[1]);
-            let proto_idx = usize::from(units[3]);
-            let _ = writeln!(
-                out,
-                "    {mn} {reg_list}, {}, {}{extra_comment}",
-                tables.format_method(method_idx),
-                tables.format_proto(proto_idx)
-            );
+            let _ = write!(out, "    {mn} ");
+            let invalid_cnt = write_35c_regs(out, u0, units[2], regs);
+            out.push_str(", ");
+            tables.write_method(out, usize::from(units[1]));
+            out.push_str(", ");
+            tables.write_proto(out, usize::from(units[3]));
+            if let Some(raw_count) = invalid_cnt {
+                let _ = write!(out, " # invalid arg count {raw_count}");
+            }
+            out.push('\n');
         }
         InsnFormat::F4rcc => {
             let count = usize::from((u0 >> 8) & 0xFF);
             let method_idx = usize::from(units[1]);
             let first = u32::from(units[2]);
             let proto_idx = usize::from(units[3]);
-            let reg_range = format_3rc_regs(first, count, regs);
-            let _ = writeln!(
-                out,
-                "    {mn} {reg_range}, {}, {}",
-                tables.format_method(method_idx),
-                tables.format_proto(proto_idx)
-            );
+            let _ = write!(out, "    {mn} ");
+            write_3rc_regs(out, first, count, regs);
+            out.push_str(", ");
+            tables.write_method(out, method_idx);
+            out.push_str(", ");
+            tables.write_proto(out, proto_idx);
+            out.push('\n');
         }
         InsnFormat::F51l => {
             let aa = u32::from((u0 >> 8) & 0xFF);
@@ -1175,12 +1641,7 @@ fn emit_instruction(
                 | (u64::from(units[2]) << 16)
                 | (u64::from(units[3]) << 32)
                 | (u64::from(units[4]) << 48)) as i64;
-            let _ = writeln!(
-                out,
-                "    {mn} {}, {}",
-                regs.fmt(aa),
-                format_signed_i64(val)
-            );
+            let _ = writeln!(out, "    {mn} {}, {}", regs.disp(aa), HexI64(val));
         }
         InsnFormat::Unused => {
             let _ = writeln!(out, "    .word 0x{u0:04x} # unused");
@@ -1188,20 +1649,26 @@ fn emit_instruction(
     }
 }
 
-fn format_ref(kind: RefKind, idx: usize, tables: &DexTables) -> String {
+fn write_ref<R: DexSymbolResolver>(out: &mut String, kind: RefKind, idx: usize, tables: &R) {
     match kind {
-        RefKind::String => tables.format_string(idx),
-        RefKind::Type => tables.format_type(idx),
-        RefKind::Field => tables.format_field(idx),
-        RefKind::Method => tables.format_method(idx),
-        RefKind::Proto => tables.format_proto(idx),
-        RefKind::CallSite => format!("call_site@{idx}"),
-        RefKind::MethodHandle => format!("method_handle@{idx}"),
-        _ => format!("ref@{idx}"),
+        RefKind::String => tables.write_string(out, idx),
+        RefKind::Type => tables.write_type(out, idx),
+        RefKind::Field => tables.write_field(out, idx),
+        RefKind::Method => tables.write_method(out, idx),
+        RefKind::Proto => tables.write_proto(out, idx),
+        RefKind::CallSite => {
+            let _ = write!(out, "call_site@{idx}");
+        }
+        RefKind::MethodHandle => {
+            let _ = write!(out, "method_handle@{idx}");
+        }
+        _ => {
+            let _ = write!(out, "ref@{idx}");
+        }
     }
 }
 
-fn format_35c_regs(u0: u16, u2: u16, regs: &RegFormatter) -> (String, String) {
+fn write_35c_regs(out: &mut String, u0: u16, u2: u16, regs: &RegFormatter) -> Option<usize> {
     let raw_count = usize::from((u0 >> 12) & 0x0F);
     let count = raw_count.min(5);
     let slots = [
@@ -1211,21 +1678,23 @@ fn format_35c_regs(u0: u16, u2: u16, regs: &RegFormatter) -> (String, String) {
         u32::from((u2 >> 12) & 0x0F),
         u32::from((u0 >> 8) & 0x0F),
     ];
-    let list: Vec<String> = slots[..count].iter().map(|&r| regs.fmt(r)).collect();
-    let comment = if raw_count > 5 {
-        format!(" # invalid arg count {raw_count}")
-    } else {
-        String::new()
-    };
-    (format!("{{{}}}", list.join(", ")), comment)
+    out.push('{');
+    for (i, &r) in slots[..count].iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}", regs.disp(r));
+    }
+    out.push('}');
+    if raw_count > 5 { Some(raw_count) } else { None }
 }
 
-fn format_3rc_regs(first: u32, count: usize, regs: &RegFormatter) -> String {
+fn write_3rc_regs(out: &mut String, first: u32, count: usize, regs: &RegFormatter) {
     if count == 0 {
-        "{}".to_string()
+        out.push_str("{}");
     } else {
         let last = first.saturating_add((count - 1) as u32);
-        format!("{{{} .. {}}}", regs.fmt(first), regs.fmt(last))
+        let _ = write!(out, "{{{} .. {}}}", regs.disp(first), regs.disp(last));
     }
 }
 
@@ -1247,33 +1716,50 @@ impl RegFormatter {
         }
     }
 
-    fn fmt(self, reg: u32) -> String {
+    #[inline]
+    fn disp(self, reg: u32) -> RegDisplay {
         if self.has_params && reg >= self.locals_size && reg < self.registers_size {
-            format!("p{}", reg - self.locals_size)
+            RegDisplay('p', reg - self.locals_size)
         } else {
-            format!("v{reg}")
+            RegDisplay('v', reg)
+        }
+    }
+}
+
+struct RegDisplay(char, u32);
+
+impl fmt::Display for RegDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.0, self.1)
+    }
+}
+
+struct HexI32(i32);
+
+impl fmt::Display for HexI32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 < 0 {
+            write!(f, "-0x{:x}", self.0.unsigned_abs())
+        } else {
+            write!(f, "0x{:x}", self.0)
+        }
+    }
+}
+
+struct HexI64(i64);
+
+impl fmt::Display for HexI64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 < 0 {
+            write!(f, "-0x{:x}L", self.0.unsigned_abs())
+        } else {
+            write!(f, "0x{:x}L", self.0)
         }
     }
 }
 
 fn read_i32_units(lo: u16, hi: u16) -> i32 {
     (u32::from(lo) | (u32::from(hi) << 16)) as i32
-}
-
-fn format_signed_i32(val: i32) -> String {
-    if val < 0 {
-        format!("-0x{:x}", val.unsigned_abs())
-    } else {
-        format!("0x{val:x}")
-    }
-}
-
-fn format_signed_i64(val: i64) -> String {
-    if val < 0 {
-        format!("-0x{:x}L", val.unsigned_abs())
-    } else {
-        format!("0x{val:x}L")
-    }
 }
 
 // ============================================================================

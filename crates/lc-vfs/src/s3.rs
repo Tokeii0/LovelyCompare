@@ -6,6 +6,7 @@
 //! and copy+delete `rename`.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -14,6 +15,7 @@ use lc_core::{VfsScheme, VfsUri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use ureq::Agent;
+use ureq::tls::{TlsConfig, TlsProvider};
 
 use crate::error::{VfsError, VfsResult};
 use crate::provider::{
@@ -160,7 +162,7 @@ pub fn sign_aws_v4(
 #[derive(Clone)]
 pub struct S3Fs {
     config: S3Config,
-    agent: Agent,
+    agent: Arc<OnceLock<Agent>>,
 }
 
 impl Default for S3Fs {
@@ -185,13 +187,26 @@ impl S3Fs {
     }
 
     pub fn with_config(config: S3Config) -> Self {
-        let timeout_secs = config.timeout_secs.max(1);
-        let agent: Agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(timeout_secs)))
-            .build()
-            .into();
-        Self { config, agent }
+        Self {
+            config,
+            agent: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn agent(&self) -> &Agent {
+        self.agent.get_or_init(|| {
+            let timeout_secs = self.config.timeout_secs.max(1);
+            let tls_config = TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(crate::ftp::shared_ring_crypto_provider())
+                .build();
+            Agent::config_builder()
+                .tls_config(tls_config)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(timeout_secs)))
+                .build()
+                .into()
+        })
     }
 
     pub fn with_credentials(
@@ -365,7 +380,7 @@ impl S3Fs {
             .map_err(|e| VfsError::S3(format!("failed to build S3 {method} '{full_url}': {e}")))?;
 
         let mut resp = self
-            .agent
+            .agent()
             .run(req)
             .map_err(|e| VfsError::S3(format!("S3 {method} '{full_url}' transport error: {e}")))?;
 
@@ -521,8 +536,7 @@ impl VfsProvider for S3Fs {
             b.metadata
                 .is_dir()
                 .cmp(&a.metadata.is_dir())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| crate::archive::cmp_name_case_insensitive(&a.name, &b.name))
         });
         Ok(result)
     }

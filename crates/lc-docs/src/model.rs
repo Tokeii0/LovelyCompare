@@ -422,14 +422,22 @@ impl ExtractedDocument {
 
 /// Normalize extracted text into clean, deterministic lines for plagiarism fingerprinting.
 pub fn normalize_text_for_plagiarism(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
-        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !collapsed.is_empty() {
-            lines.push(collapsed);
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split(['\n', '\r']) {
+        let mut line_has_token = false;
+        for token in line.split_whitespace() {
+            if !line_has_token {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                line_has_token = true;
+            } else {
+                out.push(' ');
+            }
+            out.push_str(token);
         }
     }
-    lines.join("\n")
+    out
 }
 
 /// Count words across Latin/alphanumeric tokens and individual CJK ideographs.

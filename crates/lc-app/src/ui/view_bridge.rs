@@ -3,11 +3,14 @@
 //! `HexView`, `ImageView`, `PlagiarismView`, `ApkView`) from the desktop shell
 //! (`LovelyCompareShell`).
 
+use std::sync::Arc;
+
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use lc_core::{
     AiConfig, ComparisonRules, Locale, SessionProfile, SftpProfile, ThemeId, VfsUri,
 };
+use lc_vfs::VfsRouter;
 use uuid::Uuid;
 
 use crate::i18n::I18n;
@@ -25,6 +28,7 @@ pub struct ViewRuntimeContext {
     pub rules: ComparisonRules,
     pub ai_config: AiConfig,
     pub sftp_profiles: Vec<SftpProfile>,
+    pub vfs_router: VfsRouter,
     pub show_line_numbers: bool,
     pub show_minimap: bool,
     pub show_bezier_ribbons: bool,
@@ -34,7 +38,11 @@ pub struct ViewRuntimeContext {
 }
 
 impl ViewRuntimeContext {
-    pub fn from_workspace(workspace: &WorkspaceState, colors: DiffThemeColors) -> Self {
+    pub fn from_workspace(
+        workspace: &WorkspaceState,
+        colors: DiffThemeColors,
+        vfs_router: VfsRouter,
+    ) -> Self {
         Self {
             theme_id: workspace.config.theme,
             colors,
@@ -42,6 +50,7 @@ impl ViewRuntimeContext {
             rules: workspace.config.default_rules.clone(),
             ai_config: workspace.config.ai.clone(),
             sftp_profiles: workspace.config.sftp_profiles.clone(),
+            vfs_router,
             show_line_numbers: workspace.config.show_line_numbers,
             show_minimap: workspace.config.show_minimap,
             show_bezier_ribbons: workspace.config.show_bezier_ribbons,
@@ -55,6 +64,59 @@ impl ViewRuntimeContext {
     pub fn i18n(&self) -> I18n {
         I18n::new(self.locale)
     }
+}
+
+/// Convert tightly-packed RGBA8 pixel bytes directly into a GPUI BGRA [`RenderImage`] without
+/// any PNG encode/decode round-trip.
+///
+/// Safe to execute on background worker threads (`RenderImage` is `Send + Sync`) and compiles
+/// identically against both `gpui-pre` and `gpui-fast`.
+pub fn rgba_to_render_image_direct(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<Arc<RenderImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let mut bgra = vec![0u8; expected];
+    for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    let buf = image::RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+}
+
+/// In-place owned-buffer variant of [`rgba_to_render_image_direct`] that swaps R/B channels
+/// without allocating a second pixel buffer.
+pub fn rgba_vec_to_render_image_direct(
+    width: u32,
+    height: u32,
+    mut rgba: Vec<u8>,
+) -> Option<Arc<RenderImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let buf = image::RgbaImage::from_raw(width, height, rgba)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
 }
 
 /// Unified event channel emitted by every session view entity (`EventEmitter<ViewEvent>`)
@@ -229,4 +291,41 @@ pub fn render_view_stub_frame(
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{DevicePixels, Size};
+
+    use super::{rgba_to_render_image_direct, rgba_vec_to_render_image_direct};
+
+    #[test]
+    fn direct_rgba_to_render_image_swaps_to_bgra_without_png() {
+        let rgba = [10u8, 20, 30, 255, 200, 150, 100, 128];
+        let img = rgba_to_render_image_direct(2, 1, &rgba).expect("valid 2x1 RGBA");
+        assert_eq!(img.frame_count(), 1);
+        assert_eq!(
+            img.size(0),
+            Size {
+                width: DevicePixels(2),
+                height: DevicePixels(1),
+            }
+        );
+        assert_eq!(
+            img.as_bytes(0),
+            Some(&[30u8, 20, 10, 255, 100, 150, 200, 128][..])
+        );
+
+        let img_owned =
+            rgba_vec_to_render_image_direct(2, 1, rgba.to_vec()).expect("valid owned RGBA");
+        assert_eq!(img_owned.as_bytes(0), img.as_bytes(0));
+    }
+
+    #[test]
+    fn direct_rgba_to_render_image_rejects_invalid_dimensions_or_length() {
+        assert!(rgba_to_render_image_direct(0, 4, &[]).is_none());
+        assert!(rgba_to_render_image_direct(4, 0, &[]).is_none());
+        assert!(rgba_to_render_image_direct(2, 2, &[0u8; 12]).is_none());
+        assert!(rgba_vec_to_render_image_direct(2, 2, vec![0u8; 8]).is_none());
+    }
 }

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -7,6 +8,16 @@ use tree_sitter::{Language, Node, Parser};
 use crate::error::{DiffError, Result};
 use crate::rules::DiffImportance;
 use crate::text_diff::DiffResult;
+
+/// Maximum input size (4 MiB) accepted by the Tree-sitter AST semantic diff engine so
+/// huge generated or minified bundles never stall the UI.
+pub const MAX_AST_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    /// Reusable per-thread Tree-sitter parser avoiding repeated `Parser::new()` + grammar setup.
+    static TL_AST_PARSER: RefCell<(Option<AstLanguage>, Parser)> =
+        RefCell::new((None, Parser::new()));
+}
 
 /// Programming and data languages supported by the Tree-sitter AST Semantic Diff engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,9 +155,9 @@ pub struct AstSymbol {
     /// 0-based line range `start..end` (end exclusive).
     pub line_range: Range<usize>,
     pub byte_range: Range<usize>,
-    /// Canonical AST S-expression omitting whitespace and comments.
+    /// Canonical 128-bit structural AST digest (32 hex chars) omitting whitespace and comments.
     pub canonical_ast: String,
-    /// Canonical AST S-expression omitting whitespace, preserving comments.
+    /// Canonical 128-bit structural AST digest (32 hex chars) omitting whitespace, preserving comments.
     pub canonical_with_comments: String,
     pub raw_text: String,
     pub children: Vec<AstSymbol>,
@@ -328,26 +339,45 @@ pub fn parse_symbols(
     source: &str,
     language: AstLanguage,
 ) -> Result<(Vec<AstSymbol>, usize, String)> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.tree_sitter_language())
-        .map_err(|e| DiffError::AstParseFailed {
+    if source.len() > MAX_AST_INPUT_BYTES {
+        return Err(DiffError::AstParseFailed {
             language: language.display_name().to_string(),
-            reason: e.to_string(),
-        })?;
+            reason: format!(
+                "input size ({} bytes) exceeds AST limit ({} bytes)",
+                source.len(),
+                MAX_AST_INPUT_BYTES
+            ),
+        });
+    }
 
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| DiffError::AstParseFailed {
-            language: language.display_name().to_string(),
-            reason: "tree-sitter returned no parse tree".into(),
-        })?;
+    let tree = TL_AST_PARSER.with(|cell| -> Result<tree_sitter::Tree> {
+        let mut guard = cell.borrow_mut();
+        let (cached_lang, parser) = &mut *guard;
+        parser.reset();
+        if *cached_lang != Some(language) {
+            parser
+                .set_language(&language.tree_sitter_language())
+                .map_err(|e| DiffError::AstParseFailed {
+                    language: language.display_name().to_string(),
+                    reason: e.to_string(),
+                })?;
+            *cached_lang = Some(language);
+        }
+        parser
+            .parse(source, None)
+            .ok_or_else(|| DiffError::AstParseFailed {
+                language: language.display_name().to_string(),
+                reason: "tree-sitter returned no parse tree".into(),
+            })
+    })?;
 
     let root = tree.root_node();
-    let parse_errors = count_parse_errors(root);
-    let whole_canonical = canonicalize_node(root, source, true);
+    let (node_hashes, parse_errors) = compute_cst_hashes_and_errors(root, source);
+    let whole_hash = node_hashes.get(&root.id()).map_or(0u128, |&(no_c, _)| no_c);
+    let whole_canonical = format_hash128(whole_hash);
+
     let mut symbols = Vec::new();
-    extract_symbols_from_container(root, source, language, "", &mut symbols);
+    extract_symbols_from_container(root, source, language, "", &node_hashes, &mut symbols);
 
     Ok((symbols, parse_errors, whole_canonical))
 }
@@ -403,16 +433,19 @@ pub fn ast_diff_for_path(left: &str, right: &str, path_or_ext: &str) -> Result<A
 // Tree-sitter Symbol Extraction
 // =============================================================================
 
+type NodeHashMap = HashMap<usize, (u128, u128)>;
+
 fn extract_symbols_from_container(
     container: Node<'_>,
     source: &str,
     lang: AstLanguage,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     out: &mut Vec<AstSymbol>,
 ) {
     let mut cursor = container.walk();
     for child in container.children(&mut cursor) {
-        extract_node_symbol(child, source, lang, scope_prefix, out);
+        extract_node_symbol(child, source, lang, scope_prefix, hashes, out);
     }
 }
 
@@ -421,17 +454,18 @@ fn extract_node_symbol(
     source: &str,
     lang: AstLanguage,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     out: &mut Vec<AstSymbol>,
 ) {
     match lang {
-        AstLanguage::Rust => extract_rust_symbol(node, source, scope_prefix, out),
+        AstLanguage::Rust => extract_rust_symbol(node, source, scope_prefix, hashes, out),
         AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
-            extract_ts_js_symbol(node, source, lang, scope_prefix, out)
+            extract_ts_js_symbol(node, None, source, lang, scope_prefix, hashes, out)
         }
-        AstLanguage::Python => extract_python_symbol(node, source, scope_prefix, out),
-        AstLanguage::Json => extract_json_symbol(node, source, scope_prefix, out),
-        AstLanguage::C => extract_c_symbol(node, source, scope_prefix, out),
-        AstLanguage::Go => extract_go_symbol(node, source, scope_prefix, out),
+        AstLanguage::Python => extract_python_symbol(node, None, source, scope_prefix, hashes, out),
+        AstLanguage::Json => extract_json_symbol(node, source, scope_prefix, hashes, out),
+        AstLanguage::C => extract_c_symbol(node, source, scope_prefix, hashes, out),
+        AstLanguage::Go => extract_go_symbol(node, source, scope_prefix, hashes, out),
     }
 }
 
@@ -439,6 +473,7 @@ fn extract_rust_symbol(
     node: Node<'_>,
     source: &str,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     out: &mut Vec<AstSymbol>,
 ) {
     let kind_str = node.kind();
@@ -450,24 +485,24 @@ fn extract_rust_symbol(
             } else {
                 SymbolKind::Method
             };
-            out.push(make_symbol(node, source, name, sym_kind, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, sym_kind, scope_prefix, hashes, Vec::new()));
         }
         "struct_item" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "struct".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Struct, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Struct, scope_prefix, hashes, Vec::new()));
         }
         "enum_item" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "enum".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Enum, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Enum, scope_prefix, hashes, Vec::new()));
         }
         "trait_item" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "trait".into());
             let qname = qualify(scope_prefix, &name);
             let mut children = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
-                extract_symbols_from_container(body, source, AstLanguage::Rust, &qname, &mut children);
+                extract_symbols_from_container(body, source, AstLanguage::Rust, &qname, hashes, &mut children);
             }
-            out.push(make_symbol(node, source, name, SymbolKind::Trait, scope_prefix, children));
+            out.push(make_symbol(node, source, name, SymbolKind::Trait, scope_prefix, hashes, children));
         }
         "impl_item" => {
             let ty = field_text(node, "type", source).unwrap_or_else(|| "_".into());
@@ -478,38 +513,38 @@ fn extract_rust_symbol(
             let qname = qualify(scope_prefix, &name);
             let mut children = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
-                extract_symbols_from_container(body, source, AstLanguage::Rust, &qname, &mut children);
+                extract_symbols_from_container(body, source, AstLanguage::Rust, &qname, hashes, &mut children);
             }
-            out.push(make_symbol(node, source, name, SymbolKind::Impl, scope_prefix, children));
+            out.push(make_symbol(node, source, name, SymbolKind::Impl, scope_prefix, hashes, children));
         }
         "type_item" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "type".into());
-            out.push(make_symbol(node, source, name, SymbolKind::TypeAlias, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::TypeAlias, scope_prefix, hashes, Vec::new()));
         }
         "const_item" | "static_item" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "const".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Const, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Const, scope_prefix, hashes, Vec::new()));
         }
         "mod_item" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "mod".into());
             let qname = qualify(scope_prefix, &name);
             let mut children = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
-                extract_symbols_from_container(body, source, AstLanguage::Rust, &qname, &mut children);
+                extract_symbols_from_container(body, source, AstLanguage::Rust, &qname, hashes, &mut children);
             }
-            out.push(make_symbol(node, source, name, SymbolKind::Module, scope_prefix, children));
+            out.push(make_symbol(node, source, name, SymbolKind::Module, scope_prefix, hashes, children));
         }
         "use_declaration" => {
             let name = compact_label(node_text(node, source), 64);
-            out.push(make_symbol(node, source, name, SymbolKind::Import, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Import, scope_prefix, hashes, Vec::new()));
         }
         "macro_definition" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "macro".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Macro, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Macro, scope_prefix, hashes, Vec::new()));
         }
         "line_comment" | "block_comment" => {
             let name = format!("comment@L{}", node.start_position().row + 1);
-            out.push(make_symbol(node, source, name, SymbolKind::Comment, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Comment, scope_prefix, hashes, Vec::new()));
         }
         _ => {}
     }
@@ -517,55 +552,50 @@ fn extract_rust_symbol(
 
 fn extract_ts_js_symbol(
     node: Node<'_>,
+    wrapper: Option<Node<'_>>,
     source: &str,
     lang: AstLanguage,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     out: &mut Vec<AstSymbol>,
 ) {
+    let span_node = wrapper.unwrap_or(node);
     match node.kind() {
         "export_statement" => {
             if let Some(decl) = node.child_by_field_name("declaration") {
-                let mut inner = Vec::new();
-                extract_ts_js_symbol(decl, source, lang, scope_prefix, &mut inner);
-                for mut sym in inner {
-                    // Expand range to cover the `export` keyword as part of the symbol.
-                    sym.line_range = node_line_range(node);
-                    sym.byte_range = node.start_byte()..node.end_byte();
-                    sym.raw_text = node_text(node, source).to_string();
-                    sym.canonical_ast = canonicalize_node(node, source, true);
-                    sym.canonical_with_comments = canonicalize_node(node, source, false);
-                    out.push(sym);
-                }
+                // Pass `node` as wrapper so the symbol gets the `export` span & precomputed hash
+                // in one pass without computing inner canonical text twice.
+                extract_ts_js_symbol(decl, Some(span_node), source, lang, scope_prefix, hashes, out);
             }
         }
         "function_declaration" | "generator_function_declaration" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "function".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Function, scope_prefix, Vec::new()));
+            out.push(make_symbol(span_node, source, name, SymbolKind::Function, scope_prefix, hashes, Vec::new()));
         }
         "method_definition" | "method_signature" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "method".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Method, scope_prefix, Vec::new()));
+            out.push(make_symbol(span_node, source, name, SymbolKind::Method, scope_prefix, hashes, Vec::new()));
         }
         "class_declaration" | "abstract_class_declaration" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "class".into());
             let qname = qualify(scope_prefix, &name);
             let mut children = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
-                extract_symbols_from_container(body, source, lang, &qname, &mut children);
+                extract_symbols_from_container(body, source, lang, &qname, hashes, &mut children);
             }
-            out.push(make_symbol(node, source, name, SymbolKind::Class, scope_prefix, children));
+            out.push(make_symbol(span_node, source, name, SymbolKind::Class, scope_prefix, hashes, children));
         }
         "interface_declaration" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "interface".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Interface, scope_prefix, Vec::new()));
+            out.push(make_symbol(span_node, source, name, SymbolKind::Interface, scope_prefix, hashes, Vec::new()));
         }
         "type_alias_declaration" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "type".into());
-            out.push(make_symbol(node, source, name, SymbolKind::TypeAlias, scope_prefix, Vec::new()));
+            out.push(make_symbol(span_node, source, name, SymbolKind::TypeAlias, scope_prefix, hashes, Vec::new()));
         }
         "enum_declaration" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "enum".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Enum, scope_prefix, Vec::new()));
+            out.push(make_symbol(span_node, source, name, SymbolKind::Enum, scope_prefix, hashes, Vec::new()));
         }
         "lexical_declaration" | "variable_declaration" => {
             let mut cursor = node.walk();
@@ -578,17 +608,17 @@ fn extract_ts_js_symbol(
                         }
                         _ => SymbolKind::Const,
                     };
-                    out.push(make_symbol(node, source, name, sym_kind, scope_prefix, Vec::new()));
+                    out.push(make_symbol(span_node, source, name, sym_kind, scope_prefix, hashes, Vec::new()));
                 }
             }
         }
         "import_statement" => {
-            let name = compact_label(node_text(node, source), 64);
-            out.push(make_symbol(node, source, name, SymbolKind::Import, scope_prefix, Vec::new()));
+            let name = compact_label(node_text(span_node, source), 64);
+            out.push(make_symbol(span_node, source, name, SymbolKind::Import, scope_prefix, hashes, Vec::new()));
         }
         "comment" => {
-            let name = format!("comment@L{}", node.start_position().row + 1);
-            out.push(make_symbol(node, source, name, SymbolKind::Comment, scope_prefix, Vec::new()));
+            let name = format!("comment@L{}", span_node.start_position().row + 1);
+            out.push(make_symbol(span_node, source, name, SymbolKind::Comment, scope_prefix, hashes, Vec::new()));
         }
         _ => {}
     }
@@ -596,23 +626,17 @@ fn extract_ts_js_symbol(
 
 fn extract_python_symbol(
     node: Node<'_>,
+    wrapper: Option<Node<'_>>,
     source: &str,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     out: &mut Vec<AstSymbol>,
 ) {
+    let span_node = wrapper.unwrap_or(node);
     match node.kind() {
         "decorated_definition" => {
             if let Some(def) = node.child_by_field_name("definition") {
-                let mut inner = Vec::new();
-                extract_python_symbol(def, source, scope_prefix, &mut inner);
-                for mut sym in inner {
-                    sym.line_range = node_line_range(node);
-                    sym.byte_range = node.start_byte()..node.end_byte();
-                    sym.raw_text = node_text(node, source).to_string();
-                    sym.canonical_ast = canonicalize_node(node, source, true);
-                    sym.canonical_with_comments = canonicalize_node(node, source, false);
-                    out.push(sym);
-                }
+                extract_python_symbol(def, Some(span_node), source, scope_prefix, hashes, out);
             }
         }
         "function_definition" => {
@@ -622,24 +646,24 @@ fn extract_python_symbol(
             } else {
                 SymbolKind::Method
             };
-            out.push(make_symbol(node, source, name, sym_kind, scope_prefix, Vec::new()));
+            out.push(make_symbol(span_node, source, name, sym_kind, scope_prefix, hashes, Vec::new()));
         }
         "class_definition" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "class".into());
             let qname = qualify(scope_prefix, &name);
             let mut children = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
-                extract_symbols_from_container(body, source, AstLanguage::Python, &qname, &mut children);
+                extract_symbols_from_container(body, source, AstLanguage::Python, &qname, hashes, &mut children);
             }
-            out.push(make_symbol(node, source, name, SymbolKind::Class, scope_prefix, children));
+            out.push(make_symbol(span_node, source, name, SymbolKind::Class, scope_prefix, hashes, children));
         }
         "import_statement" | "import_from_statement" => {
-            let name = compact_label(node_text(node, source), 64);
-            out.push(make_symbol(node, source, name, SymbolKind::Import, scope_prefix, Vec::new()));
+            let name = compact_label(node_text(span_node, source), 64);
+            out.push(make_symbol(span_node, source, name, SymbolKind::Import, scope_prefix, hashes, Vec::new()));
         }
         "comment" => {
-            let name = format!("comment@L{}", node.start_position().row + 1);
-            out.push(make_symbol(node, source, name, SymbolKind::Comment, scope_prefix, Vec::new()));
+            let name = format!("comment@L{}", span_node.start_position().row + 1);
+            out.push(make_symbol(span_node, source, name, SymbolKind::Comment, scope_prefix, hashes, Vec::new()));
         }
         _ => {}
     }
@@ -649,6 +673,7 @@ fn extract_json_symbol(
     node: Node<'_>,
     source: &str,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     out: &mut Vec<AstSymbol>,
 ) {
     match node.kind() {
@@ -656,7 +681,7 @@ fn extract_json_symbol(
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() == "pair" {
-                    extract_json_symbol(child, source, scope_prefix, out);
+                    extract_json_symbol(child, source, scope_prefix, hashes, out);
                 }
             }
         }
@@ -668,9 +693,9 @@ fn extract_json_symbol(
             if let Some(val) = node.child_by_field_name("value")
                 && val.kind() == "object"
             {
-                extract_json_symbol(val, source, &qname, &mut children);
+                extract_json_symbol(val, source, &qname, hashes, &mut children);
             }
-            out.push(make_symbol(node, source, name, SymbolKind::JsonKey, scope_prefix, children));
+            out.push(make_symbol(node, source, name, SymbolKind::JsonKey, scope_prefix, hashes, children));
         }
         "array" => {
             let mut cursor = node.walk();
@@ -679,9 +704,9 @@ fn extract_json_symbol(
                 let qname = qualify(scope_prefix, &name);
                 let mut children = Vec::new();
                 if child.kind() == "object" {
-                    extract_json_symbol(child, source, &qname, &mut children);
+                    extract_json_symbol(child, source, &qname, hashes, &mut children);
                 }
-                out.push(make_symbol(child, source, name, SymbolKind::JsonKey, scope_prefix, children));
+                out.push(make_symbol(child, source, name, SymbolKind::JsonKey, scope_prefix, hashes, children));
             }
         }
         _ => {}
@@ -692,6 +717,7 @@ fn extract_c_symbol(
     node: Node<'_>,
     source: &str,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     out: &mut Vec<AstSymbol>,
 ) {
     match node.kind() {
@@ -700,18 +726,18 @@ fn extract_c_symbol(
                 .child_by_field_name("declarator")
                 .and_then(|d| find_first_identifier(d, source))
                 .unwrap_or_else(|| "fn".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Function, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Function, scope_prefix, hashes, Vec::new()));
         }
         "struct_specifier" => {
             if node.child_by_field_name("body").is_some() {
                 let name = field_text(node, "name", source).unwrap_or_else(|| "struct".into());
-                out.push(make_symbol(node, source, name, SymbolKind::Struct, scope_prefix, Vec::new()));
+                out.push(make_symbol(node, source, name, SymbolKind::Struct, scope_prefix, hashes, Vec::new()));
             }
         }
         "enum_specifier" => {
             if node.child_by_field_name("body").is_some() {
                 let name = field_text(node, "name", source).unwrap_or_else(|| "enum".into());
-                out.push(make_symbol(node, source, name, SymbolKind::Enum, scope_prefix, Vec::new()));
+                out.push(make_symbol(node, source, name, SymbolKind::Enum, scope_prefix, hashes, Vec::new()));
             }
         }
         "type_definition" => {
@@ -719,7 +745,7 @@ fn extract_c_symbol(
                 .child_by_field_name("declarator")
                 .and_then(|d| find_first_identifier(d, source))
                 .unwrap_or_else(|| "typedef".into());
-            out.push(make_symbol(node, source, name, SymbolKind::TypeAlias, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::TypeAlias, scope_prefix, hashes, Vec::new()));
         }
         "declaration" => {
             // Check for top-level `struct Foo { ... };` wrapped in a declaration.
@@ -734,22 +760,22 @@ fn extract_c_symbol(
                     } else {
                         SymbolKind::Enum
                     };
-                    out.push(make_symbol(node, source, name, kind, scope_prefix, Vec::new()));
+                    out.push(make_symbol(node, source, name, kind, scope_prefix, hashes, Vec::new()));
                     return;
                 }
             }
         }
         "preproc_include" => {
             let name = compact_label(node_text(node, source), 64);
-            out.push(make_symbol(node, source, name, SymbolKind::Import, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Import, scope_prefix, hashes, Vec::new()));
         }
         "preproc_def" | "preproc_function_def" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "define".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Macro, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Macro, scope_prefix, hashes, Vec::new()));
         }
         "comment" => {
             let name = format!("comment@L{}", node.start_position().row + 1);
-            out.push(make_symbol(node, source, name, SymbolKind::Comment, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Comment, scope_prefix, hashes, Vec::new()));
         }
         _ => {}
     }
@@ -759,12 +785,13 @@ fn extract_go_symbol(
     node: Node<'_>,
     source: &str,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     out: &mut Vec<AstSymbol>,
 ) {
     match node.kind() {
         "function_declaration" => {
             let name = field_text(node, "name", source).unwrap_or_else(|| "func".into());
-            out.push(make_symbol(node, source, name, SymbolKind::Function, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Function, scope_prefix, hashes, Vec::new()));
         }
         "method_declaration" => {
             let method = field_text(node, "name", source).unwrap_or_else(|| "method".into());
@@ -774,7 +801,7 @@ fn extract_go_symbol(
             } else {
                 format!("{recv}.{method}")
             };
-            out.push(make_symbol(node, source, name, SymbolKind::Method, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Method, scope_prefix, hashes, Vec::new()));
         }
         "type_declaration" => {
             let mut cursor = node.walk();
@@ -786,21 +813,21 @@ fn extract_go_symbol(
                         Some("interface_type") => SymbolKind::Interface,
                         _ => SymbolKind::TypeAlias,
                     };
-                    out.push(make_symbol(node, source, name, sym_kind, scope_prefix, Vec::new()));
+                    out.push(make_symbol(node, source, name, sym_kind, scope_prefix, hashes, Vec::new()));
                 }
             }
         }
         "const_declaration" => {
             let name = compact_label(node_text(node, source), 48);
-            out.push(make_symbol(node, source, name, SymbolKind::Const, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Const, scope_prefix, hashes, Vec::new()));
         }
         "import_declaration" => {
             let name = compact_label(node_text(node, source), 64);
-            out.push(make_symbol(node, source, name, SymbolKind::Import, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Import, scope_prefix, hashes, Vec::new()));
         }
         "comment" => {
             let name = format!("comment@L{}", node.start_position().row + 1);
-            out.push(make_symbol(node, source, name, SymbolKind::Comment, scope_prefix, Vec::new()));
+            out.push(make_symbol(node, source, name, SymbolKind::Comment, scope_prefix, hashes, Vec::new()));
         }
         _ => {}
     }
@@ -812,16 +839,18 @@ fn make_symbol(
     name: String,
     kind: SymbolKind,
     scope_prefix: &str,
+    hashes: &NodeHashMap,
     children: Vec<AstSymbol>,
 ) -> AstSymbol {
+    let (h_no, h_with) = hashes.get(&node.id()).copied().unwrap_or((0, 0));
     AstSymbol {
         qualified_name: qualify(scope_prefix, &name),
         name,
         kind,
         line_range: node_line_range(node),
         byte_range: node.start_byte()..node.end_byte(),
-        canonical_ast: canonicalize_node(node, source, true),
-        canonical_with_comments: canonicalize_node(node, source, false),
+        canonical_ast: format_hash128(h_no),
+        canonical_with_comments: format_hash128(h_with),
         raw_text: node_text(node, source).to_string(),
         children,
     }
@@ -862,80 +891,213 @@ fn field_text(node: Node<'_>, field: &str, source: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn find_first_identifier(node: Node<'_>, source: &str) -> Option<String> {
-    if matches!(node.kind(), "identifier" | "type_identifier" | "field_identifier") {
-        return Some(node_text(node, source).to_string());
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = find_first_identifier(child, source) {
-            return Some(found);
+fn find_first_identifier(root: Node<'_>, source: &str) -> Option<String> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "identifier" | "type_identifier" | "field_identifier") {
+            return Some(node_text(node, source).to_string());
+        }
+        let child_count = node.child_count();
+        for idx in (0..child_count).rev() {
+            if let Some(child) = node.child(idx) {
+                stack.push(child);
+            }
         }
     }
     None
 }
 
 fn compact_label(text: &str, max_chars: usize) -> String {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.chars().count() <= max_chars {
-        joined
-    } else {
-        let mut s: String = joined.chars().take(max_chars.saturating_sub(3)).collect();
-        s.push_str("...");
-        s
+    let mut joined = String::with_capacity(text.len().min(max_chars + 4));
+    let mut char_count = 0usize;
+    let mut first = true;
+    for word in text.split_whitespace() {
+        if !first {
+            if char_count + 1 > max_chars {
+                break;
+            }
+            joined.push(' ');
+            char_count += 1;
+        }
+        first = false;
+        for ch in word.chars() {
+            if char_count >= max_chars {
+                let mut truncated: String = joined.chars().take(max_chars.saturating_sub(3)).collect();
+                truncated.push_str("...");
+                return truncated;
+            }
+            joined.push(ch);
+            char_count += 1;
+        }
     }
+    joined
 }
 
 fn is_comment_kind(kind: &str) -> bool {
     matches!(kind, "comment" | "line_comment" | "block_comment")
 }
 
-/// Produce a deterministic structural canonical string of a Tree-sitter subtree.
-///
-/// Whitespace/formatting is automatically discarded because Tree-sitter parses tokens;
-/// setting `skip_comments = true` also strips all comment nodes for semantic equality checks.
-fn canonicalize_node(node: Node<'_>, source: &str, skip_comments: bool) -> String {
-    let mut out = String::new();
-    write_canonical(node, source, skip_comments, &mut out);
-    out
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
-fn write_canonical(node: Node<'_>, source: &str, skip_comments: bool, out: &mut String) {
-    if is_comment_kind(node.kind()) {
-        if !skip_comments {
-            out.push('[');
-            out.push_str(node.kind());
-            out.push(':');
-            out.push_str(node_text(node, source).trim());
-            out.push(']');
+#[derive(Clone, Copy)]
+struct Hash128 {
+    h1: u64,
+    h2: u64,
+}
+
+impl Hash128 {
+    #[inline]
+    fn new(tag: u64) -> Self {
+        Self {
+            h1: splitmix64(0x243F_6A88_85A3_08D3 ^ tag),
+            h2: splitmix64(0x1319_8A2E_0370_7344 ^ tag.rotate_left(29)),
         }
-        return;
-    }
-    if node.child_count() == 0 {
-        out.push('[');
-        out.push_str(node.kind());
-        out.push(':');
-        out.push_str(node_text(node, source));
-        out.push(']');
-        return;
     }
 
-    out.push('(');
-    out.push_str(node.kind());
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        write_canonical(child, source, skip_comments, out);
+    #[inline]
+    fn mix_u64(&mut self, v: u64) {
+        self.h1 = splitmix64(self.h1 ^ v);
+        self.h2 = splitmix64(self.h2.wrapping_add(v.rotate_left(17)));
     }
-    out.push(')');
+
+    #[inline]
+    fn mix_u128(&mut self, v: u128) {
+        self.mix_u64(v as u64);
+        self.mix_u64((v >> 64) as u64);
+    }
+
+    #[inline]
+    fn mix_bytes(&mut self, bytes: &[u8]) {
+        self.mix_u64(bytes.len() as u64);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn finish(mut self, end_tag: u64) -> u128 {
+        self.mix_u64(end_tag);
+        ((self.h2 as u128) << 64) | (self.h1 as u128)
+    }
 }
 
-fn count_parse_errors(node: Node<'_>) -> usize {
-    let mut count = usize::from(node.is_error() || node.is_missing());
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        count += count_parse_errors(child);
+#[inline]
+fn format_hash128(h: u128) -> String {
+    format!("{h:032x}")
+}
+
+/// Compute 128-bit structural hashes (both comment-stripped and comment-preserving) for every
+/// named node in the CST plus the total parse error count in a single iterative bottom-up pass.
+///
+/// Runs in O(N) time and zero call-stack recursion, replacing O(D*N) nested S-expression strings.
+fn compute_cst_hashes_and_errors(root: Node<'_>, source: &str) -> (NodeHashMap, usize) {
+    const TAG_COMMENT: u64 = 0xC000_0001_0000_0001;
+    const TAG_LEAF: u64 = 0x1EAF_0002_0000_0002;
+    const TAG_INTERNAL: u64 = 0x1A7E_0003_0000_0003;
+    const TAG_END: u64 = 0xE0DF_0004_0000_0004;
+
+    struct Frame {
+        node_id: usize,
+        is_named: bool,
+        h_no: Hash128,
+        h_with: Hash128,
+        no_count: u64,
+        with_count: u64,
     }
-    count
+
+    let mut hashes: NodeHashMap = HashMap::with_capacity(64);
+    let mut parse_errors = 0usize;
+    let mut stack: Vec<Frame> = Vec::with_capacity(64);
+    let mut cursor = root.walk();
+
+    let deliver_to_parent = |stack: &mut Vec<Frame>, no_hash: Option<u128>, with_hash: u128| {
+        if let Some(parent) = stack.last_mut() {
+            if let Some(nh) = no_hash {
+                parent.h_no.mix_u128(nh);
+                parent.no_count += 1;
+            }
+            parent.h_with.mix_u128(with_hash);
+            parent.with_count += 1;
+        }
+    };
+
+    loop {
+        let node = cursor.node();
+        if node.is_error() || node.is_missing() {
+            parse_errors += 1;
+        }
+
+        let kind = node.kind();
+        if is_comment_kind(kind) {
+            let mut hw = Hash128::new(TAG_COMMENT);
+            hw.mix_bytes(kind.as_bytes());
+            hw.mix_bytes(node_text(node, source).trim().as_bytes());
+            let with_h = hw.finish(TAG_END);
+            if node.is_named() {
+                hashes.insert(node.id(), (0u128, with_h));
+            }
+            deliver_to_parent(&mut stack, None, with_h);
+        } else if cursor.goto_first_child() {
+            let mut h_no = Hash128::new(TAG_INTERNAL);
+            h_no.mix_bytes(kind.as_bytes());
+            let mut h_with = Hash128::new(TAG_INTERNAL);
+            h_with.mix_bytes(kind.as_bytes());
+            stack.push(Frame {
+                node_id: node.id(),
+                is_named: node.is_named(),
+                h_no,
+                h_with,
+                no_count: 0,
+                with_count: 0,
+            });
+            continue;
+        } else {
+            let mut hl = Hash128::new(TAG_LEAF);
+            hl.mix_bytes(kind.as_bytes());
+            hl.mix_bytes(node_text(node, source).as_bytes());
+            let leaf_h = hl.finish(TAG_END);
+            if node.is_named() {
+                hashes.insert(node.id(), (leaf_h, leaf_h));
+            }
+            deliver_to_parent(&mut stack, Some(leaf_h), leaf_h);
+        }
+
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                debug_assert!(stack.is_empty());
+                return (hashes, parse_errors);
+            }
+            if let Some(frame) = stack.pop() {
+                let mut h_no = frame.h_no;
+                h_no.mix_u64(frame.no_count);
+                let no_h = h_no.finish(TAG_END);
+
+                let mut h_with = frame.h_with;
+                h_with.mix_u64(frame.with_count);
+                let with_h = h_with.finish(TAG_END);
+
+                if frame.is_named {
+                    hashes.insert(frame.node_id, (no_h, with_h));
+                }
+                deliver_to_parent(&mut stack, Some(no_h), with_h);
+            }
+        }
+    }
 }
 
 // =============================================================================

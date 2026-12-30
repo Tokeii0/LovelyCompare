@@ -1,18 +1,31 @@
 //! Matched passage extraction, adjacent span merging, line-level similarity,
 //! and bounded side-by-side source excerpt formatting.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
+use memchr::{memchr, memchr_iter, memrchr};
 use serde::{Deserialize, Serialize};
 
 use crate::ast_sim::{AstProfile, find_similar_ast_subtrees};
 use crate::tokenizer::{SourceToken, TokenKind};
-use crate::winnow::{WinnowProfile, hash_str_64, rolling_kgram_hashes};
+use crate::winnow::{
+    FNV_OFFSET, FNV_PRIME, WinnowProfile, fnv1a_update, hash_str_64, mix64, rolling_kgram_hashes,
+};
 
+/// Maximum number of surviving matched passages kept per document pair (Top-K longest / highest-similarity).
+pub(crate) const MAX_PASSAGES_PER_PAIR: usize = 20;
 /// Maximum number of lines included verbatim in a single passage excerpt before appending a summary trailer.
 const MAX_EXCERPT_LINES: usize = 80;
 /// Maximum byte cap for a single passage excerpt to keep forensic reports compact and responsive.
-const MAX_EXCERPT_BYTES: usize = 6144;
+const MAX_EXCERPT_BYTES: usize = 2048;
+/// Byte length above which a single source line is treated as minified/long and sliced around the matched token range.
+const LONG_LINE_BYTE_THRESHOLD: usize = 512;
+/// Context bytes preserved before and after the matched token byte span on minified/long lines.
+const LONG_LINE_CONTEXT_BYTES: usize = 64;
+/// Maximum byte span emitted for a minified/long line excerpt (centered on the matched token anchor).
+const MAX_LONG_LINE_EXCERPT_BYTES: usize = 512;
 /// Maximum seed-pair cross-product expanded per hash to prevent quadratic blowup on repetitive boilerplate.
 const MAX_SEED_PAIRS_PER_HASH: usize = 128;
 /// Maximum total seed pairs examined in `extract_matched_passages` (distinctive/rare hashes prioritized first).
@@ -74,58 +87,128 @@ pub struct PassageExtraction {
     pub token_coverage_right: f64,
 }
 
+/// Lightweight passage span computed without allocating source excerpts so rejected pairs
+/// incur zero excerpt or line-splitting allocations.
+#[derive(Debug, Clone)]
+pub(crate) struct RawPassageSpan {
+    pub left_start_line: usize,
+    pub left_end_line: usize,
+    pub right_start_line: usize,
+    pub right_end_line: usize,
+    pub left_byte_start: usize,
+    pub left_byte_end: usize,
+    pub right_byte_start: usize,
+    pub right_byte_end: usize,
+    pub matched_tokens: usize,
+    pub similarity: f64,
+    pub match_kind: MatchKind,
+}
+
+/// Internal passage-extraction result carrying unmaterialized spans for deferred excerpt building.
+#[derive(Debug, Clone)]
+pub(crate) struct RawPassageExtraction {
+    pub spans: Vec<RawPassageSpan>,
+    pub matched_tokens: usize,
+    pub matched_lines: usize,
+    pub token_coverage_left: f64,
+    pub token_coverage_right: f64,
+}
+
 /// Precomputed per-line canonical signature multiset for fast batch line similarity.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LineSignatureProfile {
-    /// Map from canonicalized non-trivial line hash to occurrence count.
-    pub canonical_line_counts: HashMap<u64, usize>,
+    /// Sorted `(canonical_line_hash, occurrence_count)` pairs for zero-alloc two-pointer comparison.
+    pub sorted_line_counts: Vec<(u64, u32)>,
     pub total_significant_lines: usize,
 }
 
-/// Build a [`LineSignatureProfile`] from already-tokenized source tokens.
+/// Build a [`LineSignatureProfile`] from already-tokenized source tokens in one linear pass
+/// with zero intermediate `HashMap` or `String` allocations.
 ///
 /// Excludes comments, whitespace, and trivially short single-delimiter lines (such as lone `{` or `}`)
 /// so unrelated files do not accrue spurious line matches.
 pub fn build_line_signature_profile(tokens: &[SourceToken]) -> LineSignatureProfile {
-    let mut by_line: HashMap<usize, Vec<&SourceToken>> = HashMap::new();
+    if tokens.is_empty() {
+        return LineSignatureProfile::default();
+    }
+
+    let mut line_hashes: Vec<u64> = Vec::with_capacity((tokens.len() / 6).max(8));
+    let mut cur_line: u32 = 0;
+    let mut h: u64 = FNV_OFFSET;
+    let mut sig_bytes: u64 = 0;
+    let mut has_tok = false;
+    let mut has_non_punct = false;
+
     for tok in tokens {
         if matches!(tok.kind, TokenKind::Comment | TokenKind::Whitespace) {
             continue;
         }
-        by_line.entry(tok.line).or_default().push(tok);
+        if !has_tok {
+            cur_line = tok.line;
+            h = FNV_OFFSET;
+            sig_bytes = 0;
+            has_tok = true;
+            has_non_punct = false;
+        } else if tok.line != cur_line {
+            if has_non_punct {
+                line_hashes.push(mix64(h ^ sig_bytes));
+            }
+            cur_line = tok.line;
+            h = FNV_OFFSET;
+            sig_bytes = 0;
+            has_non_punct = false;
+        } else {
+            // Separate tokens on the same line with a single space, matching `hash_str_64(&sig)`.
+            h ^= u64::from(b' ');
+            h = h.wrapping_mul(FNV_PRIME);
+            sig_bytes += 1;
+        }
+
+        if tok.kind != TokenKind::Punctuation {
+            has_non_punct = true;
+        }
+        let bytes = tok.canonical.as_bytes();
+        h = fnv1a_update(h, bytes);
+        sig_bytes += bytes.len() as u64;
     }
 
-    let mut canonical_line_counts: HashMap<u64, usize> = HashMap::new();
-    let mut total_significant_lines: usize = 0;
+    if has_tok && has_non_punct {
+        line_hashes.push(mix64(h ^ sig_bytes));
+    }
 
-    for toks in by_line.values() {
-        // Skip trivial 1-token punctuation-only lines like `{`, `}`, `);`, etc.
-        let non_punct = toks
-            .iter()
-            .filter(|t| t.kind != TokenKind::Punctuation)
-            .count();
-        if non_punct == 0 {
-            continue;
-        }
-        let mut sig = String::with_capacity(toks.len() * 6);
-        for (idx, t) in toks.iter().enumerate() {
-            if idx > 0 {
-                sig.push(' ');
+    let total_significant_lines = line_hashes.len();
+    if total_significant_lines == 0 {
+        return LineSignatureProfile::default();
+    }
+
+    line_hashes.sort_unstable();
+    let mut sorted_line_counts: Vec<(u64, u32)> = Vec::with_capacity(line_hashes.len());
+    let mut iter = line_hashes.into_iter();
+    if let Some(mut prev) = iter.next() {
+        let mut count: u32 = 1;
+        for lh in iter {
+            if lh == prev {
+                count = count.saturating_add(1);
+            } else {
+                sorted_line_counts.push((prev, count));
+                prev = lh;
+                count = 1;
             }
-            sig.push_str(&t.canonical);
         }
-        let h = hash_str_64(&sig);
-        *canonical_line_counts.entry(h).or_insert(0) += 1;
-        total_significant_lines += 1;
+        sorted_line_counts.push((prev, count));
+    }
+    if sorted_line_counts.capacity() > sorted_line_counts.len().saturating_add(16) {
+        sorted_line_counts.shrink_to_fit();
     }
 
     LineSignatureProfile {
-        canonical_line_counts,
+        sorted_line_counts,
         total_significant_lines,
     }
 }
 
-/// Compare two [`LineSignatureProfile`]s using multiset Jaccard and asymmetric containment.
+/// Compare two [`LineSignatureProfile`]s using multiset Jaccard and asymmetric containment
+/// via a cache-friendly two-pointer merge.
 pub fn compare_line_profiles(
     left: &LineSignatureProfile,
     right: &LineSignatureProfile,
@@ -139,17 +222,21 @@ pub fn compare_line_profiles(
         };
     }
 
+    let a = &left.sorted_line_counts;
+    let b = &right.sorted_line_counts;
+    let mut i = 0;
+    let mut j = 0;
     let mut shared: usize = 0;
-    let (smaller, larger) = if left.canonical_line_counts.len() <= right.canonical_line_counts.len()
-    {
-        (&left.canonical_line_counts, &right.canonical_line_counts)
-    } else {
-        (&right.canonical_line_counts, &left.canonical_line_counts)
-    };
 
-    for (&h, &c1) in smaller {
-        if let Some(&c2) = larger.get(&h) {
-            shared += c1.min(c2);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Equal => {
+                shared += a[i].1.min(b[j].1) as usize;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
         }
     }
 
@@ -180,7 +267,9 @@ struct TokenRun {
     exact_raw_tokens: usize,
 }
 
-/// Extract merged [`MatchedPassage`] spans and token/line coverage between two tokenized documents.
+/// Extract merged [`MatchedPassage`] spans and token/line coverage between two tokenized documents,
+/// coalescing overlapping spans, capping to Top-20 longest/highest-similarity passages, and
+/// slicing long/minified lines cleanly around the matched token byte range.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_matched_passages(
     left_source: &str,
@@ -194,9 +283,47 @@ pub fn extract_matched_passages(
     kgram_size: usize,
     min_matched_tokens: usize,
 ) -> PassageExtraction {
+    let raw = extract_matched_passage_spans(
+        left_source,
+        right_source,
+        left_tokens,
+        right_tokens,
+        left_winnow,
+        right_winnow,
+        left_ast,
+        right_ast,
+        kgram_size,
+        min_matched_tokens,
+    );
+    let passages = materialize_passages(left_source, right_source, raw.spans);
+    PassageExtraction {
+        passages,
+        matched_tokens: raw.matched_tokens,
+        matched_lines: raw.matched_lines,
+        token_coverage_left: raw.token_coverage_left,
+        token_coverage_right: raw.token_coverage_right,
+    }
+}
+
+/// Extract deduplicated, Top-20-capped [`RawPassageSpan`]s and token/line coverage WITHOUT
+/// materializing any string excerpts. Call [`materialize_passages`] only after the pair passes
+/// the configured similarity threshold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_matched_passage_spans(
+    left_source: &str,
+    right_source: &str,
+    left_tokens: &[SourceToken],
+    right_tokens: &[SourceToken],
+    left_winnow: &WinnowProfile,
+    right_winnow: &WinnowProfile,
+    left_ast: Option<&AstProfile>,
+    right_ast: Option<&AstProfile>,
+    kgram_size: usize,
+    min_matched_tokens: usize,
+) -> RawPassageExtraction {
     if left_tokens.is_empty() || right_tokens.is_empty() {
-        return PassageExtraction {
-            passages: Vec::new(),
+        return RawPassageExtraction {
+            spans: Vec::new(),
             matched_tokens: 0,
             matched_lines: 0,
             token_coverage_left: 0.0,
@@ -236,17 +363,16 @@ pub fn extract_matched_passages(
             continue;
         }
         // Guard against hash collisions by confirming canonical tokens actually match.
-        let verified = (0..eff_k)
-            .all(|offset| left_tokens[l_seed + offset].canonical == right_tokens[r_seed + offset].canonical);
+        let verified = (0..eff_k).all(|offset| {
+            left_tokens[l_seed + offset].canonical == right_tokens[r_seed + offset].canonical
+        });
         if !verified {
             continue;
         }
 
         let diag = r_seed as isize - l_seed as isize;
         if let Some(existing) = visited_diags.get(&diag)
-            && existing
-                .iter()
-                .any(|&(s, e)| l_seed >= s && l_seed < e)
+            && existing.iter().any(|&(s, e)| l_seed >= s && l_seed < e)
         {
             continue;
         }
@@ -276,7 +402,9 @@ pub fn extract_matched_passages(
         let len = le - ls;
         extension_work = extension_work.saturating_add(len);
         let exact_raw_tokens = (0..len)
-            .filter(|&off| left_tokens[ls + off].raw == right_tokens[rs + off].raw)
+            .filter(|&off| {
+                left_tokens[ls + off].raw(left_source) == right_tokens[rs + off].raw(right_source)
+            })
             .count();
 
         runs.push(TokenRun {
@@ -315,7 +443,11 @@ pub fn extract_matched_passages(
     }
 
     // Sort by left position, then right position, and merge adjacent/slightly-gapped monotonic runs.
-    pruned.sort_by(|a, b| a.l_start.cmp(&b.l_start).then_with(|| a.r_start.cmp(&b.r_start)));
+    pruned.sort_by(|a, b| {
+        a.l_start
+            .cmp(&b.l_start)
+            .then_with(|| a.r_start.cmp(&b.r_start))
+    });
     let merged = merge_adjacent_runs(pruned, left_tokens, right_tokens);
 
     // Filter merged passages against `min_matched_tokens`.
@@ -327,10 +459,7 @@ pub fn extract_matched_passages(
         min_matched_tokens.max(1)
     };
 
-    let left_lines: Vec<&str> = left_source.lines().collect();
-    let right_lines: Vec<&str> = right_source.lines().collect();
-
-    let mut passages: Vec<MatchedPassage> = Vec::new();
+    let mut candidate_spans: Vec<RawPassageSpan> = Vec::new();
     let mut covered_left = vec![false; left_tokens.len()];
     let mut covered_right = vec![false; right_tokens.len()];
     let mut covered_left_lines: HashSet<usize> = HashSet::new();
@@ -347,10 +476,15 @@ pub fn extract_matched_passages(
         covered_left[run.l_start..run.l_end].fill(true);
         covered_right[run.r_start..run.r_end].fill(true);
 
-        let left_start_line = left_tokens[run.l_start].line;
-        let left_end_line = left_tokens[run.l_end - 1].end_line.max(left_start_line);
-        let right_start_line = right_tokens[run.r_start].line;
-        let right_end_line = right_tokens[run.r_end - 1].end_line.max(right_start_line);
+        let l_first = &left_tokens[run.l_start];
+        let l_last = &left_tokens[run.l_end - 1];
+        let r_first = &right_tokens[run.r_start];
+        let r_last = &right_tokens[run.r_end - 1];
+
+        let left_start_line = l_first.line as usize;
+        let left_end_line = (l_last.end_line as usize).max(left_start_line);
+        let right_start_line = r_first.line as usize;
+        let right_end_line = (r_last.end_line as usize).max(right_start_line);
 
         for ln in left_start_line..=left_end_line {
             covered_left_lines.insert(ln);
@@ -367,16 +501,18 @@ pub fn extract_matched_passages(
             MatchKind::RenamedIdentifiers
         };
 
-        passages.push(MatchedPassage {
+        candidate_spans.push(RawPassageSpan {
             left_start_line,
             left_end_line,
             right_start_line,
             right_end_line,
+            left_byte_start: l_first.byte_start as usize,
+            left_byte_end: l_last.byte_end as usize,
+            right_byte_start: r_first.byte_start as usize,
+            right_byte_end: r_last.byte_end as usize,
             matched_tokens: run.matched_tokens,
             similarity,
             match_kind,
-            left_excerpt: extract_excerpt(&left_lines, left_start_line, left_end_line),
-            right_excerpt: extract_excerpt(&right_lines, right_start_line, right_end_line),
         });
     }
 
@@ -385,6 +521,10 @@ pub fn extract_matched_passages(
     let token_coverage_left = covered_left_count as f64 / left_tokens.len() as f64;
     let token_coverage_right = covered_right_count as f64 / right_tokens.len() as f64;
 
+    // Deduplicate and coalesce overlapping `(left_start..=left_end, right_start..=right_end)` spans
+    // so minified 1-3 line bundles never produce hundreds of duplicate `L1..L1 <-> R1..R1` passages.
+    let mut spans = coalesce_overlapping_spans(candidate_spans);
+
     // Supplement with `StructuralAst` passages for matching AST subtrees not already covered by token runs.
     // Skip when token passages already cover almost the entire document pair.
     if (token_coverage_left < 0.85 || token_coverage_right < 0.85)
@@ -392,7 +532,7 @@ pub fn extract_matched_passages(
     {
         let ast_matches = find_similar_ast_subtrees(l_ast, r_ast, 0.72);
         for am in ast_matches {
-            let already_covered = passages.iter().any(|p| {
+            let already_covered = spans.iter().any(|p| {
                 let l_len = (am.left_end_line - am.left_start_line + 1).max(1);
                 let r_len = (am.right_end_line - am.right_start_line + 1).max(1);
                 let l_ov = overlap_inclusive(
@@ -413,27 +553,37 @@ pub fn extract_matched_passages(
                 for ln in am.left_start_line..=am.left_end_line {
                     covered_left_lines.insert(ln);
                 }
-                passages.push(MatchedPassage {
+                spans.push(RawPassageSpan {
                     left_start_line: am.left_start_line,
                     left_end_line: am.left_end_line,
                     right_start_line: am.right_start_line,
                     right_end_line: am.right_end_line,
+                    left_byte_start: 0,
+                    left_byte_end: 0,
+                    right_byte_start: 0,
+                    right_byte_end: 0,
                     matched_tokens: am.matched_events,
                     similarity: am.similarity.clamp(0.0, 1.0),
                     match_kind: MatchKind::StructuralAst,
-                    left_excerpt: extract_excerpt(&left_lines, am.left_start_line, am.left_end_line),
-                    right_excerpt: extract_excerpt(
-                        &right_lines,
-                        am.right_start_line,
-                        am.right_end_line,
-                    ),
                 });
             }
         }
     }
 
-    // Order passages cleanly by left_start_line, then descending matched_tokens.
-    passages.sort_by(|a, b| {
+    // Cap surviving passages to Top-20 longest/highest-similarity per pair.
+    if spans.len() > MAX_PASSAGES_PER_PAIR {
+        spans.sort_by(|a, b| {
+            b.matched_tokens
+                .cmp(&a.matched_tokens)
+                .then_with(|| b.similarity.total_cmp(&a.similarity))
+                .then_with(|| a.left_start_line.cmp(&b.left_start_line))
+                .then_with(|| a.right_start_line.cmp(&b.right_start_line))
+        });
+        spans.truncate(MAX_PASSAGES_PER_PAIR);
+    }
+
+    // Order surviving passages cleanly by left_start_line, right_start_line, then descending matched_tokens.
+    spans.sort_by(|a, b| {
         a.left_start_line
             .cmp(&b.left_start_line)
             .then_with(|| a.right_start_line.cmp(&b.right_start_line))
@@ -442,8 +592,8 @@ pub fn extract_matched_passages(
 
     let matched_tokens = covered_left_count.min(covered_right_count);
 
-    PassageExtraction {
-        passages,
+    RawPassageExtraction {
+        spans,
         matched_tokens,
         matched_lines: covered_left_lines.len(),
         token_coverage_left: token_coverage_left.clamp(0.0, 1.0),
@@ -451,43 +601,190 @@ pub fn extract_matched_passages(
     }
 }
 
+/// Deduplicate and coalesce overlapping `(left_start..=left_end, right_start..=right_end)` spans,
+/// prioritizing the longest and highest-similarity spans as canonical anchors.
+fn coalesce_overlapping_spans(mut candidates: Vec<RawPassageSpan>) -> Vec<RawPassageSpan> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+
+    // Longest & highest-similarity first so each coalesced cluster anchors its excerpt on its best run.
+    candidates.sort_by(|a, b| {
+        b.matched_tokens
+            .cmp(&a.matched_tokens)
+            .then_with(|| b.similarity.total_cmp(&a.similarity))
+            .then_with(|| a.left_start_line.cmp(&b.left_start_line))
+            .then_with(|| a.right_start_line.cmp(&b.right_start_line))
+    });
+
+    let mut kept: Vec<RawPassageSpan> = Vec::with_capacity(candidates.len().min(MAX_PASSAGES_PER_PAIR * 2));
+
+    for cand in candidates {
+        let mut merged_into_existing = false;
+        for existing in &mut kept {
+            let l_ov = overlap_inclusive(
+                cand.left_start_line,
+                cand.left_end_line,
+                existing.left_start_line,
+                existing.left_end_line,
+            );
+            let r_ov = overlap_inclusive(
+                cand.right_start_line,
+                cand.right_end_line,
+                existing.right_start_line,
+                existing.right_end_line,
+            );
+            if l_ov > 0 && r_ov > 0 {
+                let single_line_before = existing.left_start_line == existing.left_end_line
+                    && existing.right_start_line == existing.right_end_line;
+                existing.left_start_line = existing.left_start_line.min(cand.left_start_line);
+                existing.left_end_line = existing.left_end_line.max(cand.left_end_line);
+                existing.right_start_line = existing.right_start_line.min(cand.right_start_line);
+                existing.right_end_line = existing.right_end_line.max(cand.right_end_line);
+                // Preserve the best anchor's byte range for single-line minified passages so the
+                // ±64 B context slice centers on the longest matched run rather than a 100 KB line span.
+                if !single_line_before
+                    && existing.left_byte_end > existing.left_byte_start
+                    && cand.left_byte_end > cand.left_byte_start
+                {
+                    existing.left_byte_start = existing.left_byte_start.min(cand.left_byte_start);
+                    existing.left_byte_end = existing.left_byte_end.max(cand.left_byte_end);
+                    existing.right_byte_start = existing.right_byte_start.min(cand.right_byte_start);
+                    existing.right_byte_end = existing.right_byte_end.max(cand.right_byte_end);
+                }
+                existing.similarity = existing.similarity.max(cand.similarity);
+                merged_into_existing = true;
+                break;
+            }
+        }
+        if !merged_into_existing {
+            kept.push(cand);
+        }
+    }
+
+    kept
+}
+
+/// Materialize bounded side-by-side excerpts ONLY for surviving passage spans.
+pub(crate) fn materialize_passages(
+    left_source: &str,
+    right_source: &str,
+    spans: Vec<RawPassageSpan>,
+) -> Vec<MatchedPassage> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+
+    let mut passages = Vec::with_capacity(spans.len());
+    for span in spans {
+        let left_excerpt = extract_span_excerpt(
+            left_source,
+            span.left_start_line,
+            span.left_end_line,
+            span.left_byte_start,
+            span.left_byte_end,
+        );
+        let right_excerpt = extract_span_excerpt(
+            right_source,
+            span.right_start_line,
+            span.right_end_line,
+            span.right_byte_start,
+            span.right_byte_end,
+        );
+        passages.push(MatchedPassage {
+            left_start_line: span.left_start_line,
+            left_end_line: span.left_end_line,
+            right_start_line: span.right_start_line,
+            right_end_line: span.right_end_line,
+            matched_tokens: span.matched_tokens,
+            similarity: span.similarity,
+            match_kind: span.match_kind,
+            left_excerpt,
+            right_excerpt,
+        });
+    }
+    passages
+}
+
+/// Zero-HashMap two-pointer merge join over pre-sorted `(hash, token_start)` vectors on both
+/// [`WinnowProfile`]s, prioritizing rarest shared fingerprint hashes first.
 fn collect_winnow_seeds(
     left_winnow: &WinnowProfile,
     right_winnow: &WinnowProfile,
 ) -> Vec<(usize, usize)> {
-    let mut right_by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
-    for fp in &right_winnow.fingerprints {
-        right_by_hash.entry(fp.hash).or_default().push(fp.token_start);
+    let left_owned: Cow<'_, [(u64, u32)]> = if !left_winnow.sorted_hash_positions.is_empty()
+        || left_winnow.fingerprints.is_empty()
+    {
+        Cow::Borrowed(&left_winnow.sorted_hash_positions)
+    } else {
+        let mut v: Vec<(u64, u32)> = left_winnow
+            .fingerprints
+            .iter()
+            .map(|fp| (fp.hash, u32::try_from(fp.token_start).unwrap_or(u32::MAX)))
+            .collect();
+        v.sort_unstable();
+        Cow::Owned(v)
+    };
+
+    let right_owned: Cow<'_, [(u64, u32)]> = if !right_winnow.sorted_hash_positions.is_empty()
+        || right_winnow.fingerprints.is_empty()
+    {
+        Cow::Borrowed(&right_winnow.sorted_hash_positions)
+    } else {
+        let mut v: Vec<(u64, u32)> = right_winnow
+            .fingerprints
+            .iter()
+            .map(|fp| (fp.hash, u32::try_from(fp.token_start).unwrap_or(u32::MAX)))
+            .collect();
+        v.sort_unstable();
+        Cow::Owned(v)
+    };
+
+    let lp = left_owned.as_ref();
+    let rp = right_owned.as_ref();
+    if lp.is_empty() || rp.is_empty() {
+        return Vec::new();
     }
 
-    let mut left_by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
-    for fp in &left_winnow.fingerprints {
-        if right_by_hash.contains_key(&fp.hash) {
-            left_by_hash.entry(fp.hash).or_default().push(fp.token_start);
+    let mut shared_groups: Vec<(usize, Range<usize>, Range<usize>)> = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+
+    while i < lp.len() && j < rp.len() {
+        match lp[i].0.cmp(&rp[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                let h = lp[i].0;
+                let i_start = i;
+                while i < lp.len() && lp[i].0 == h {
+                    i += 1;
+                }
+                let j_start = j;
+                while j < rp.len() && rp[j].0 == h {
+                    j += 1;
+                }
+                let product = (i - i_start).saturating_mul(j - j_start);
+                shared_groups.push((product, i_start..i, j_start..j));
+            }
         }
     }
 
     // Prioritize rarest (most distinctive) shared fingerprints first so true alignment anchors
     // are always extended before repetitive boilerplate (e.g., SQL `INSERT` rows).
-    let mut shared_entries: Vec<(usize, Vec<usize>, &Vec<usize>)> = left_by_hash
-        .into_iter()
-        .filter_map(|(hash, l_starts)| {
-            let r_starts = right_by_hash.get(&hash)?;
-            let product = l_starts.len().saturating_mul(r_starts.len());
-            Some((product, l_starts, r_starts))
-        })
-        .collect();
-    shared_entries.sort_unstable_by_key(|(product, _, _)| *product);
+    shared_groups.sort_unstable_by_key(|(product, _, _)| *product);
 
-    let mut seeds = Vec::with_capacity(shared_entries.len().min(MAX_TOTAL_SEEDS));
-    for (product, l_starts, r_starts) in shared_entries {
+    let mut seeds = Vec::with_capacity(shared_groups.len().min(MAX_TOTAL_SEEDS));
+    for (product, l_range, r_range) in shared_groups {
         if seeds.len() >= MAX_TOTAL_SEEDS {
             break;
         }
+        let l_slice = &lp[l_range];
+        let r_slice = &rp[r_range];
         if product <= MAX_SEED_PAIRS_PER_HASH {
-            for &ls in &l_starts {
-                for &rs in r_starts {
-                    seeds.push((ls, rs));
+            for &(_, ls) in l_slice {
+                for &(_, rs) in r_slice {
+                    seeds.push((ls as usize, rs as usize));
                     if seeds.len() >= MAX_TOTAL_SEEDS {
                         return seeds;
                     }
@@ -495,11 +792,11 @@ fn collect_winnow_seeds(
             }
         } else {
             // Subsample evenly to stay fast on pathological repetitive boilerplate.
-            let l_step = (l_starts.len() / 12).max(1);
-            let r_step = (r_starts.len() / 10).max(1);
-            for &ls in l_starts.iter().step_by(l_step).take(12) {
-                for &rs in r_starts.iter().step_by(r_step).take(10) {
-                    seeds.push((ls, rs));
+            let l_step = (l_slice.len() / 12).max(1);
+            let r_step = (r_slice.len() / 10).max(1);
+            for &(_, ls) in l_slice.iter().step_by(l_step).take(12) {
+                for &(_, rs) in r_slice.iter().step_by(r_step).take(10) {
+                    seeds.push((ls as usize, rs as usize));
                     if seeds.len() >= MAX_TOTAL_SEEDS {
                         return seeds;
                     }
@@ -515,8 +812,14 @@ fn collect_direct_kgram_seeds(
     right_tokens: &[SourceToken],
     k: usize,
 ) -> Vec<(usize, usize)> {
-    let l_tok_h: Vec<u64> = left_tokens.iter().map(|t| hash_str_64(&t.canonical)).collect();
-    let r_tok_h: Vec<u64> = right_tokens.iter().map(|t| hash_str_64(&t.canonical)).collect();
+    let l_tok_h: Vec<u64> = left_tokens
+        .iter()
+        .map(|t| hash_str_64(t.canonical.as_ref()))
+        .collect();
+    let r_tok_h: Vec<u64> = right_tokens
+        .iter()
+        .map(|t| hash_str_64(t.canonical.as_ref()))
+        .collect();
     let l_kg = rolling_kgram_hashes(&l_tok_h, k);
     let r_kg = rolling_kgram_hashes(&r_tok_h, k);
 
@@ -561,12 +864,15 @@ fn merge_adjacent_runs(
                 let added_exact = run.exact_raw_tokens.saturating_sub(overlap);
 
                 let cand_matched = prev.matched_tokens + added_matched;
-                let cand_span = (new_l_end - prev.l_start).max(new_r_end - prev.r_start).max(1);
+                let cand_span = (new_l_end - prev.l_start)
+                    .max(new_r_end - prev.r_start)
+                    .max(1);
                 if cand_matched * 2 >= cand_span {
                     prev.l_end = new_l_end;
                     prev.r_end = new_r_end;
                     prev.matched_tokens = cand_matched.min(cand_span);
-                    prev.exact_raw_tokens = (prev.exact_raw_tokens + added_exact).min(prev.matched_tokens);
+                    prev.exact_raw_tokens =
+                        (prev.exact_raw_tokens + added_exact).min(prev.matched_tokens);
                     merged_into_existing = true;
                     break;
                 }
@@ -624,7 +930,165 @@ fn overlap_inclusive(a_start: usize, a_end: usize, b_start: usize, b_end: usize)
     }
 }
 
-/// Extract a clean 1-based inclusive line range excerpt, gracefully capping very long passages.
+#[inline]
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[inline]
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Slice a single minified/long line around `[match_byte_start..match_byte_end]` with ±64 B context,
+/// strictly preserving UTF-8 character boundaries and capping total output length.
+fn slice_long_line_around_match(
+    source: &str,
+    line_start: usize,
+    line_end: usize,
+    match_byte_start: usize,
+    match_byte_end: usize,
+) -> String {
+    let line_len = line_end.saturating_sub(line_start);
+    if line_len <= LONG_LINE_BYTE_THRESHOLD {
+        return source[line_start..line_end].to_string();
+    }
+
+    let has_anchor = match_byte_end > match_byte_start
+        && match_byte_start >= line_start
+        && match_byte_start < line_end;
+
+    let (slice_start, slice_end) = if has_anchor {
+        let m_start = match_byte_start.clamp(line_start, line_end);
+        let m_end = match_byte_end.clamp(m_start, line_end);
+        let raw_start = m_start.saturating_sub(LONG_LINE_CONTEXT_BYTES).max(line_start);
+        let s = ceil_char_boundary(source, raw_start).min(line_end);
+        let raw_end = m_end
+            .saturating_add(LONG_LINE_CONTEXT_BYTES)
+            .min(s.saturating_add(MAX_LONG_LINE_EXCERPT_BYTES))
+            .min(line_end);
+        let e = floor_char_boundary(source, raw_end).max(s);
+        (s, e)
+    } else {
+        let s = line_start;
+        let e = floor_char_boundary(source, line_start.saturating_add(MAX_LONG_LINE_EXCERPT_BYTES).min(line_end)).max(s);
+        (s, e)
+    };
+
+    let prefix = if slice_start > line_start { "..." } else { "" };
+    let suffix = if slice_end < line_end { "..." } else { "" };
+    let mut out = String::with_capacity(prefix.len() + (slice_end - slice_start) + suffix.len());
+    out.push_str(prefix);
+    out.push_str(&source[slice_start..slice_end]);
+    out.push_str(suffix);
+    out
+}
+
+/// Extract a bounded excerpt directly from `source` for 1-based inclusive `start_line..=end_line`
+/// without splitting the entire document into `Vec<&str>`. Long/minified lines (`> 512` bytes) are
+/// sliced UTF-8-safely around `[byte_start..byte_end]` with ±64 B context.
+pub(crate) fn extract_span_excerpt(
+    source: &str,
+    start_line: usize,
+    end_line: usize,
+    byte_start: usize,
+    byte_end: usize,
+) -> String {
+    if source.is_empty() || start_line == 0 || end_line < start_line {
+        return String::new();
+    }
+
+    let bytes = source.as_bytes();
+
+    // Fast O(line_len) zero-scan path when a single-line span has a valid token byte anchor.
+    if start_line == end_line && byte_end > byte_start && byte_start < bytes.len() {
+        let line_start = memrchr(b'\n', &bytes[..byte_start]).map_or(0, |pos| pos + 1);
+        let raw_line_end = memchr(b'\n', &bytes[byte_start..])
+            .map_or(bytes.len(), |off| byte_start + off);
+        let line_end = if raw_line_end > line_start && bytes[raw_line_end - 1] == b'\r' {
+            raw_line_end - 1
+        } else {
+            raw_line_end
+        };
+        return slice_long_line_around_match(source, line_start, line_end, byte_start, byte_end);
+    }
+
+    // Stream newline positions directly with SIMD `memchr_iter` to collect only `start_line..=end_line`.
+    let mut cur_line: usize = 1;
+    let mut line_start: usize = 0;
+    let mut out = String::new();
+    let mut emitted_lines: usize = 0;
+    let mut matched_lines_seen: usize = 0;
+
+    let mut nl_iter = memchr_iter(b'\n', bytes);
+    loop {
+        let (raw_end, next_start, at_eof) = match nl_iter.next() {
+            Some(pos) => (pos, pos + 1, false),
+            None => {
+                if line_start >= bytes.len() {
+                    break;
+                }
+                (bytes.len(), bytes.len(), true)
+            }
+        };
+
+        if cur_line >= start_line && cur_line <= end_line {
+            matched_lines_seen += 1;
+            if emitted_lines < MAX_EXCERPT_LINES {
+                let line_end = if raw_end > line_start && bytes[raw_end - 1] == b'\r' {
+                    raw_end - 1
+                } else {
+                    raw_end
+                };
+
+                let line_len = line_end.saturating_sub(line_start);
+                let line_piece: Cow<'_, str> = if line_len > LONG_LINE_BYTE_THRESHOLD {
+                    Cow::Owned(slice_long_line_around_match(
+                        source, line_start, line_end, byte_start, byte_end,
+                    ))
+                } else {
+                    Cow::Borrowed(&source[line_start..line_end])
+                };
+
+                if emitted_lines > 0 {
+                    out.push('\n');
+                }
+                if out.len() + line_piece.len() > MAX_EXCERPT_BYTES {
+                    // Count remaining lines in the requested span without allocating.
+                    let remaining_est = end_line.saturating_sub(cur_line).saturating_add(1);
+                    out.push_str(&format!("... (+{remaining_est} more lines)"));
+                    return out;
+                }
+                out.push_str(&line_piece);
+                emitted_lines += 1;
+            }
+        }
+
+        if cur_line >= end_line || at_eof {
+            break;
+        }
+        cur_line += 1;
+        line_start = next_start;
+    }
+
+    if matched_lines_seen > emitted_lines {
+        let omitted = matched_lines_seen - emitted_lines;
+        out.push_str(&format!("\n... (+{omitted} more lines)"));
+    }
+
+    out
+}
+
+/// Extract a clean 1-based inclusive line range excerpt, gracefully capping very long passages
+/// and slicing minified/long lines (`> 512` bytes) on safe UTF-8 boundaries.
 pub fn extract_excerpt(lines: &[&str], start_line: usize, end_line: usize) -> String {
     if lines.is_empty() || start_line == 0 || end_line < start_line {
         return String::new();
@@ -643,12 +1107,21 @@ pub fn extract_excerpt(lines: &[&str], start_line: usize, end_line: usize) -> St
         if offset > 0 {
             out.push('\n');
         }
-        if out.len() + line.len() > MAX_EXCERPT_BYTES {
+        let line_slice: Cow<'_, str> = if line.len() > LONG_LINE_BYTE_THRESHOLD {
+            let cut = floor_char_boundary(line, MAX_LONG_LINE_EXCERPT_BYTES);
+            let mut truncated = String::with_capacity(cut + 3);
+            truncated.push_str(&line[..cut]);
+            truncated.push_str("...");
+            Cow::Owned(truncated)
+        } else {
+            Cow::Borrowed(line)
+        };
+        if out.len() + line_slice.len() > MAX_EXCERPT_BYTES {
             let remaining = total_lines.saturating_sub(offset);
             out.push_str(&format!("... (+{remaining} more lines)"));
             return out;
         }
-        out.push_str(line);
+        out.push_str(&line_slice);
     }
 
     if total_lines > take_lines {

@@ -328,14 +328,26 @@ pub fn validate_sqlite_bytes(bytes: &[u8]) -> SqliteResult<()> {
 
 /// Compute lowercase hex `(sha256, blake3)` forensic digests over a byte slice.
 pub fn compute_digests(bytes: &[u8]) -> (String, String) {
-    let mut sha = Sha256::new();
-    sha.update(bytes);
-    let sha_bytes = sha.finalize();
-    let sha_hex = encode_hex_lower(&sha_bytes);
-
-    let b3 = blake3::hash(bytes);
-    let b3_hex = b3.to_hex().to_string();
-    (sha_hex, b3_hex)
+    const PARALLEL_THRESHOLD: usize = 128 * 1024;
+    let calc_sha = || {
+        let mut sha = Sha256::new();
+        sha.update(bytes);
+        encode_hex_lower(&sha.finalize())
+    };
+    let calc_b3 = || {
+        if bytes.len() >= PARALLEL_THRESHOLD {
+            let mut h = blake3::Hasher::new();
+            h.update_rayon(bytes);
+            h.finalize().to_hex().to_string()
+        } else {
+            blake3::hash(bytes).to_hex().to_string()
+        }
+    };
+    if bytes.len() >= PARALLEL_THRESHOLD {
+        rayon::join(calc_sha, calc_b3)
+    } else {
+        (calc_sha(), calc_b3())
+    }
 }
 
 /// Stream-hash a file on disk to compute `(file_size, sha256_hex, blake3_hex)` without loading
@@ -392,6 +404,9 @@ pub fn open_readonly(path: &Path) -> SqliteResult<Connection> {
 
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.pragma_update(None, "query_only", true)?;
+    let _ = conn.execute_batch(
+        "PRAGMA mmap_size = 268435456; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;",
+    );
     Ok(conn)
 }
 

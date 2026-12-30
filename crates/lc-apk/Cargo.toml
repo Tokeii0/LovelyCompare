@@ -18,8 +18,10 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 encoding_rs = { workspace = true }
 
-# Pure-Rust cryptographic digests (chain-of-custody & certificate fingerprints)
-blake3 = "1"
+# Pure-Rust cryptographic digests, parallelism & mmap (chain-of-custody & fast DEX/APK parsing)
+blake3 = { workspace = true }
+rayon = { workspace = true }
+memmap2 = { workspace = true }
 sha2 = "0.11"
 sha1 = "0.11"
 

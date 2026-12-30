@@ -83,35 +83,53 @@ pub fn compute<'a>(input: &'a str, limit: usize) -> usize {
     assert!(!tokens.iter().any(|t| t.kind == TokenKind::Comment));
     assert!(!tokens.iter().any(|t| t.kind == TokenKind::Whitespace));
 
-    let fn_tok = tokens.iter().find(|t| t.raw == "fn").unwrap();
+    let fn_tok = tokens.iter().find(|t| t.raw(rust_code) == "fn").unwrap();
     assert_eq!(fn_tok.kind, TokenKind::Keyword);
     assert_eq!(fn_tok.canonical, "fn");
     assert_eq!(fn_tok.line, 3);
 
-    let ident_tok = tokens.iter().find(|t| t.raw == "compute").unwrap();
+    let ident_tok = tokens
+        .iter()
+        .find(|t| t.raw(rust_code) == "compute")
+        .unwrap();
     assert_eq!(ident_tok.kind, TokenKind::Identifier);
     assert_eq!(ident_tok.canonical, "$ID");
     assert_eq!(ident_tok.line, 3);
 
     // Rust lifetime `'a` must NOT swallow the rest of the line as a char literal!
-    let lt_tok = tokens.iter().find(|t| t.raw == "'a").unwrap();
+    let lt_tok = tokens.iter().find(|t| t.raw(rust_code) == "'a").unwrap();
     assert_eq!(lt_tok.line, 3);
-    assert!(tokens.iter().any(|t| t.raw == "limit" && t.line == 3));
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.raw(rust_code) == "limit" && t.line == 3)
+    );
 
     // Raw string and char literal both canonicalize to `$STR`.
-    let raw_str = tokens.iter().find(|t| t.raw.contains("raw string")).unwrap();
+    let raw_str = tokens
+        .iter()
+        .find(|t| t.raw(rust_code).contains("raw string"))
+        .unwrap();
     assert_eq!(raw_str.canonical, "$STR");
     assert_eq!(raw_str.line, 4);
 
-    let char_lit = tokens.iter().find(|t| t.raw == "'x'").unwrap();
+    let char_lit = tokens.iter().find(|t| t.raw(rust_code) == "'x'").unwrap();
     assert_eq!(char_lit.canonical, "$STR");
     assert_eq!(char_lit.line, 5);
 
     // Python: `#` is comment, `//` is floor division operator (NOT a comment!).
     let py_code = "# comment\ndef mid(a, b):\n    return (a + b) // 2\n";
     let py_toks = tokenize(py_code, SourceLanguage::Python, TokenizerOptions::default());
-    assert!(py_toks.iter().any(|t| t.raw == "//" && t.kind == TokenKind::Operator));
-    assert!(py_toks.iter().any(|t| t.raw == "2" && t.canonical == "$NUM" && t.line == 3));
+    assert!(
+        py_toks
+            .iter()
+            .any(|t| t.raw(py_code) == "//" && t.kind == TokenKind::Operator)
+    );
+    assert!(
+        py_toks
+            .iter()
+            .any(|t| t.raw(py_code) == "2" && t.canonical == "$NUM" && t.line == 3)
+    );
 
     // SQL `--` comments and XML `<!-- -->` comments stripped cleanly.
     let sql_toks = tokenize(
@@ -122,12 +140,9 @@ pub fn compute<'a>(input: &'a str, limit: usize) -> usize {
     assert_eq!(sql_toks[0].canonical, "select");
     assert_eq!(sql_toks[0].line, 2);
 
-    let xml_toks = tokenize(
-        "<!-- hidden -->\n<node attr=\"1\">ok</node>",
-        SourceLanguage::XmlHtml,
-        TokenizerOptions::default(),
-    );
-    assert_eq!(xml_toks[0].raw, "<");
+    let xml_code = "<!-- hidden -->\n<node attr=\"1\">ok</node>";
+    let xml_toks = tokenize(xml_code, SourceLanguage::XmlHtml, TokenizerOptions::default());
+    assert_eq!(xml_toks[0].raw(xml_code), "<");
     assert_eq!(xml_toks[0].line, 2);
 }
 
@@ -2226,13 +2241,18 @@ export function renderCheckinTable(staffList, totalDays, offDays) {
 
     let dir = tempdir().expect("tempdir");
 
-    // Pack BOTH `.js.gz` and `.html.gz` (plus a coexisting `.js`!) inside a `.zip`, mirroring `html.zip`.
+    // Pack standalone `.html.gz` + standalone `.js.gz` (no plain sibling), an identical pre-compressed
+    // sibling pair (`attendance-A1B2.js` + `attendance-A1B2.js.gz`), and a diverging sibling pair!
     let js_gz = gzip_bytes(orig_js.as_bytes());
+    let renamed_js_gz = gzip_bytes(renamed_js.as_bytes());
     let html_gz = gzip_bytes(html_doc.as_bytes());
     let zip_bytes = build_zip_bytes(&[
         ("html/index.html.gz", &html_gz),
+        ("html/static/js/standalone-C3D4.js.gz", &js_gz),
         ("html/static/js/attendance-A1B2.js.gz", &js_gz),
         ("html/static/js/attendance-A1B2.js", orig_js.as_bytes()),
+        ("html/static/js/diverging-E5F6.js", orig_js.as_bytes()),
+        ("html/static/js/diverging-E5F6.js.gz", &renamed_js_gz),
     ]);
     let zip_path = dir.path().join("web_bundle.zip");
     fs::write(&zip_path, &zip_bytes).expect("write zip");
@@ -2247,7 +2267,7 @@ export function renderCheckinTable(staffList, totalDays, offDays) {
 
     let cfg = SimilarityConfig::default();
 
-    // Compare standalone `.js.gz` against `web_bundle.zip` containing `attendance-A1B2.js.gz` & `.js`!
+    // Compare standalone `.js.gz` against `web_bundle.zip`!
     let report = compare_batch_directories(
         &[CodeSource::path(&single_gz)],
         &[CodeSource::path(&zip_path)],
@@ -2259,17 +2279,40 @@ export function renderCheckinTable(staffList, totalDays, offDays) {
 
     assert_eq!(report.left_file_count, 1);
     assert_eq!(
-        report.right_file_count, 3,
-        "expected index.html.gz, attendance.js.gz, and attendance.js all extracted"
+        report.right_file_count, 5,
+        "expected identical attendance-A1B2.js.gz sibling deduplicated while keeping index.html.gz, standalone.js.gz, attendance.js, and both diverging files"
     );
-    // Verify inner language inference: `.js.gz` -> JavaScript, `.html.gz` -> XmlHtml!
+    // Identical pre-compressed sibling must be recorded in skipped_files and NOT duplicated in manifest.
+    assert!(
+        report
+            .skipped_files
+            .iter()
+            .any(|s| s.contains("attendance-A1B2.js.gz!") && s.contains("sibling")),
+        "expected identical pre-compressed sibling skip record: {:?}",
+        report.skipped_files
+    );
+    assert!(
+        !report
+            .evidence_manifest
+            .iter()
+            .any(|e| e.id.contains("attendance-A1B2.js.gz!")),
+        "identical pre-compressed sibling should not be duplicated in manifest"
+    );
+    // Verify inner language inference: standalone `.js.gz` -> JavaScript, `.html.gz` -> XmlHtml,
+    // and diverging `.js.gz` -> retained!
+    assert!(
+        report.evidence_manifest.iter().any(|e| {
+            e.id.contains("standalone-C3D4.js.gz!") && e.language == SourceLanguage::JavaScript
+        }),
+        "expected standalone nested .js.gz to infer JavaScript language: {:?}",
+        report.evidence_manifest
+    );
     assert!(
         report
             .evidence_manifest
             .iter()
-            .any(|e| e.id.contains("attendance-A1B2.js.gz!") && e.language == SourceLanguage::JavaScript),
-        "expected nested .js.gz to infer JavaScript language: {:?}",
-        report.evidence_manifest
+            .any(|e| e.id.contains("diverging-E5F6.js.gz!") && e.language == SourceLanguage::JavaScript),
+        "expected diverging .js.gz sibling to be retained"
     );
     assert!(
         report
@@ -2282,7 +2325,7 @@ export function renderCheckinTable(staffList, totalDays, offDays) {
         report
             .matches
             .iter()
-            .any(|m| m.right_id.contains("attendance-A1B2.js.gz!") && m.breakdown.overall >= 0.75),
+            .any(|m| m.right_id.contains("standalone-C3D4.js.gz!") && m.breakdown.overall >= 0.75),
         "expected high similarity match against decompressed nested .js.gz: {:?}",
         report.matches
     );
@@ -2594,10 +2637,18 @@ fn real_corpus_e_similarity_integration_smoke() {
             "expected html.zip to extract web bundle files"
         );
         assert!(
-            rep.evidence_manifest
+            rep.skipped_files
                 .iter()
-                .any(|e| e.id.contains(".js.gz!") || e.id.contains(".html.gz!")),
-            "expected decompressed .js.gz / .html.gz entries in html.zip manifest"
+                .any(|s| s.contains(".js.gz!") || s.contains(".html.gz!"))
+                || rep
+                    .evidence_manifest
+                    .iter()
+                    .any(|e| e.id.contains(".js.gz!") || e.id.contains(".html.gz!")),
+            "expected .js.gz / .html.gz pre-compressed siblings in html.zip to be inspected and deduplicated cleanly"
+        );
+        assert!(
+            rep.matches.iter().all(|m| m.passages.len() <= 20),
+            "expected every match to be bounded to <= 20 coalesced passages"
         );
         assert!(
             !rep.matches.is_empty() && rep.matches[0].breakdown.overall >= 0.80,
@@ -2723,6 +2774,324 @@ fn real_corpus_e_similarity_integration_smoke() {
             "expected nginx default.conf match in extracted OCI directory"
         );
     }
+}
+
+#[test]
+fn minified_single_line_js_coalesces_passages_and_slices_utf8_safely() {
+    // Build two 12 KB single-line minified JS bundles containing 40 repeated/reordered function blocks
+    // plus multi-byte CJK/emoji string literals to verify coalescing, Top-20 cap, and UTF-8 slicing.
+    let mut left_js = String::from("/* 头部注释🚀 */");
+    let mut right_js = String::from("/* 变更注释🎯 */");
+    for i in 0..40 {
+        let l_fn = format!(
+            "function fn_{i}(a,b,c){{const msg=\"中文消息_{i}_🚀\";let x=a*b+c+{i};if(x>10){{return msg.length+x;}}return x-1;}}"
+        );
+        left_js.push_str(&l_fn);
+    }
+    // Reverse block order on right side so runs sit on distinct diagonals (preventing diag_delta merge!).
+    for i in (0..40).rev() {
+        let r_fn = format!(
+            "function renamed_{i}(p,q,r){{const txt=\"中文文本_{i}_🎯\";let y=p*q+r+{i};if(y>10){{return txt.length+y;}}return y-1;}}"
+        );
+        right_js.push_str(&r_fn);
+    }
+    assert!(!left_js.contains('\n') && left_js.len() > 4000);
+
+    let cfg = SimilarityConfig {
+        threshold: 0.30,
+        ..SimilarityConfig::default()
+    };
+    let m = compare_code_pair(
+        "bundle_a.min.js",
+        &left_js,
+        Some("js"),
+        "bundle_b.min.js",
+        &right_js,
+        Some("js"),
+        &cfg,
+    );
+    assert!(m.breakdown.overall >= 0.50, "got {:.3}", m.breakdown.overall);
+    assert!(
+        m.passages.len() == 1,
+        "all single-line L1..L1 <-> R1..R1 spans must coalesce into 1 passage, got {}",
+        m.passages.len()
+    );
+    let p = &m.passages[0];
+    assert_eq!(p.left_start_line, 1);
+    assert_eq!(p.left_end_line, 1);
+    assert!(
+        p.left_excerpt.len() <= 600 && p.right_excerpt.len() <= 600,
+        "minified line excerpt must be sliced compactly around matched bytes, got left={} right={}",
+        p.left_excerpt.len(),
+        p.right_excerpt.len()
+    );
+    assert!(p.left_excerpt.contains("..."));
+    assert!(p.right_excerpt.contains("..."));
+}
+
+#[test]
+fn trivial_vite_svg_stubs_do_not_explode_cartesian_matrix_and_exact_still_matches() {
+    let mut left_sources = Vec::new();
+    let mut right_sources = Vec::new();
+    for i in 0..30 {
+        let l_svg = format!(
+            "const t=\"data:image/svg+xml,%3csvg%20id='{i}'%3e%3cpath%20d='M{i}'/%3e%3c/svg%3e\";export{{t as default}};"
+        );
+        left_sources.push(CodeSource::memory(
+            format!("icon_l_{i}.js"),
+            l_svg.clone(),
+            Some("js"),
+        ));
+        // Only icon 0 is byte-identical on right; icons 1..30 have different SVG payloads!
+        let r_svg = if i == 0 {
+            l_svg
+        } else {
+            format!(
+                "const e=\"data:image/svg+xml,%3csvg%20id='diff_{i}'%3e%3cpath%20d='L{i}'/%3e%3c/svg%3e\";export{{e as default}};"
+            )
+        };
+        right_sources.push(CodeSource::memory(
+            format!("icon_r_{i}.js"),
+            r_svg,
+            Some("js"),
+        ));
+    }
+
+    let cfg = SimilarityConfig {
+        threshold: 0.30,
+        ..SimilarityConfig::default()
+    };
+    let rep = compare_batch_directories(&left_sources, &right_sources, &cfg, None, None)
+        .expect("stub batch scan");
+    assert_eq!(rep.left_file_count, 30);
+    assert_eq!(rep.right_file_count, 30);
+    // Must match ONLY the single exact BLAKE3 match (icon 0), NOT 30x30 = 900 bogus stub pairs!
+    assert_eq!(
+        rep.matches.len(),
+        1,
+        "expected only 1 exact SVG stub match instead of Cartesian blowup, got {}",
+        rep.matches.len()
+    );
+    assert!(rep.matches[0].left_id.contains("icon_l_0.js"));
+    assert!(rep.matches[0].right_id.contains("icon_r_0.js"));
+}
+
+#[test]
+fn inverted_index_df_pruning_and_streaming_json_writer_parity() {
+    // Verify DF pruning drops boilerplate hash appearing in >64 docs while keeping rare hashes.
+    let mut profiles = Vec::new();
+    for i in 0..80usize {
+        let code = format!(
+            "pub fn common_header(x: i32) -> i32 {{ x + 1 }}\npub fn unique_fn_{i}(a: i32, b: i32) -> i32 {{ let v = a * {c1} + b * {c2}; if v > {c3} {{ v - {c1} }} else {{ v + {c2} }} }}",
+            c1 = i + 1,
+            c2 = i + 7,
+            c3 = i + 13
+        );
+        let toks = tokenize(&code, SourceLanguage::Rust, TokenizerOptions::default());
+        profiles.push(winnow_tokens(&toks, 5, 4));
+    }
+    let refs: Vec<&lc_plagiarism::WinnowProfile> = profiles.iter().collect();
+    let idx = lc_plagiarism::InvertedIndex::build(&refs);
+    assert!(
+        idx.pruned_postings_count() >= 1,
+        "expected boilerplate postings appearing in all 80 docs to be pruned"
+    );
+
+    // Verify `write_forensic_json` produces identical JSON to `export_forensic_json`.
+    let report = compare_batch_directories(
+        &[CodeSource::memory(
+            "a.rs",
+            "pub fn compute(a: i32, b: i32) -> i32 { let mut s = 0; for i in 0..a { s += i * b; } s }",
+            Some("rs"),
+        )],
+        &[CodeSource::memory(
+            "b.rs",
+            "pub fn calc(x: i32, y: i32) -> i32 { let mut t = 0; for k in 0..x { t += k * y; } t }",
+            Some("rs"),
+        )],
+        &SimilarityConfig::default(),
+        None,
+        None,
+    )
+    .expect("batch report");
+
+    let json_str = export_forensic_json(&report).expect("export json");
+    let mut streamed = Vec::new();
+    lc_plagiarism::write_forensic_json(&mut streamed, &report).expect("stream json");
+    assert_eq!(String::from_utf8(streamed).unwrap(), json_str);
+}
+
+#[test]
+#[ignore = "Release-mode performance benchmark against E:\\相似性\\样本\\html.zip vs 检材\\html.zip at th=0.30"]
+fn bench_real_corpus_html_zip_th030() {
+    let left = std::path::Path::new(r"E:\相似性\样本\html.zip");
+    let right = std::path::Path::new(r"E:\相似性\检材\html.zip");
+    if !left.is_file() || !right.is_file() {
+        return;
+    }
+    let cfg = SimilarityConfig {
+        threshold: 0.30,
+        ..SimilarityConfig::default()
+    };
+    let rep = compare_batch_directories(
+        &[CodeSource::path(left)],
+        &[CodeSource::path(right)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("html.zip th=0.30");
+    let total_passages: usize = rep.matches.iter().map(|m| m.passages.len()).sum();
+    let max_passages: usize = rep.matches.iter().map(|m| m.passages.len()).max().unwrap_or(0);
+    let json = export_forensic_json(&rep).expect("json");
+    let html = export_forensic_html(&rep, ThemeId::default(), Locale::EnUs);
+    eprintln!(
+        "[BENCH html.zip th=0.30] left={} right={} candidates={} matches={} passages={} (max/pair={}) json={}KB html={}KB elapsed={}ms",
+        rep.left_file_count,
+        rep.right_file_count,
+        rep.candidate_pairs_evaluated,
+        rep.matches.len(),
+        total_passages,
+        max_passages,
+        json.len() / 1024,
+        html.len() / 1024,
+        rep.elapsed_ms
+    );
+    assert!(max_passages <= 20);
+    assert!(!rep.matches.is_empty());
+}
+
+#[test]
+#[ignore = "Release-mode performance benchmark against E:\\相似性\\样本\\project vs 检材\\project at th=1.0"]
+fn bench_real_corpus_project_th100() {
+    let left = std::path::Path::new(r"E:\相似性\样本\project");
+    let right = std::path::Path::new(r"E:\相似性\检材\project");
+    if !left.is_dir() || !right.is_dir() {
+        return;
+    }
+    let cfg = SimilarityConfig {
+        threshold: 1.0,
+        enable_ast: false,
+        ..SimilarityConfig::default()
+    };
+    let rep = compare_batch_directories(
+        &[CodeSource::path(left)],
+        &[CodeSource::path(right)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("project th=1.0 --no-ast");
+    let total_passages: usize = rep.matches.iter().map(|m| m.passages.len()).sum();
+    eprintln!(
+        "[BENCH project th=1.0 --no-ast] left={} right={} candidates={} matches={} passages={} elapsed={}ms",
+        rep.left_file_count,
+        rep.right_file_count,
+        rep.candidate_pairs_evaluated,
+        rep.matches.len(),
+        total_passages,
+        rep.elapsed_ms
+    );
+    assert!(!rep.matches.is_empty());
+}
+
+#[test]
+#[ignore = "Release-mode performance benchmark against E:\\相似性\\样本\\project vs 检材\\project at th=0.30"]
+fn bench_real_corpus_project_th030() {
+    let left = std::path::Path::new(r"E:\相似性\样本\project");
+    let right = std::path::Path::new(r"E:\相似性\检材\project");
+    if !left.is_dir() || !right.is_dir() {
+        return;
+    }
+    let cfg = SimilarityConfig {
+        threshold: 0.30,
+        ..SimilarityConfig::default()
+    };
+    let rep = compare_batch_directories(
+        &[CodeSource::path(left)],
+        &[CodeSource::path(right)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("project th=0.30");
+    let total_passages: usize = rep.matches.iter().map(|m| m.passages.len()).sum();
+    eprintln!(
+        "[BENCH project th=0.30] left={} right={} candidates={} matches={} passages={} elapsed={}ms",
+        rep.left_file_count,
+        rep.right_file_count,
+        rep.candidate_pairs_evaluated,
+        rep.matches.len(),
+        total_passages,
+        rep.elapsed_ms
+    );
+    assert!(!rep.matches.is_empty());
+}
+
+#[test]
+#[ignore = "Release-mode performance benchmark against YB-web-1.0.tar vs JC-web-1.0.tar at th=0.30"]
+fn bench_real_corpus_yb_web_tar_th030() {
+    let left = std::path::Path::new(r"E:\相似性\样本\YB-web-1.0.tar");
+    let right = std::path::Path::new(r"E:\相似性\检材\JC-web-1.0.tar");
+    if !left.is_file() || !right.is_file() {
+        return;
+    }
+    let cfg = SimilarityConfig {
+        threshold: 0.30,
+        ..SimilarityConfig::default()
+    };
+    let rep = compare_batch_directories(
+        &[CodeSource::path(left)],
+        &[CodeSource::path(right)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("YB-web-1.0.tar th=0.30");
+    let total_passages: usize = rep.matches.iter().map(|m| m.passages.len()).sum();
+    eprintln!(
+        "[BENCH YB-web-1.0.tar th=0.30] left={} right={} candidates={} matches={} passages={} elapsed={}ms",
+        rep.left_file_count,
+        rep.right_file_count,
+        rep.candidate_pairs_evaluated,
+        rep.matches.len(),
+        total_passages,
+        rep.elapsed_ms
+    );
+    assert!(!rep.matches.is_empty());
+}
+
+#[test]
+#[ignore = "Release-mode performance benchmark against YB-bk-1.0.tar vs JC-bk-1.0.tar at th=0.30"]
+fn bench_real_corpus_yb_bk_tar_th030() {
+    let left = std::path::Path::new(r"E:\相似性\样本\YB-bk-1.0.tar");
+    let right = std::path::Path::new(r"E:\相似性\检材\JC-bk-1.0.tar");
+    if !left.is_file() || !right.is_file() {
+        return;
+    }
+    let cfg = SimilarityConfig {
+        threshold: 0.30,
+        ..SimilarityConfig::default()
+    };
+    let rep = compare_batch_directories(
+        &[CodeSource::path(left)],
+        &[CodeSource::path(right)],
+        &cfg,
+        None,
+        None,
+    )
+    .expect("YB-bk-1.0.tar th=0.30");
+    let total_passages: usize = rep.matches.iter().map(|m| m.passages.len()).sum();
+    eprintln!(
+        "[BENCH YB-bk-1.0.tar th=0.30] left={} right={} candidates={} matches={} passages={} elapsed={}ms",
+        rep.left_file_count,
+        rep.right_file_count,
+        rep.candidate_pairs_evaluated,
+        rep.matches.len(),
+        total_passages,
+        rep.elapsed_ms
+    );
+    assert!(!rep.matches.is_empty());
 }
 
 

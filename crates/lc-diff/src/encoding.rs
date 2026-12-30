@@ -161,13 +161,17 @@ pub fn detect_encoding(bytes: &[u8]) -> TextEncoding {
         return TextEncoding::Utf8;
     }
 
-    // 4. Statistical detection via chardetng (handles GBK/GB18030 and Shift-JIS well).
+    // 4. Statistical detection via chardetng (sampled up to 64 KiB for speed on multi-MB files).
+    const DETECT_SAMPLE_BYTES: usize = 64 * 1024;
+    let sample = &bytes[..bytes.len().min(DETECT_SAMPLE_BYTES)];
+    let sample_complete = bytes.len() <= DETECT_SAMPLE_BYTES;
+
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
-    detector.feed(bytes, true);
+    detector.feed(sample, sample_complete);
     let guessed = detector.guess(None, Utf8Detection::Allow);
 
     if guessed == GBK || guessed == GB18030 {
-        return if contains_gb18030_four_byte_seq(bytes) {
+        return if contains_gb18030_four_byte_seq(sample) {
             TextEncoding::Gb18030
         } else {
             TextEncoding::Gbk
@@ -183,26 +187,49 @@ pub fn detect_encoding(bytes: &[u8]) -> TextEncoding {
         return TextEncoding::Utf16Be;
     }
 
-    // 5. Fallback heuristic for short legacy CJK buffers that chardetng could not classify.
-    if contains_gb18030_four_byte_seq(bytes) {
-        let (_, had_err) = GB18030.decode_without_bom_handling(bytes);
-        if !had_err {
-            return TextEncoding::Gb18030;
-        }
+    // 5. Fallback heuristic on at most the first 64 KiB (zero full-buffer decode allocations).
+    if contains_gb18030_four_byte_seq(sample)
+        && decodes_cleanly_prefix(GB18030, sample, sample_complete)
+    {
+        return TextEncoding::Gb18030;
     }
-    let (_, sjis_err) = SHIFT_JIS.decode_without_bom_handling(bytes);
-    let (_, gbk_err) = GBK.decode_without_bom_handling(bytes);
-    match (gbk_err, sjis_err) {
-        (false, true) => TextEncoding::Gbk,
-        (true, false) => TextEncoding::ShiftJis,
-        (false, false) => {
-            if looks_like_shift_jis(bytes) {
+    let sjis_ok = decodes_cleanly_prefix(SHIFT_JIS, sample, sample_complete);
+    let gbk_ok = decodes_cleanly_prefix(GBK, sample, sample_complete);
+    match (gbk_ok, sjis_ok) {
+        (true, false) => TextEncoding::Gbk,
+        (false, true) => TextEncoding::ShiftJis,
+        (true, true) => {
+            if looks_like_shift_jis(sample) {
                 TextEncoding::ShiftJis
             } else {
                 TextEncoding::Gbk
             }
         }
-        (true, true) => TextEncoding::Utf8,
+        (false, false) => TextEncoding::Utf8,
+    }
+}
+
+/// Validate whether `sample` decodes cleanly under `encoding` using a small stack buffer,
+/// failing fast on the first decoding error without allocating a decoded `String`.
+fn decodes_cleanly_prefix(
+    encoding: &'static Encoding,
+    sample: &[u8],
+    is_complete: bool,
+) -> bool {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut dst = [0u8; 4096];
+    let mut src_pos = 0usize;
+    loop {
+        let (result, read, _, had_errors) =
+            decoder.decode_to_utf8(&sample[src_pos..], &mut dst, is_complete);
+        if had_errors {
+            return false;
+        }
+        src_pos += read;
+        match result {
+            encoding_rs::CoderResult::InputEmpty => return true,
+            encoding_rs::CoderResult::OutputFull => continue,
+        }
     }
 }
 

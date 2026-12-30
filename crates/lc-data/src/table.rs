@@ -8,13 +8,15 @@
 //! - Column hiding, column reordering, and sort-before-compare
 //! - Live cell editing, copy cell/row Left ↔ Right, full Undo/Redo, and CSV/TSV export
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use calamine::{Data, Reader, open_workbook_auto, open_workbook_auto_from_rs};
-use lc_core::{DiffKind, ReportSection, ReportTableRow};
+use lc_core::{DiffAlgorithmKind, DiffKind, ReportSection, ReportTableRow};
+use lc_diff::DiffOp;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DataError, DataResult};
@@ -202,10 +204,7 @@ impl TableWorkbook {
             _ => {
                 let bytes = std::fs::read(path).map_err(|e| DataError::io_path(path, e))?;
                 if crate::parquet_cmp::is_parquet_magic(&bytes) {
-                    let sheet_name = path.file_stem().and_then(|s| s.to_str());
-                    let mut wb = crate::parquet_cmp::load_parquet_bytes(&bytes, sheet_name)?;
-                    wb.source_path = Some(path.to_path_buf());
-                    return Ok(wb);
+                    return crate::parquet_cmp::load_parquet_file(path);
                 }
                 // Sniff ZIP (xlsx/ods) or OLE CFB (xls) magic bytes before falling back to delimited text.
                 if is_spreadsheet_magic(&bytes)
@@ -396,7 +395,7 @@ impl TableWorkbook {
 
 /// Automatically detect the delimiter of delimited text among `,`, `\t`, `;`, and `|`.
 pub fn detect_delimiter(sample: &str) -> u8 {
-    let candidates = [b',', b'\t', b';', b'|'];
+    let candidates = *b",\t;|";
     let lines: Vec<&str> = sample
         .lines()
         .map(str::trim_end)
@@ -752,7 +751,7 @@ pub fn compare_tables(
                 RowAlignmentMode::Positional => false,
                 RowAlignmentMode::Lcs => true,
                 RowAlignmentMode::Auto => {
-                    left_indices.len().saturating_mul(right_indices.len()) <= 4_000_000
+                    left_indices.len().max(right_indices.len()) <= 20_000
                 }
             };
             if use_lcs {
@@ -866,6 +865,16 @@ fn compute_visible_columns(total_cols: usize, options: &TableCompareOptions) -> 
     result
 }
 
+#[inline]
+fn parse_finite_f64_fast(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let first = *t.as_bytes().first()?;
+    if !matches!(first, b'0'..=b'9' | b'-' | b'+' | b'.') {
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 fn normalize_text(input: &str, options: &TableCompareOptions) -> String {
     let mut s = if options.ignore_whitespace {
         input.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -876,6 +885,14 @@ fn normalize_text(input: &str, options: &TableCompareOptions) -> String {
         s = s.to_lowercase();
     }
     s
+}
+
+fn normalize_text_cow<'a>(input: &'a str, options: &TableCompareOptions) -> Cow<'a, str> {
+    if !options.ignore_case && !options.ignore_whitespace {
+        Cow::Borrowed(input)
+    } else {
+        Cow::Owned(normalize_text(input, options))
+    }
 }
 
 fn compare_optional_cell(
@@ -896,11 +913,13 @@ fn compare_cell_values(
     right: &str,
     options: &TableCompareOptions,
 ) -> (CellDiffStatus, Option<f64>) {
-    let left_num = left.trim().parse::<f64>().ok().filter(|v| v.is_finite());
-    let right_num = right.trim().parse::<f64>().ok().filter(|v| v.is_finite());
-    let numeric_delta = match (left_num, right_num) {
-        (Some(a), Some(b)) => Some(b - a),
-        _ => None,
+    if left == right {
+        return (CellDiffStatus::Equal, None);
+    }
+
+    let numeric_delta = match parse_finite_f64_fast(left) {
+        Some(a) => parse_finite_f64_fast(right).map(|b| b - a),
+        None => None,
     };
 
     if let (Some(tol), Some(delta)) = (options.float_tolerance, numeric_delta) {
@@ -913,7 +932,10 @@ fn compare_cell_values(
     }
 
     let equal = if !options.ignore_case && !options.ignore_whitespace {
-        left == right
+        false
+    } else if options.ignore_case && !options.ignore_whitespace && left.is_ascii() && right.is_ascii()
+    {
+        left.eq_ignore_ascii_case(right)
     } else {
         normalize_text(left, options) == normalize_text(right, options)
     };
@@ -937,7 +959,7 @@ fn composite_key(
 
     for (i, &col) in key_columns.iter().enumerate() {
         let raw = sheet.cell(row_idx, col).unwrap_or("");
-        let norm = normalize_text(raw, options);
+        let norm = normalize_text_cow(raw, options);
         if i > 0 {
             map_key.push('\x1F');
             display_key.push_str(" | ");
@@ -949,39 +971,64 @@ fn composite_key(
     (map_key, display_key)
 }
 
+struct SortKeyCell<'a> {
+    num: Option<f64>,
+    norm: Cow<'a, str>,
+}
+
+impl<'a> SortKeyCell<'a> {
+    #[inline]
+    fn from_cell(raw: &'a str, options: &TableCompareOptions) -> Self {
+        Self {
+            num: parse_finite_f64_fast(raw),
+            norm: normalize_text_cow(raw, options),
+        }
+    }
+
+    #[inline]
+    fn cmp_cell(&self, other: &Self) -> Ordering {
+        if let (Some(fa), Some(fb)) = (self.num, other.num) {
+            return fa.total_cmp(&fb);
+        }
+        self.norm.cmp(&other.norm)
+    }
+}
+
 fn sort_row_indices(
     sheet: &TableSheet,
     indices: &mut [usize],
     sort_cols: &[usize],
     options: &TableCompareOptions,
 ) {
-    indices.sort_by(|&a, &b| {
+    if indices.len() <= 1 || sort_cols.is_empty() {
+        return;
+    }
+
+    let k = sort_cols.len();
+    let mut keyed: Vec<(usize, Vec<SortKeyCell<'_>>)> = Vec::with_capacity(indices.len());
+    for &row_idx in indices.iter() {
+        let mut cells = Vec::with_capacity(k);
         for &col in sort_cols {
-            let va = sheet.cell(a, col).unwrap_or("");
-            let vb = sheet.cell(b, col).unwrap_or("");
-            let ord = compare_sort_values(va, vb, options);
+            let raw = sheet.cell(row_idx, col).unwrap_or("");
+            cells.push(SortKeyCell::from_cell(raw, options));
+        }
+        keyed.push((row_idx, cells));
+    }
+
+    let desc = options.sort_descending;
+    keyed.sort_by(|(a_idx, a_cells), (b_idx, b_cells)| {
+        for (ca, cb) in a_cells.iter().zip(b_cells.iter()) {
+            let ord = ca.cmp_cell(cb);
             if ord != Ordering::Equal {
-                return if options.sort_descending {
-                    ord.reverse()
-                } else {
-                    ord
-                };
+                return if desc { ord.reverse() } else { ord };
             }
         }
-        a.cmp(&b)
+        a_idx.cmp(b_idx)
     });
-}
 
-fn compare_sort_values(a: &str, b: &str, options: &TableCompareOptions) -> Ordering {
-    if let (Ok(fa), Ok(fb)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
-        && fa.is_finite()
-        && fb.is_finite()
-    {
-        return fa.total_cmp(&fb);
+    for (dst, (row_idx, _)) in indices.iter_mut().zip(keyed) {
+        *dst = row_idx;
     }
-    let na = normalize_text(a, options);
-    let nb = normalize_text(b, options);
-    na.cmp(&nb)
 }
 
 fn align_by_key_columns(
@@ -991,24 +1038,26 @@ fn align_by_key_columns(
     right_indices: &[usize],
     options: &TableCompareOptions,
 ) -> Vec<(Option<String>, Option<usize>, Option<usize>)> {
-    // Map normalized key -> queue of (right_pos_in_sorted, original_right_row_idx, display_key)
-    let mut right_map: HashMap<String, VecDeque<(usize, usize, String)>> = HashMap::new();
+    // Map normalized key -> queue of (right_pos_in_sorted, original_right_row_idx).
+    // Display keys are stored once per right position so right-only rows reuse them directly.
+    let mut right_map: HashMap<String, VecDeque<(usize, usize)>> =
+        HashMap::with_capacity(right_indices.len());
+    let mut right_display_keys: Vec<Option<String>> = Vec::with_capacity(right_indices.len());
+
     for (r_pos, &r_idx) in right_indices.iter().enumerate() {
         let (mk, dk) = composite_key(right, r_idx, &options.key_columns, options);
-        right_map
-            .entry(mk)
-            .or_default()
-            .push_back((r_pos, r_idx, dk));
+        right_display_keys.push(Some(dk));
+        right_map.entry(mk).or_default().push_back((r_pos, r_idx));
     }
 
     let mut matched_right_positions = vec![false; right_indices.len()];
-    let mut left_entries: Vec<(Option<String>, Option<usize>, Option<usize>, Option<usize>)> =
-        Vec::with_capacity(left_indices.len());
+    type KeyLeftEntry = (Option<String>, Option<usize>, Option<usize>, Option<usize>);
+    let mut left_entries: Vec<KeyLeftEntry> = Vec::with_capacity(left_indices.len());
 
     for &l_idx in left_indices {
         let (mk, dk) = composite_key(left, l_idx, &options.key_columns, options);
         if let Some(queue) = right_map.get_mut(&mk)
-            && let Some((r_pos, r_idx, _)) = queue.pop_front()
+            && let Some((r_pos, r_idx)) = queue.pop_front()
         {
             matched_right_positions[r_pos] = true;
             left_entries.push((Some(dk), Some(l_idx), Some(r_idx), Some(r_pos)));
@@ -1027,7 +1076,7 @@ fn align_by_key_columns(
             while next_r_pos < anchor_r_pos {
                 if !matched_right_positions[next_r_pos] {
                     let ro_idx = right_indices[next_r_pos];
-                    let (_, r_dk) = composite_key(right, ro_idx, &options.key_columns, options);
+                    let r_dk = right_display_keys[next_r_pos].take().unwrap_or_default();
                     output.push((Some(r_dk), None, Some(ro_idx)));
                     matched_right_positions[next_r_pos] = true;
                 }
@@ -1044,42 +1093,51 @@ fn align_by_key_columns(
     while next_r_pos < right_indices.len() {
         if !matched_right_positions[next_r_pos] {
             let ro_idx = right_indices[next_r_pos];
-            let (_, r_dk) = composite_key(right, ro_idx, &options.key_columns, options);
+            let r_dk = right_display_keys[next_r_pos].take().unwrap_or_default();
             output.push((Some(r_dk), None, Some(ro_idx)));
             matched_right_positions[next_r_pos] = true;
         }
         next_r_pos += 1;
     }
 
-    if options.sort_before_compare {
+    if options.sort_before_compare && output.len() > 1 {
         let sort_cols: Vec<usize> = if !options.sort_columns.is_empty() {
             options.sort_columns.clone()
         } else {
             options.key_columns.clone()
         };
-        output.sort_by(|a, b| {
+        let k = sort_cols.len();
+        let mut keyed: Vec<(usize, Vec<SortKeyCell<'_>>)> = Vec::with_capacity(output.len());
+        for (pos, entry) in output.iter().enumerate() {
+            let mut cells = Vec::with_capacity(k);
             for &col in &sort_cols {
-                let va = a
+                let raw = entry
                     .1
                     .map(|i| left.cell(i, col).unwrap_or(""))
-                    .or_else(|| a.2.map(|i| right.cell(i, col).unwrap_or("")))
+                    .or_else(|| entry.2.map(|i| right.cell(i, col).unwrap_or("")))
                     .unwrap_or("");
-                let vb = b
-                    .1
-                    .map(|i| left.cell(i, col).unwrap_or(""))
-                    .or_else(|| b.2.map(|i| right.cell(i, col).unwrap_or("")))
-                    .unwrap_or("");
-                let ord = compare_sort_values(va, vb, options);
+                cells.push(SortKeyCell::from_cell(raw, options));
+            }
+            keyed.push((pos, cells));
+        }
+
+        let desc = options.sort_descending;
+        keyed.sort_by(|(_, a_cells), (_, b_cells)| {
+            for (ca, cb) in a_cells.iter().zip(b_cells.iter()) {
+                let ord = ca.cmp_cell(cb);
                 if ord != Ordering::Equal {
-                    return if options.sort_descending {
-                        ord.reverse()
-                    } else {
-                        ord
-                    };
+                    return if desc { ord.reverse() } else { ord };
                 }
             }
             Ordering::Equal
         });
+
+        type AlignedPair = (Option<String>, Option<usize>, Option<usize>);
+        let mut slots: Vec<Option<AlignedPair>> = output.into_iter().map(Some).collect();
+        output = keyed
+            .into_iter()
+            .filter_map(|(pos, _)| slots[pos].take())
+            .collect();
     }
 
     output
@@ -1097,6 +1155,44 @@ fn align_positionally(
     pairs
 }
 
+fn encode_row_fingerprint(
+    sheet: &TableSheet,
+    row_idx: usize,
+    visible_cols: &[usize],
+    options: &TableCompareOptions,
+    buf: &mut Vec<u8>,
+) {
+    buf.clear();
+    let tol_opt = options.float_tolerance.map(f64::abs);
+    for &col in visible_cols {
+        let raw = sheet.cell(row_idx, col).unwrap_or("");
+        if let Some(tol) = tol_opt
+            && let Some(num) = parse_finite_f64_fast(raw)
+        {
+            if tol == 0.0 {
+                let canon = if num == 0.0 { 0.0f64 } else { num };
+                buf.push(1);
+                buf.extend_from_slice(&canon.to_bits().to_le_bytes());
+                continue;
+            }
+            let scaled = (num / tol).round();
+            if scaled.is_finite()
+                && scaled >= (i64::MIN as f64)
+                && scaled < 9_223_372_036_854_775_808.0
+            {
+                let bucket = scaled as i64;
+                buf.push(2);
+                buf.extend_from_slice(&bucket.to_le_bytes());
+                continue;
+            }
+        }
+        let norm = normalize_text_cow(raw, options);
+        buf.push(0);
+        buf.extend_from_slice(&(norm.len() as u32).to_le_bytes());
+        buf.extend_from_slice(norm.as_bytes());
+    }
+}
+
 fn align_by_lcs(
     left: &TableSheet,
     right: &TableSheet,
@@ -1107,6 +1203,9 @@ fn align_by_lcs(
 ) -> Vec<(Option<String>, Option<usize>, Option<usize>)> {
     let m = left_indices.len();
     let n = right_indices.len();
+    if m == 0 || n == 0 {
+        return align_positionally(left_indices, right_indices);
+    }
 
     let rows_equal = |li: usize, ri: usize| -> bool {
         visible_cols.iter().all(|&col| {
@@ -1116,42 +1215,101 @@ fn align_by_lcs(
         })
     };
 
-    // Standard LCS DP table
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            if rows_equal(left_indices[i], right_indices[j]) {
-                dp[i][j] = dp[i + 1][j + 1] + 1;
-            } else {
-                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+    // For small tables with non-zero float tolerance, exact flat DP handles boundary values
+    // spanning `(k + 0.5) * tol` with 100% precision.
+    let has_nonzero_tol = options.float_tolerance.is_some_and(|t| t.abs() > 0.0);
+    if has_nonzero_tol && m.saturating_mul(n) <= 40_000 {
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            let row_off = i * cols;
+            let next_off = (i + 1) * cols;
+            for j in (0..n).rev() {
+                if rows_equal(left_indices[i], right_indices[j]) {
+                    dp[row_off + j] = dp[next_off + j + 1] + 1;
+                } else {
+                    dp[row_off + j] = dp[next_off + j].max(dp[row_off + j + 1]);
+                }
             }
         }
-    }
-
-    // Backtrack anchors
-    let mut anchors: Vec<(usize, usize)> = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < m && j < n {
-        if rows_equal(left_indices[i], right_indices[j]) {
-            anchors.push((i, j));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            i += 1;
-        } else {
-            j += 1;
+        let mut pairs = Vec::with_capacity(m.max(n));
+        let (mut cur_l, mut cur_r) = (0usize, 0usize);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if rows_equal(left_indices[i], right_indices[j]) {
+                emit_gap(left_indices, right_indices, cur_l..i, cur_r..j, &mut pairs);
+                pairs.push((None, Some(left_indices[i]), Some(right_indices[j])));
+                i += 1;
+                j += 1;
+                cur_l = i;
+                cur_r = j;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
         }
+        emit_gap(left_indices, right_indices, cur_l..m, cur_r..n, &mut pairs);
+        return pairs;
     }
 
-    // Emit gaps (pairing up changed rows side-by-side) and anchors
-    let mut pairs = Vec::with_capacity(m.max(n));
-    let (mut cur_l, mut cur_r) = (0, 0);
+    // O(N + D) linear-space Histogram alignment over losslessly interned row fingerprints.
+    let mut intern_table: HashMap<Box<[u8]>, u32> =
+        HashMap::with_capacity((m + n).min(131_072));
+    let mut next_id = 0u32;
+    let mut key_buf: Vec<u8> = Vec::with_capacity(visible_cols.len().saturating_mul(16).max(32));
 
-    for (al, ar) in anchors {
-        emit_gap(left_indices, right_indices, cur_l..al, cur_r..ar, &mut pairs);
-        pairs.push((None, Some(left_indices[al]), Some(right_indices[ar])));
-        cur_l = al + 1;
-        cur_r = ar + 1;
+    let mut intern = |sheet: &TableSheet, row_idx: usize| -> u32 {
+        encode_row_fingerprint(sheet, row_idx, visible_cols, options, &mut key_buf);
+        if let Some(&id) = intern_table.get(key_buf.as_slice()) {
+            id
+        } else {
+            let id = next_id;
+            next_id = next_id.wrapping_add(1);
+            intern_table.insert(key_buf.as_slice().into(), id);
+            id
+        }
+    };
+
+    let left_ids: Vec<u32> = left_indices.iter().map(|&li| intern(left, li)).collect();
+    let right_ids: Vec<u32> = right_indices.iter().map(|&ri| intern(right, ri)).collect();
+    drop(intern_table);
+
+    let ops = lc_diff::diff_slices(DiffAlgorithmKind::Histogram, &left_ids, &right_ids);
+
+    let mut pairs = Vec::with_capacity(m.max(n));
+    let (mut cur_l, mut cur_r) = (0usize, 0usize);
+
+    for op in ops {
+        if let DiffOp::Equal {
+            left: l_range,
+            right: r_range,
+        } = op
+        {
+            if !has_nonzero_tol {
+                emit_gap(
+                    left_indices,
+                    right_indices,
+                    cur_l..l_range.start,
+                    cur_r..r_range.start,
+                    &mut pairs,
+                );
+                for (lp, rp) in l_range.clone().zip(r_range.clone()) {
+                    pairs.push((None, Some(left_indices[lp]), Some(right_indices[rp])));
+                }
+                cur_l = l_range.end;
+                cur_r = r_range.end;
+            } else {
+                for (lp, rp) in l_range.zip(r_range) {
+                    if rows_equal(left_indices[lp], right_indices[rp]) {
+                        emit_gap(left_indices, right_indices, cur_l..lp, cur_r..rp, &mut pairs);
+                        pairs.push((None, Some(left_indices[lp]), Some(right_indices[rp])));
+                        cur_l = lp + 1;
+                        cur_r = rp + 1;
+                    }
+                }
+            }
+        }
     }
     emit_gap(left_indices, right_indices, cur_l..m, cur_r..n, &mut pairs);
 
@@ -2155,5 +2313,129 @@ mod tests {
         assert!(matches!(report_sec, ReportSection::TableDiff { .. }));
         assert!(session.set_active_sheet(TableSide::Left, 99).is_err());
         assert!(session.edit_cell(TableSide::Left, 99, 0, "x".into()).is_err());
+    }
+
+    #[test]
+    fn histogram_lcs_handles_10k_rows_without_oom_and_preserves_alignment() {
+        use std::time::Instant;
+
+        let n = 10_000usize;
+        let headers = vec!["id".into(), "name".into(), "dept".into(), "score".into()];
+        let mut left_rows = Vec::with_capacity(n);
+        let mut right_rows = Vec::with_capacity(n + 1);
+
+        let deleted_left = [1_000usize, 5_000usize];
+        let modified_rows = [500usize, 1_500, 3_500, 6_500, 8_500];
+        let insert_before = [2_500usize, 7_000, 9_000];
+
+        for i in 0..n {
+            let row = vec![
+                i.to_string(),
+                format!("user_{i}"),
+                format!("dept_{}", i % 17),
+                format!("{}.25", i % 100),
+            ];
+            left_rows.push(row.clone());
+
+            if insert_before.contains(&i) {
+                right_rows.push(vec![
+                    format!("ins_{i}"),
+                    "new_user".into(),
+                    "ops".into(),
+                    "99.5".into(),
+                ]);
+            }
+            if deleted_left.contains(&i) {
+                continue;
+            }
+            if modified_rows.contains(&i) {
+                let mut m = row;
+                m[1] = format!("user_{i}_edited");
+                right_rows.push(m);
+            } else {
+                right_rows.push(row);
+            }
+        }
+
+        let left_sheet = TableSheet::new("L", headers.clone(), left_rows);
+        let right_sheet = TableSheet::new("R", headers, right_rows);
+
+        let opts = TableCompareOptions {
+            alignment_mode: RowAlignmentMode::Lcs,
+            ..Default::default()
+        };
+
+        let t0 = Instant::now();
+        let diff = compare_tables(&left_sheet, &right_sheet, &opts);
+        let elapsed = t0.elapsed();
+
+        assert_eq!(diff.stats.equal_rows, n - deleted_left.len() - modified_rows.len());
+        assert_eq!(diff.stats.changed_rows, modified_rows.len());
+        assert_eq!(diff.stats.left_only_rows, deleted_left.len());
+        assert_eq!(diff.stats.right_only_rows, insert_before.len());
+        assert!(
+            elapsed.as_secs() < 5,
+            "10k-row Histogram LCS should finish quickly without OOM, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn lcs_with_float_tolerance_and_schwartzian_sort_and_right_only_keys() {
+        // Test LCS alignment with float_tolerance across boundary values + shifted row
+        let left = TableWorkbook::from_delimited_str(
+            "k,v\nA,1.000\nB,2.0049\nC,3.000\n",
+            None,
+            true,
+        )
+        .unwrap();
+        let right = TableWorkbook::from_delimited_str(
+            "k,v\nA,1.000\nX,9.999\nB,2.0051\nC,3.000\n",
+            None,
+            true,
+        )
+        .unwrap();
+        let diff = compare_tables(
+            left.active_sheet().unwrap(),
+            right.active_sheet().unwrap(),
+            &TableCompareOptions {
+                alignment_mode: RowAlignmentMode::Lcs,
+                float_tolerance: Some(0.01),
+                ..Default::default()
+            },
+        );
+        assert_eq!(diff.stats.equal_rows, 3);
+        assert_eq!(diff.stats.right_only_rows, 1);
+
+        // Test Schwartzian sort on mixed numeric/text keys + right-only display key reuse
+        let l2 = TableWorkbook::from_delimited_str(
+            "id,val\n10,ten\n2,two\nalpha,str\n",
+            None,
+            true,
+        )
+        .unwrap();
+        let r2 = TableWorkbook::from_delimited_str(
+            "id,val\n1,one\n2,two\n10,ten\n20,twenty\n",
+            None,
+            true,
+        )
+        .unwrap();
+        let diff2 = compare_tables(
+            l2.active_sheet().unwrap(),
+            r2.active_sheet().unwrap(),
+            &TableCompareOptions {
+                key_columns: vec![0],
+                sort_before_compare: true,
+                ..Default::default()
+            },
+        );
+        let keys: Vec<&str> = diff2
+            .rows
+            .iter()
+            .filter_map(|r| r.row_key.as_deref())
+            .collect();
+        assert_eq!(keys, vec!["1", "2", "10", "20", "alpha"]);
+        assert_eq!(diff2.stats.equal_rows, 2);
+        assert_eq!(diff2.stats.left_only_rows, 1);
+        assert_eq!(diff2.stats.right_only_rows, 2);
     }
 }

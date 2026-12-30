@@ -48,6 +48,55 @@ pub enum AiConnectionCheckState {
     Failed(String),
 }
 
+/// Lazily constructed input entities for the Settings modal so startup does not allocate
+/// 12 unused `InputState` entities before the user opens Settings.
+pub struct SettingsDialogInputs {
+    // AI BYOK inputs
+    pub ai_base_url: Entity<InputState>,
+    pub ai_model: Entity<InputState>,
+    pub ai_api_key: Entity<InputState>,
+
+    // Custom Grammar regex inputs
+    pub grammar_name: Entity<InputState>,
+    pub grammar_pattern: Entity<InputState>,
+    pub grammar_end_pattern: Entity<InputState>,
+
+    // SFTP Profile editor inputs
+    pub sftp_name: Entity<InputState>,
+    pub sftp_host: Entity<InputState>,
+    pub sftp_port: Entity<InputState>,
+    pub sftp_username: Entity<InputState>,
+    pub sftp_path: Entity<InputState>,
+    pub sftp_secret_ref: Entity<InputState>,
+}
+
+impl SettingsDialogInputs {
+    fn new(window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            ai_base_url: cx
+                .new(|cx| InputState::new(window, cx).placeholder("https://api.openai.com/v1")),
+            ai_model: cx.new(|cx| InputState::new(window, cx).placeholder("gpt-4o-mini")),
+            ai_api_key: cx.new(|cx| InputState::new(window, cx).placeholder("sk-...")),
+            grammar_name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Rule name (e.g. Doc Comment)")
+            }),
+            grammar_pattern: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Regex or start token (e.g. ^//!)")
+            }),
+            grammar_end_pattern: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Optional end token")),
+            sftp_name: cx.new(|cx| InputState::new(window, cx).placeholder("Production Server")),
+            sftp_host: cx.new(|cx| InputState::new(window, cx).placeholder("host.example.com")),
+            sftp_port: cx.new(|cx| InputState::new(window, cx).placeholder("22")),
+            sftp_username: cx.new(|cx| InputState::new(window, cx).placeholder("deploy")),
+            sftp_path: cx.new(|cx| InputState::new(window, cx).placeholder("/var/www")),
+            sftp_secret_ref: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("~/.ssh/id_ed25519 or ENV_VAR")
+            }),
+        }
+    }
+}
+
 /// Persistent interactive state for the tabbed Settings modal.
 pub struct SettingsDialogState {
     pub is_open: bool,
@@ -56,10 +105,8 @@ pub struct SettingsDialogState {
     pub draft_rules: Vec<FileFormatRule>,
     pub selected_format_ix: usize,
 
-    // AI BYOK inputs
-    pub ai_base_url: Entity<InputState>,
-    pub ai_model: Entity<InputState>,
-    pub ai_api_key: Entity<InputState>,
+    // Lazily allocated input widgets (initialized on first `open_from`)
+    pub inputs: Option<SettingsDialogInputs>,
     pub show_api_key: bool,
     pub ai_test_state: AiConnectionCheckState,
     pub local_models: Vec<String>,
@@ -67,68 +114,44 @@ pub struct SettingsDialogState {
     pub local_models_error: Option<String>,
     pub local_models_generation: u64,
 
-    // Custom Grammar regex inputs
-    pub grammar_name: Entity<InputState>,
-    pub grammar_pattern: Entity<InputState>,
-    pub grammar_end_pattern: Entity<InputState>,
-
-    // SFTP Profile editor inputs
+    // SFTP Profile editor metadata
     pub editing_sftp_id: Option<String>,
-    pub sftp_name: Entity<InputState>,
-    pub sftp_host: Entity<InputState>,
-    pub sftp_port: Entity<InputState>,
-    pub sftp_username: Entity<InputState>,
-    pub sftp_path: Entity<InputState>,
-    pub sftp_secret_ref: Entity<InputState>,
     pub sftp_auth_choice: SftpAuthChoice,
     pub sftp_use_ssh_config: bool,
 }
 
+impl Default for SettingsDialogState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SettingsDialogState {
-    pub fn new(window: &mut Window, cx: &mut App) -> Self {
-        let ai_base_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://api.openai.com/v1"));
-        let ai_model = cx.new(|cx| InputState::new(window, cx).placeholder("gpt-4o-mini"));
-        let ai_api_key = cx.new(|cx| InputState::new(window, cx).placeholder("sk-..."));
-
-        let grammar_name = cx.new(|cx| InputState::new(window, cx).placeholder("Rule name (e.g. Doc Comment)"));
-        let grammar_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("Regex or start token (e.g. ^//!)"));
-        let grammar_end_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("Optional end token"));
-
-        let sftp_name = cx.new(|cx| InputState::new(window, cx).placeholder("Production Server"));
-        let sftp_host = cx.new(|cx| InputState::new(window, cx).placeholder("host.example.com"));
-        let sftp_port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
-        let sftp_username = cx.new(|cx| InputState::new(window, cx).placeholder("deploy"));
-        let sftp_path = cx.new(|cx| InputState::new(window, cx).placeholder("/var/www"));
-        let sftp_secret_ref = cx.new(|cx| InputState::new(window, cx).placeholder("~/.ssh/id_ed25519 or ENV_VAR"));
-
+    /// Construct an initially closed Settings modal without allocating any GPUI `InputState`
+    /// entities until the first time the dialog is opened (`open_from`).
+    pub fn new() -> Self {
         Self {
             is_open: false,
             active_tab: SettingsTab::Appearance,
             draft_config: AppConfig::default(),
-            draft_rules: FileFormatRule::builtin_defaults(),
+            draft_rules: Vec::new(),
             selected_format_ix: 0,
-            ai_base_url,
-            ai_model,
-            ai_api_key,
+            inputs: None,
             show_api_key: false,
             ai_test_state: AiConnectionCheckState::Idle,
             local_models: Vec::new(),
             local_models_loading: false,
             local_models_error: None,
             local_models_generation: 0,
-            grammar_name,
-            grammar_pattern,
-            grammar_end_pattern,
             editing_sftp_id: None,
-            sftp_name,
-            sftp_host,
-            sftp_port,
-            sftp_username,
-            sftp_path,
-            sftp_secret_ref,
             sftp_auth_choice: SftpAuthChoice::Agent,
             sftp_use_ssh_config: true,
         }
+    }
+
+    fn ensure_inputs(&mut self, window: &mut Window, cx: &mut App) -> &SettingsDialogInputs {
+        self.inputs
+            .get_or_insert_with(|| SettingsDialogInputs::new(window, cx))
     }
 
     /// Populate draft state and input widgets from the active workspace configuration.
@@ -151,9 +174,10 @@ impl SettingsDialogState {
         let model = self.draft_config.ai.model.clone();
         let api_key = self.draft_config.ai.api_key.clone().unwrap_or_default();
 
-        self.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
-        self.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
-        self.ai_api_key.update(cx, |s, cx| s.set_value(api_key, window, cx));
+        let inputs = self.ensure_inputs(window, cx);
+        inputs.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
+        inputs.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
+        inputs.ai_api_key.update(cx, |s, cx| s.set_value(api_key, window, cx));
         self.reset_sftp_form(window, cx);
     }
 
@@ -163,15 +187,18 @@ impl SettingsDialogState {
 
     /// Flush live text inputs into `draft_config` before saving.
     pub fn sync_inputs_to_draft(&mut self, cx: &App) {
-        let base_url = self.ai_base_url.read(cx).value().trim().to_string();
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
+        let base_url = inputs.ai_base_url.read(cx).value().trim().to_string();
         if !base_url.is_empty() {
             self.draft_config.ai.base_url = base_url;
         }
-        let model = self.ai_model.read(cx).value().trim().to_string();
+        let model = inputs.ai_model.read(cx).value().trim().to_string();
         if !model.is_empty() {
             self.draft_config.ai.model = model;
         }
-        let key = self.ai_api_key.read(cx).value().trim().to_string();
+        let key = inputs.ai_api_key.read(cx).value().trim().to_string();
         self.draft_config.ai.api_key = if key.is_empty() { None } else { Some(key) };
     }
 
@@ -186,9 +213,10 @@ impl SettingsDialogState {
         self.local_models_generation += 1;
         let base_url = self.draft_config.ai.base_url.clone();
         let model = self.draft_config.ai.model.clone();
-        self.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
-        self.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
-        self.ai_api_key.update(cx, |s, cx| s.set_value("", window, cx));
+        let inputs = self.ensure_inputs(window, cx);
+        inputs.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
+        inputs.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
+        inputs.ai_api_key.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
     /// Apply a one-click AI provider preset (`OpenAI Compatible`, `Ollama Local`, `LM Studio Local`),
@@ -223,16 +251,27 @@ impl SettingsDialogState {
         self.local_models_error = None;
         self.local_models_generation += 1;
 
-        self.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
-        self.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
-        self.ai_api_key.update(cx, |s, cx| s.set_value(api_key, window, cx));
+        let inputs = self.ensure_inputs(window, cx);
+        inputs.ai_base_url.update(cx, |s, cx| s.set_value(base_url, window, cx));
+        inputs.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
+        inputs.ai_api_key.update(cx, |s, cx| s.set_value(api_key, window, cx));
+    }
+
+    /// Update the active AI model draft and synchronize the model input box.
+    pub fn set_ai_model(&mut self, model: String, window: &mut Window, cx: &mut App) {
+        self.draft_config.ai.model = model.clone();
+        let inputs = self.ensure_inputs(window, cx);
+        inputs.ai_model.update(cx, |s, cx| s.set_value(model, window, cx));
     }
 
     /// Add a custom regex grammar rule to the selected `FileFormatRule`.
     pub fn add_custom_grammar_rule(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        let name = self.grammar_name.read(cx).value().trim().to_string();
-        let pattern = self.grammar_pattern.read(cx).value().trim().to_string();
-        let end_raw = self.grammar_end_pattern.read(cx).value().trim().to_string();
+        let Some(inputs) = &self.inputs else {
+            return false;
+        };
+        let name = inputs.grammar_name.read(cx).value().trim().to_string();
+        let pattern = inputs.grammar_pattern.read(cx).value().trim().to_string();
+        let end_raw = inputs.grammar_end_pattern.read(cx).value().trim().to_string();
         if name.is_empty() || pattern.is_empty() {
             return false;
         }
@@ -246,9 +285,9 @@ impl SettingsDialogState {
                 case_sensitive: true,
                 multiline: false,
             });
-            self.grammar_name.update(cx, |s, cx| s.set_value("", window, cx));
-            self.grammar_pattern.update(cx, |s, cx| s.set_value("", window, cx));
-            self.grammar_end_pattern.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.grammar_name.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.grammar_pattern.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.grammar_end_pattern.update(cx, |s, cx| s.set_value("", window, cx));
             return true;
         }
         false
@@ -266,12 +305,13 @@ impl SettingsDialogState {
         self.editing_sftp_id = None;
         self.sftp_auth_choice = SftpAuthChoice::Agent;
         self.sftp_use_ssh_config = true;
-        self.sftp_name.update(cx, |s, cx| s.set_value("", window, cx));
-        self.sftp_host.update(cx, |s, cx| s.set_value("", window, cx));
-        self.sftp_port.update(cx, |s, cx| s.set_value("22", window, cx));
-        self.sftp_username.update(cx, |s, cx| s.set_value("", window, cx));
-        self.sftp_path.update(cx, |s, cx| s.set_value("/", window, cx));
-        self.sftp_secret_ref.update(cx, |s, cx| s.set_value("", window, cx));
+        let inputs = self.ensure_inputs(window, cx);
+        inputs.sftp_name.update(cx, |s, cx| s.set_value("", window, cx));
+        inputs.sftp_host.update(cx, |s, cx| s.set_value("", window, cx));
+        inputs.sftp_port.update(cx, |s, cx| s.set_value("22", window, cx));
+        inputs.sftp_username.update(cx, |s, cx| s.set_value("", window, cx));
+        inputs.sftp_path.update(cx, |s, cx| s.set_value("/", window, cx));
+        inputs.sftp_secret_ref.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
     pub fn load_sftp_profile_into_form(&mut self, profile: &SftpProfile, window: &mut Window, cx: &mut App) {
@@ -289,32 +329,36 @@ impl SettingsDialogState {
             ),
         };
         self.sftp_auth_choice = choice;
-        self.sftp_name.update(cx, |s, cx| s.set_value(profile.name.clone(), window, cx));
-        self.sftp_host.update(cx, |s, cx| s.set_value(profile.host.clone(), window, cx));
-        self.sftp_port.update(cx, |s, cx| s.set_value(profile.port.to_string(), window, cx));
-        self.sftp_username.update(cx, |s, cx| s.set_value(profile.username.clone(), window, cx));
-        self.sftp_path.update(cx, |s, cx| s.set_value(profile.default_path.clone(), window, cx));
-        self.sftp_secret_ref.update(cx, |s, cx| s.set_value(secret_ref, window, cx));
+        let inputs = self.ensure_inputs(window, cx);
+        inputs.sftp_name.update(cx, |s, cx| s.set_value(profile.name.clone(), window, cx));
+        inputs.sftp_host.update(cx, |s, cx| s.set_value(profile.host.clone(), window, cx));
+        inputs.sftp_port.update(cx, |s, cx| s.set_value(profile.port.to_string(), window, cx));
+        inputs.sftp_username.update(cx, |s, cx| s.set_value(profile.username.clone(), window, cx));
+        inputs.sftp_path.update(cx, |s, cx| s.set_value(profile.default_path.clone(), window, cx));
+        inputs.sftp_secret_ref.update(cx, |s, cx| s.set_value(secret_ref, window, cx));
     }
 
     pub fn save_sftp_form(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        let host = self.sftp_host.read(cx).value().trim().to_string();
+        let Some(inputs) = &self.inputs else {
+            return false;
+        };
+        let host = inputs.sftp_host.read(cx).value().trim().to_string();
         if host.is_empty() {
             return false;
         }
-        let name_raw = self.sftp_name.read(cx).value().trim().to_string();
+        let name_raw = inputs.sftp_name.read(cx).value().trim().to_string();
         let name = if name_raw.is_empty() { host.clone() } else { name_raw };
-        let port = self
+        let port = inputs
             .sftp_port
             .read(cx)
             .value()
             .trim()
             .parse::<u16>()
             .unwrap_or(22);
-        let username = self.sftp_username.read(cx).value().trim().to_string();
-        let path_raw = self.sftp_path.read(cx).value().trim().to_string();
+        let username = inputs.sftp_username.read(cx).value().trim().to_string();
+        let path_raw = inputs.sftp_path.read(cx).value().trim().to_string();
         let default_path = if path_raw.is_empty() { "/".into() } else { path_raw };
-        let secret = self.sftp_secret_ref.read(cx).value().trim().to_string();
+        let secret = inputs.sftp_secret_ref.read(cx).value().trim().to_string();
 
         let auth = match self.sftp_auth_choice {
             SftpAuthChoice::Agent => SftpAuthKind::Agent,
@@ -408,10 +452,33 @@ pub fn render_settings_dialog<V: 'static>(
     ];
 
     let active_body: AnyElement = match state.active_tab {
-        SettingsTab::Appearance => render_appearance_tab(state, colors, i18n, on_action.clone(), cx).into_any_element(),
-        SettingsTab::RulesAndGrammar => render_rules_tab(state, colors, i18n, on_action.clone(), cx).into_any_element(),
-        SettingsTab::AiByok => render_ai_tab(state, colors, i18n, on_action.clone(), cx).into_any_element(),
-        SettingsTab::SftpProfiles => render_sftp_tab(state, colors, i18n, on_action.clone(), cx).into_any_element(),
+        SettingsTab::Appearance => {
+            render_appearance_tab(state, colors, i18n, on_action.clone(), cx).into_any_element()
+        }
+        SettingsTab::RulesAndGrammar => state
+            .inputs
+            .as_ref()
+            .map(|inputs| {
+                render_rules_tab(state, inputs, colors, i18n, on_action.clone(), cx)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| div().into_any_element()),
+        SettingsTab::AiByok => state
+            .inputs
+            .as_ref()
+            .map(|inputs| {
+                render_ai_tab(state, inputs, colors, i18n, on_action.clone(), cx)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| div().into_any_element()),
+        SettingsTab::SftpProfiles => state
+            .inputs
+            .as_ref()
+            .map(|inputs| {
+                render_sftp_tab(state, inputs, colors, i18n, on_action.clone(), cx)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| div().into_any_element()),
     };
 
     div()
@@ -844,6 +911,7 @@ fn render_appearance_tab<V: 'static>(
 
 fn render_rules_tab<V: 'static>(
     state: &SettingsDialogState,
+    inputs: &SettingsDialogInputs,
     colors: &DiffThemeColors,
     i18n: I18n,
     on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -1124,9 +1192,9 @@ fn render_rules_tab<V: 'static>(
                                 .gap(px(6.))
                                 .pt(px(4.))
                                 .items_center()
-                                .child(div().flex_1().child(Input::new(&state.grammar_name).small()))
-                                .child(div().flex_1().child(Input::new(&state.grammar_pattern).small()))
-                                .child(div().w(px(110.)).child(Input::new(&state.grammar_end_pattern).small()))
+                                .child(div().flex_1().child(Input::new(&inputs.grammar_name).small()))
+                                .child(div().flex_1().child(Input::new(&inputs.grammar_pattern).small()))
+                                .child(div().w(px(110.)).child(Input::new(&inputs.grammar_end_pattern).small()))
                                 .child(
                                     Button::new("add-grammar-rule")
                                         .secondary()
@@ -1151,14 +1219,15 @@ fn render_rules_tab<V: 'static>(
 
 fn render_ai_tab<V: 'static>(
     state: &SettingsDialogState,
+    inputs: &SettingsDialogInputs,
     colors: &DiffThemeColors,
     i18n: I18n,
     on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    let raw_base_url = state.ai_base_url.read(cx).value().trim().to_string();
-    let raw_model = state.ai_model.read(cx).value().trim().to_string();
-    let raw_key = state.ai_api_key.read(cx).value().to_string();
+    let raw_base_url = inputs.ai_base_url.read(cx).value().trim().to_string();
+    let raw_model = inputs.ai_model.read(cx).value().trim().to_string();
+    let raw_key = inputs.ai_api_key.read(cx).value().to_string();
     let probe_cfg = AiConfig {
         base_url: if raw_base_url.is_empty() {
             state.draft_config.ai.base_url.clone()
@@ -1373,7 +1442,7 @@ fn render_ai_tab<V: 'static>(
                         .text_color(colors.text_secondary)
                         .child(i18n.t("ai.base_url")),
                 )
-                .child(Input::new(&state.ai_base_url).small()),
+                .child(Input::new(&inputs.ai_base_url).small()),
         )
         // Model + Local Model Refresh & Clickable Chips
         .child(
@@ -1455,7 +1524,7 @@ fn render_ai_tab<V: 'static>(
                                 })),
                         ),
                 )
-                .child(Input::new(&state.ai_model).small())
+                .child(Input::new(&inputs.ai_model).small())
                 .children(if !state.local_models.is_empty() {
                     vec![
                         h_flex()
@@ -1473,10 +1542,7 @@ fn render_ai_tab<V: 'static>(
                                         dispatch(
                                             SettingsAction::Mutate(Box::new(
                                                 move |st, window, cx| {
-                                                    st.draft_config.ai.model = chosen.clone();
-                                                    st.ai_model.update(cx, |s, cx| {
-                                                        s.set_value(chosen.clone(), window, cx);
-                                                    });
+                                                    st.set_ai_model(chosen.clone(), window, cx);
                                                 },
                                             )),
                                             this,
@@ -1550,7 +1616,7 @@ fn render_ai_tab<V: 'static>(
                         ),
                 )
                 .child(if state.show_api_key || raw_key.trim().is_empty() {
-                    Input::new(&state.ai_api_key).small().cleanable(true).into_any_element()
+                    Input::new(&inputs.ai_api_key).small().cleanable(true).into_any_element()
                 } else {
                     h_flex()
                         .h(px(30.))
@@ -1737,6 +1803,7 @@ fn render_ai_tab<V: 'static>(
 
 fn render_sftp_tab<V: 'static>(
     state: &SettingsDialogState,
+    inputs: &SettingsDialogInputs,
     colors: &DiffThemeColors,
     i18n: I18n,
     on_action: impl Fn(SettingsAction, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -1898,15 +1965,15 @@ fn render_sftp_tab<V: 'static>(
                 .child(
                     h_flex()
                         .gap(px(8.))
-                        .child(div().flex_1().child(Input::new(&state.sftp_name).small()))
-                        .child(div().flex_1().child(Input::new(&state.sftp_host).small()))
-                        .child(div().w(px(72.)).child(Input::new(&state.sftp_port).small())),
+                        .child(div().flex_1().child(Input::new(&inputs.sftp_name).small()))
+                        .child(div().flex_1().child(Input::new(&inputs.sftp_host).small()))
+                        .child(div().w(px(72.)).child(Input::new(&inputs.sftp_port).small())),
                 )
                 .child(
                     h_flex()
                         .gap(px(8.))
-                        .child(div().flex_1().child(Input::new(&state.sftp_username).small()))
-                        .child(div().flex_1().child(Input::new(&state.sftp_path).small())),
+                        .child(div().flex_1().child(Input::new(&inputs.sftp_username).small()))
+                        .child(div().flex_1().child(Input::new(&inputs.sftp_path).small())),
                 )
                 .child(
                     h_flex()
@@ -1932,7 +1999,7 @@ fn render_sftp_tab<V: 'static>(
                             btn
                         })),
                 )
-                .child(Input::new(&state.sftp_secret_ref).small())
+                .child(Input::new(&inputs.sftp_secret_ref).small())
                 .child(render_toggle_row(
                     "sftp-ssh-cfg",
                     i18n.pick("读取 ~/.ssh/config", "Read ~/.ssh/config"),

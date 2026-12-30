@@ -1,6 +1,7 @@
 //! Audit-grade forensic chain-of-custody report exporters (HTML5, Markdown, JSON, CSV).
 
 use std::fmt::Write as _;
+use std::io::{self, BufWriter, Write as _};
 
 use lc_core::{Locale, ThemeId};
 
@@ -8,6 +9,12 @@ use crate::PlagiarismResult;
 use crate::batch::{BatchMode, BatchSimilarityReport};
 use crate::engine::PlagiarismRisk;
 use crate::passages::MatchKind;
+
+/// Maximum flagged pairs expanded with full side-by-side HTML/Markdown passage excerpts to keep
+/// rendered audit reports responsive in browsers and editors (summary table & JSON/CSV retain all).
+const MAX_DETAILED_PAIRS_IN_HTML_MD: usize = 200;
+/// Maximum passages rendered per pair inside HTML/Markdown detailed excerpt sections.
+const MAX_PASSAGES_PER_PAIR_IN_HTML_MD: usize = 10;
 
 /// Export a self-contained, court/audit-grade HTML5 forensic plagiarism report styled with `theme`
 /// and localized for `locale` (`zh-CN` or `en-US`), with zero external asset dependencies.
@@ -23,10 +30,20 @@ pub fn export_forensic_html(
     let title = if zh {
         format!("代码查重与相似性取证审计报告 — {}", report.report_id)
     } else {
-        format!("Forensic Code Plagiarism & Similarity Audit Report — {}", report.report_id)
+        format!(
+            "Forensic Code Plagiarism & Similarity Audit Report — {}",
+            report.report_id
+        )
     };
 
-    let mut out = String::with_capacity(8192);
+    let detailed_pair_count = report.matches.len().min(MAX_DETAILED_PAIRS_IN_HTML_MD);
+    let est_cap = (8192usize)
+        .saturating_add(report.matches.len().saturating_mul(256))
+        .saturating_add(detailed_pair_count.saturating_mul(1024))
+        .saturating_add(report.evidence_manifest.len().saturating_mul(256))
+        .min(16 * 1024 * 1024);
+    let mut out = String::with_capacity(est_cap);
+
     let _ = writeln!(out, "<!DOCTYPE html>");
     let _ = writeln!(out, "<html lang=\"{html_lang}\">");
     let _ = writeln!(out, "<head>");
@@ -35,7 +52,9 @@ pub fn export_forensic_html(
         out,
         "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
     );
-    let _ = writeln!(out, "  <title>{}</title>", escape_html(&title));
+    out.push_str("  <title>");
+    write_escaped_html(&mut out, &title);
+    out.push_str("</title>\n");
     let _ = writeln!(out, "  <style>");
     let _ = writeln!(
         out,
@@ -103,6 +122,7 @@ pub fn export_forensic_html(
     .pane pre {{ margin: 0; font-size: 12px; white-space: pre-wrap; word-break: break-word; }}
     .params-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 16px; padding: 14px 18px; font-size: 12px; }}
     .param-row {{ display: flex; justify-content: space-between; border-bottom: 1px dashed var(--border); padding-bottom: 4px; }}
+    .trunc-note {{ padding: 12px 18px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); }}
     a {{ color: var(--accent); text-decoration: none; }}
     a:hover {{ text-decoration: underline; }}
     @media (max-width: 900px) {{ .side-by-side {{ grid-template-columns: 1fr; }} }}"
@@ -114,14 +134,15 @@ pub fn export_forensic_html(
 
     // 1. Audit Header
     let _ = writeln!(out, "  <header>");
-    let _ = writeln!(out, "    <h1>{}</h1>", escape_html(&title));
+    out.push_str("    <h1>");
+    write_escaped_html(&mut out, &title);
+    out.push_str("</h1>\n");
     let _ = writeln!(out, "    <div class=\"meta\">");
-    let _ = writeln!(
-        out,
-        "      <span>{}: <strong>{}</strong></span>",
-        if zh { "报告编号" } else { "Report ID" },
-        escape_html(&report.report_id)
-    );
+    out.push_str("      <span>");
+    out.push_str(if zh { "报告编号" } else { "Report ID" });
+    out.push_str(": <strong>");
+    write_escaped_html(&mut out, &report.report_id);
+    out.push_str("</strong></span>\n");
     let _ = writeln!(
         out,
         "      <span>{}: <strong>{}</strong></span>",
@@ -134,12 +155,11 @@ pub fn export_forensic_html(
         if zh { "分析模式" } else { "Mode" },
         mode_label(report.mode, zh)
     );
-    let _ = writeln!(
-        out,
-        "      <span>{}: <strong>v{}</strong></span>",
-        if zh { "引擎版本" } else { "Engine" },
-        escape_html(&report.engine_version)
-    );
+    out.push_str("      <span>");
+    out.push_str(if zh { "引擎版本" } else { "Engine" });
+    out.push_str(": <strong>v");
+    write_escaped_html(&mut out, &report.engine_version);
+    out.push_str("</strong></span>\n");
     let _ = writeln!(
         out,
         "      <span>{}: <strong>{} ms</strong></span>",
@@ -293,7 +313,11 @@ pub fn export_forensic_html(
             let risk_cls = risk_class(m.risk);
             let risk_lbl = if zh { m.risk.label_zh() } else { m.risk.label_en() };
             let _ = writeln!(out, "      <tr>");
-            let _ = writeln!(out, "        <td><a href=\"#pair-{rank}\">{rank}</a></td>");
+            if idx < MAX_DETAILED_PAIRS_IN_HTML_MD {
+                let _ = writeln!(out, "        <td><a href=\"#pair-{rank}\">{rank}</a></td>");
+            } else {
+                let _ = writeln!(out, "        <td>{rank}</td>");
+            }
             let _ = writeln!(
                 out,
                 "        <td><span class=\"badge {risk_cls}\">{risk_lbl}</span></td>"
@@ -318,8 +342,11 @@ pub fn export_forensic_html(
                 "        <td>{:.1}%</td>",
                 m.breakdown.containment_left_in_right * 100.0
             );
-            let _ = writeln!(out, "        <td><code>{}</code></td>", escape_html(&m.left_id));
-            let _ = writeln!(out, "        <td><code>{}</code></td>", escape_html(&m.right_id));
+            out.push_str("        <td><code>");
+            write_escaped_html(&mut out, &m.left_id);
+            out.push_str("</code></td>\n        <td><code>");
+            write_escaped_html(&mut out, &m.right_id);
+            out.push_str("</code></td>\n");
             let _ = writeln!(
                 out,
                 "        <td>{} ({} tok / {} ln)</td>",
@@ -334,30 +361,31 @@ pub fn export_forensic_html(
     }
     let _ = writeln!(out, "  </section>");
 
-    // 5. Detailed Side-by-Side Matched Passages
+    // 5. Detailed Side-by-Side Matched Passages (bounded cleanly for browser responsiveness)
     if !report.matches.is_empty() {
         let _ = writeln!(out, "  <section>");
         let _ = writeln!(
             out,
-            "    <div class=\"section-head\"><h2>{}</h2></div>",
+            "    <div class=\"section-head\"><h2>{}</h2><span>{} / {}</span></div>",
             if zh {
                 "详细匹配片段对照（并排源码摘录）"
             } else {
                 "Matched Passage Evidence (Side-by-Side Excerpts)"
-            }
+            },
+            detailed_pair_count,
+            report.matches.len()
         );
-        for (idx, m) in report.matches.iter().enumerate() {
+        for (idx, m) in report.matches.iter().take(MAX_DETAILED_PAIRS_IN_HTML_MD).enumerate() {
             let rank = idx + 1;
             let risk_cls = risk_class(m.risk);
             let risk_lbl = if zh { m.risk.label_zh() } else { m.risk.label_en() };
             let _ = writeln!(out, "    <div class=\"pair-card\" id=\"pair-{rank}\">");
             let _ = writeln!(out, "      <div class=\"pair-header\">");
-            let _ = writeln!(
-                out,
-                "        <div><strong>#{rank}</strong> <code>{}</code> &harr; <code>{}</code></div>",
-                escape_html(&m.left_id),
-                escape_html(&m.right_id)
-            );
+            let _ = write!(out, "        <div><strong>#{rank}</strong> <code>");
+            write_escaped_html(&mut out, &m.left_id);
+            out.push_str("</code> &harr; <code>");
+            write_escaped_html(&mut out, &m.right_id);
+            out.push_str("</code></div>\n");
             let _ = writeln!(
                 out,
                 "        <div><span class=\"badge {risk_cls}\">{risk_lbl} {:.1}%</span></div>",
@@ -365,21 +393,22 @@ pub fn export_forensic_html(
             );
             let _ = writeln!(out, "      </div>");
             let _ = writeln!(out, "      <div class=\"pair-digests\">");
-            let _ = writeln!(
-                out,
-                "        <div><strong>Left SHA-256:</strong> <span class=\"hash\">{}</span><br><strong>Left BLAKE3:</strong> <span class=\"hash\">{}</span></div>",
-                escape_html(&m.left_digest.sha256),
-                escape_html(&m.left_digest.blake3)
-            );
-            let _ = writeln!(
-                out,
-                "        <div><strong>Right SHA-256:</strong> <span class=\"hash\">{}</span><br><strong>Right BLAKE3:</strong> <span class=\"hash\">{}</span></div>",
-                escape_html(&m.right_digest.sha256),
-                escape_html(&m.right_digest.blake3)
-            );
-            let _ = writeln!(out, "      </div>");
+            out.push_str("        <div><strong>Left SHA-256:</strong> <span class=\"hash\">");
+            write_escaped_html(&mut out, &m.left_digest.sha256);
+            out.push_str("</span><br><strong>Left BLAKE3:</strong> <span class=\"hash\">");
+            write_escaped_html(&mut out, &m.left_digest.blake3);
+            out.push_str("</span></div>\n        <div><strong>Right SHA-256:</strong> <span class=\"hash\">");
+            write_escaped_html(&mut out, &m.right_digest.sha256);
+            out.push_str("</span><br><strong>Right BLAKE3:</strong> <span class=\"hash\">");
+            write_escaped_html(&mut out, &m.right_digest.blake3);
+            out.push_str("</span></div>\n      </div>\n");
 
-            for (p_idx, passage) in m.passages.iter().enumerate() {
+            for (p_idx, passage) in m
+                .passages
+                .iter()
+                .take(MAX_PASSAGES_PER_PAIR_IN_HTML_MD)
+                .enumerate()
+            {
                 let _ = writeln!(out, "      <div class=\"passage\">");
                 let _ = writeln!(
                     out,
@@ -395,26 +424,53 @@ pub fn export_forensic_html(
                     passage.matched_tokens
                 );
                 let _ = writeln!(out, "        <div class=\"side-by-side\">");
+                out.push_str("          <div class=\"pane\"><div class=\"pane-title\">");
+                write_escaped_html(&mut out, &m.left_id);
+                let _ = write!(
+                    out,
+                    " (L{}..=L{})</div><pre>",
+                    passage.left_start_line, passage.left_end_line
+                );
+                write_escaped_html(&mut out, &passage.left_excerpt);
+                out.push_str("</pre></div>\n          <div class=\"pane\"><div class=\"pane-title\">");
+                write_escaped_html(&mut out, &m.right_id);
+                let _ = write!(
+                    out,
+                    " (R{}..=R{})</div><pre>",
+                    passage.right_start_line, passage.right_end_line
+                );
+                write_escaped_html(&mut out, &passage.right_excerpt);
+                out.push_str("</pre></div>\n        </div>\n      </div>\n");
+            }
+            if m.passages.len() > MAX_PASSAGES_PER_PAIR_IN_HTML_MD {
+                let omitted = m.passages.len() - MAX_PASSAGES_PER_PAIR_IN_HTML_MD;
                 let _ = writeln!(
                     out,
-                    "          <div class=\"pane\"><div class=\"pane-title\">{} (L{}..=L{})</div><pre>{}</pre></div>",
-                    escape_html(&m.left_id),
-                    passage.left_start_line,
-                    passage.left_end_line,
-                    escape_html(&passage.left_excerpt)
+                    "      <div class=\"trunc-note\">{}</div>",
+                    if zh {
+                        format!("... 已省略其余 {omitted} 处匹配片段（完整数据请导出 JSON）")
+                    } else {
+                        format!("... {omitted} additional passages omitted (see JSON export for full set)")
+                    }
                 );
-                let _ = writeln!(
-                    out,
-                    "          <div class=\"pane\"><div class=\"pane-title\">{} (R{}..=R{})</div><pre>{}</pre></div>",
-                    escape_html(&m.right_id),
-                    passage.right_start_line,
-                    passage.right_end_line,
-                    escape_html(&passage.right_excerpt)
-                );
-                let _ = writeln!(out, "        </div>");
-                let _ = writeln!(out, "      </div>");
             }
             let _ = writeln!(out, "    </div>");
+        }
+        if report.matches.len() > MAX_DETAILED_PAIRS_IN_HTML_MD {
+            let omitted = report.matches.len() - MAX_DETAILED_PAIRS_IN_HTML_MD;
+            let _ = writeln!(
+                out,
+                "    <div class=\"trunc-note\">{}</div>",
+                if zh {
+                    format!(
+                        "仅展示排名前 {MAX_DETAILED_PAIRS_IN_HTML_MD} 组的详细源码对照，其余 {omitted} 组请见上方总表或 JSON/CSV 报告。"
+                    )
+                } else {
+                    format!(
+                        "Showing side-by-side excerpts for the top {MAX_DETAILED_PAIRS_IN_HTML_MD} ranked pairs ({omitted} more listed in the summary table and JSON/CSV exports)."
+                    )
+                }
+            );
         }
         let _ = writeln!(out, "  </section>");
     }
@@ -444,25 +500,22 @@ pub fn export_forensic_html(
     let _ = writeln!(out, "      <tbody>");
     for ev in &report.evidence_manifest {
         let _ = writeln!(out, "      <tr>");
-        let _ = writeln!(out, "        <td>{}</td>", escape_html(&ev.side));
-        let _ = writeln!(out, "        <td><code>{}</code></td>", escape_html(&ev.id));
+        out.push_str("        <td>");
+        write_escaped_html(&mut out, &ev.side);
+        out.push_str("</td>\n        <td><code>");
+        write_escaped_html(&mut out, &ev.id);
+        out.push_str("</code></td>\n");
         let _ = writeln!(out, "        <td>{}</td>", ev.language.display_name());
         let _ = writeln!(
             out,
             "        <td>{} B / {} ln</td>",
             ev.digest.byte_len, ev.digest.line_count
         );
-        let _ = writeln!(
-            out,
-            "        <td class=\"hash\">{}</td>",
-            escape_html(&ev.digest.sha256)
-        );
-        let _ = writeln!(
-            out,
-            "        <td class=\"hash\">{}</td>",
-            escape_html(&ev.digest.blake3)
-        );
-        let _ = writeln!(out, "      </tr>");
+        out.push_str("        <td class=\"hash\">");
+        write_escaped_html(&mut out, &ev.digest.sha256);
+        out.push_str("</td>\n        <td class=\"hash\">");
+        write_escaped_html(&mut out, &ev.digest.blake3);
+        out.push_str("</td>\n      </tr>\n");
     }
     let _ = writeln!(out, "      </tbody>");
     let _ = writeln!(out, "    </table>");
@@ -477,7 +530,12 @@ pub fn export_forensic_html(
 /// Export a structured GitHub-Flavored Markdown forensic plagiarism report localized for `locale`.
 pub fn export_forensic_markdown(report: &BatchSimilarityReport, locale: Locale) -> String {
     let zh = locale == Locale::ZhCn;
-    let mut out = String::with_capacity(4096);
+    let detailed_pair_count = report.matches.len().min(MAX_DETAILED_PAIRS_IN_HTML_MD);
+    let est_cap = (4096usize)
+        .saturating_add(report.matches.len().saturating_mul(160))
+        .saturating_add(detailed_pair_count.saturating_mul(768))
+        .min(16 * 1024 * 1024);
+    let mut out = String::with_capacity(est_cap);
 
     if zh {
         let _ = writeln!(out, "# 代码查重与相似性取证审计报告");
@@ -617,14 +675,14 @@ pub fn export_forensic_markdown(report: &BatchSimilarityReport, locale: Locale) 
         }
         let _ = writeln!(out);
 
-        // Matched Passage Excerpts
+        // Matched Passage Excerpts (bounded cleanly)
         let _ = writeln!(
             out,
             "## {}",
             if zh { "匹配片段证据" } else { "Matched Passage Evidence" }
         );
         let _ = writeln!(out);
-        for (idx, m) in report.matches.iter().enumerate() {
+        for (idx, m) in report.matches.iter().take(MAX_DETAILED_PAIRS_IN_HTML_MD).enumerate() {
             let _ = writeln!(
                 out,
                 "### #{}: `{}` ↔ `{}` ({:.1}%)",
@@ -645,7 +703,12 @@ pub fn export_forensic_markdown(report: &BatchSimilarityReport, locale: Locale) 
                 m.right_digest.sha256, m.right_digest.blake3
             );
             let _ = writeln!(out);
-            for (p_idx, p) in m.passages.iter().enumerate() {
+            for (p_idx, p) in m
+                .passages
+                .iter()
+                .take(MAX_PASSAGES_PER_PAIR_IN_HTML_MD)
+                .enumerate()
+            {
                 let _ = writeln!(
                     out,
                     "#### Passage {} — `L{}..=L{}` ↔ `R{}..=R{}` ({}, {:.1}%, {} tokens)",
@@ -659,7 +722,11 @@ pub fn export_forensic_markdown(report: &BatchSimilarityReport, locale: Locale) 
                     p.matched_tokens
                 );
                 let _ = writeln!(out);
-                let _ = writeln!(out, "**Left (`L{}..=L{}`):**", p.left_start_line, p.left_end_line);
+                let _ = writeln!(
+                    out,
+                    "**Left (`L{}..=L{}`):**",
+                    p.left_start_line, p.left_end_line
+                );
                 let _ = writeln!(out, "```");
                 let _ = writeln!(out, "{}", p.left_excerpt);
                 let _ = writeln!(out, "```");
@@ -673,6 +740,22 @@ pub fn export_forensic_markdown(report: &BatchSimilarityReport, locale: Locale) 
                 let _ = writeln!(out, "```");
                 let _ = writeln!(out);
             }
+        }
+        if report.matches.len() > MAX_DETAILED_PAIRS_IN_HTML_MD {
+            let omitted = report.matches.len() - MAX_DETAILED_PAIRS_IN_HTML_MD;
+            let _ = writeln!(
+                out,
+                "_{}_\n",
+                if zh {
+                    format!(
+                        "仅展开排名前 {MAX_DETAILED_PAIRS_IN_HTML_MD} 组的片段摘录（其余 {omitted} 组请见上方总表或 JSON/CSV 报告）。"
+                    )
+                } else {
+                    format!(
+                        "Showing passage excerpts for the top {MAX_DETAILED_PAIRS_IN_HTML_MD} ranked pairs ({omitted} more listed in the summary table and JSON/CSV exports)."
+                    )
+                }
+            );
         }
     }
 
@@ -706,25 +789,47 @@ pub fn export_forensic_markdown(report: &BatchSimilarityReport, locale: Locale) 
     out
 }
 
-/// Export the full [`BatchSimilarityReport`] as pretty-printed JSON.
+/// Stream the full [`BatchSimilarityReport`] as pretty-printed JSON directly into `writer`
+/// using a buffered writer (`serde_json::to_writer_pretty`) with minimal peak RAM overhead.
+pub fn write_forensic_json<W: io::Write>(
+    writer: W,
+    report: &BatchSimilarityReport,
+) -> PlagiarismResult<()> {
+    let mut buffered = BufWriter::with_capacity(64 * 1024, writer);
+    serde_json::to_writer_pretty(&mut buffered, report)?;
+    buffered.flush()?;
+    Ok(())
+}
+
+/// Export the full [`BatchSimilarityReport`] as pretty-printed JSON via a pre-sized writer.
 pub fn export_forensic_json(report: &BatchSimilarityReport) -> PlagiarismResult<String> {
-    Ok(serde_json::to_string_pretty(report)?)
+    let est_cap = (4096usize)
+        .saturating_add(report.matches.len().saturating_mul(1536))
+        .saturating_add(report.evidence_manifest.len().saturating_mul(384))
+        .min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(est_cap);
+    serde_json::to_writer_pretty(&mut buf, report)?;
+    Ok(String::from_utf8(buf).expect("serde_json always emits valid UTF-8"))
 }
 
 /// Export ranked suspicious matches as RFC 4180 CSV with full cryptographic hashes.
 pub fn export_forensic_csv(report: &BatchSimilarityReport) -> String {
-    let mut out = String::with_capacity(1024 + report.matches.len() * 256);
+    let mut out = String::with_capacity(1024 + report.matches.len().saturating_mul(256));
     let _ = writeln!(
         out,
         "rank,risk,overall_score,token_winnow,ast_structural,line_similarity,containment_left_in_right,containment_right_in_left,matched_tokens,matched_lines,passage_count,left_id,right_id,left_language,right_language,left_sha256,left_blake3,right_sha256,right_blake3"
     );
 
     for (idx, m) in report.matches.iter().enumerate() {
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},",
             idx + 1,
-            csv_escape(m.risk.label_en()),
+        );
+        write_csv_escaped(&mut out, m.risk.label_en());
+        let _ = write!(
+            out,
+            ",{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},",
             m.breakdown.overall,
             m.breakdown.token_winnow,
             m.breakdown.ast_structural,
@@ -734,39 +839,44 @@ pub fn export_forensic_csv(report: &BatchSimilarityReport) -> String {
             m.breakdown.matched_tokens,
             m.breakdown.matched_lines,
             m.passages.len(),
-            csv_escape(&m.left_id),
-            csv_escape(&m.right_id),
-            csv_escape(m.left_language.display_name()),
-            csv_escape(m.right_language.display_name()),
-            csv_escape(&m.left_digest.sha256),
-            csv_escape(&m.left_digest.blake3),
-            csv_escape(&m.right_digest.sha256),
-            csv_escape(&m.right_digest.blake3),
         );
+        write_csv_escaped(&mut out, &m.left_id);
+        out.push(',');
+        write_csv_escaped(&mut out, &m.right_id);
+        out.push(',');
+        write_csv_escaped(&mut out, m.left_language.display_name());
+        out.push(',');
+        write_csv_escaped(&mut out, m.right_language.display_name());
+        out.push(',');
+        write_csv_escaped(&mut out, &m.left_digest.sha256);
+        out.push(',');
+        write_csv_escaped(&mut out, &m.left_digest.blake3);
+        out.push(',');
+        write_csv_escaped(&mut out, &m.right_digest.sha256);
+        out.push(',');
+        write_csv_escaped(&mut out, &m.right_digest.blake3);
+        out.push('\n');
     }
     out
 }
 
 fn write_card(out: &mut String, label: &str, value: usize, cls: &str) {
-    let class_attr = if cls.is_empty() {
-        "card".to_string()
-    } else {
-        format!("card {cls}")
-    };
-    let _ = writeln!(
-        out,
-        "      <div class=\"{class_attr}\"><div class=\"label\">{}</div><div class=\"value\">{value}</div></div>",
-        escape_html(label)
-    );
+    out.push_str("      <div class=\"card");
+    if !cls.is_empty() {
+        out.push(' ');
+        out.push_str(cls);
+    }
+    out.push_str("\"><div class=\"label\">");
+    write_escaped_html(out, label);
+    let _ = writeln!(out, "</div><div class=\"value\">{value}</div></div>");
 }
 
 fn write_param(out: &mut String, key: &str, value: &str) {
-    let _ = writeln!(
-        out,
-        "      <div class=\"param-row\"><span>{}</span><strong>{}</strong></div>",
-        escape_html(key),
-        escape_html(value)
-    );
+    out.push_str("      <div class=\"param-row\"><span>");
+    write_escaped_html(out, key);
+    out.push_str("</span><strong>");
+    write_escaped_html(out, value);
+    out.push_str("</strong></div>\n");
 }
 
 fn risk_class(risk: PlagiarismRisk) -> &'static str {
@@ -809,30 +919,45 @@ fn bool_label(v: bool, zh: bool) -> &'static str {
     }
 }
 
-fn escape_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
+fn write_escaped_html(out: &mut String, input: &str) {
+    let bytes = input.as_bytes();
+    let mut last = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if last < idx {
+            out.push_str(&input[last..idx]);
         }
+        out.push_str(esc);
+        last = idx + 1;
     }
-    out
+    if last < input.len() {
+        out.push_str(&input[last..]);
+    }
 }
 
 fn escape_md_cell(input: &str) -> String {
     input.replace('|', "\\|").replace('\n', " ")
 }
 
-fn csv_escape(field: &str) -> String {
+fn write_csv_escaped(out: &mut String, field: &str) {
     if field.contains([',', '"', '\n', '\r']) {
-        let escaped = field.replace('"', "\"\"");
-        format!("\"{escaped}\"")
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
     } else {
-        field.to_string()
+        out.push_str(field);
     }
 }

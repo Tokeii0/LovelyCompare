@@ -20,8 +20,8 @@ pub mod watch;
 pub mod webdav;
 
 pub use archive::{
-    TarFs, ZipFs, decode_zip_entry_name, decompress_single_stream, detect_archive_uri_by_magic,
-    promote_archive_uri,
+    TarFs, ZipFs, ZipMutation, decode_zip_entry_name, decompress_single_stream,
+    detect_archive_uri_by_magic, promote_archive_uri,
 };
 pub use error::{VfsError, VfsResult};
 pub use filter::{CompiledFilter, FilterPreset, ScanFilterConfig};

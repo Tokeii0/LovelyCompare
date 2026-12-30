@@ -16,21 +16,20 @@ use crate::model::{
     count_words,
 };
 use crate::ooxml::{
-    attr_local, compute_hashes, has_tag, open_ooxml_zip, parse_ooxml_metadata,
-    read_zip_text_optional,
+    OoxmlZipIndex, attr_local, compute_hashes, has_tag, open_ooxml_zip,
+    parse_ooxml_metadata_indexed, read_zip_text_indexed, with_mapped_file,
 };
 use crate::{DocsError, DocsResult};
 
 /// Read and extract a PowerPoint `.pptx` file from disk.
 pub fn extract_pptx_file(path: impl AsRef<Path>) -> DocsResult<ExtractedDocument> {
     let path_ref = path.as_ref();
-    let bytes = std::fs::read(path_ref)?;
     let file_name = path_ref
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("presentation.pptx")
         .to_string();
-    let mut doc = extract_pptx_bytes(&file_name, &bytes)?;
+    let mut doc = with_mapped_file(path_ref, |bytes| extract_pptx_bytes(&file_name, bytes))?;
     doc.file_path = Some(path_ref.to_string_lossy().into_owned());
     Ok(doc)
 }
@@ -39,20 +38,14 @@ pub fn extract_pptx_file(path: impl AsRef<Path>) -> DocsResult<ExtractedDocument
 pub fn extract_pptx_bytes(file_name: &str, bytes: &[u8]) -> DocsResult<ExtractedDocument> {
     let (sha256, blake3) = compute_hashes(bytes);
     let mut archive = open_ooxml_zip(bytes)?;
+    let zip_index = OoxmlZipIndex::build(&archive);
     let mut warnings = Vec::new();
 
-    let mut slide_entries: Vec<(u32, String)> = Vec::new();
-    let mut has_presentation_xml = false;
-    for name in archive.file_names().flatten() {
-        let normalized = name.trim_start_matches('/');
-        let lower = normalized.to_ascii_lowercase();
-        if lower == "ppt/presentation.xml" {
-            has_presentation_xml = true;
-        }
-        if let Some(num) = parse_slide_number(&lower) {
-            slide_entries.push((num, normalized.to_string()));
-        }
-    }
+    let has_presentation_xml = zip_index.get_index("ppt/presentation.xml").is_some();
+    let mut slide_entries: Vec<(u32, String)> = zip_index
+        .iter_lower_names()
+        .filter_map(|(lower, _)| parse_slide_number(lower).map(|num| (num, lower.to_string())))
+        .collect();
 
     if slide_entries.is_empty() && !has_presentation_xml {
         return Err(DocsError::InvalidDocument(format!(
@@ -63,20 +56,20 @@ pub fn extract_pptx_bytes(file_name: &str, bytes: &[u8]) -> DocsResult<Extracted
     // Strict numerical ordering so slide2.xml precedes slide10.xml.
     slide_entries.sort_by_key(|(num, _)| *num);
 
-    let mut metadata = parse_ooxml_metadata(&mut archive, &mut warnings)?;
+    let mut metadata = parse_ooxml_metadata_indexed(&mut archive, &zip_index, &mut warnings)?;
     let mut slides = Vec::with_capacity(slide_entries.len());
     let mut blocks = Vec::with_capacity(slide_entries.len());
     let mut tables = Vec::new();
     let mut outline = Vec::with_capacity(slide_entries.len());
 
     for (slide_num, slide_path) in slide_entries {
-        let Some(slide_xml) = read_zip_text_optional(&mut archive, &slide_path)? else {
+        let Some(slide_xml) = read_zip_text_indexed(&mut archive, &zip_index, &slide_path)? else {
             warnings.push(format!("could not read slide part '{slide_path}'"));
             continue;
         };
 
         let (title, body_paragraphs, slide_tables) = parse_slide_xml(&slide_xml, slide_num)?;
-        let notes = resolve_and_parse_notes(&mut archive, slide_num, &mut warnings)?;
+        let notes = resolve_and_parse_notes(&mut archive, &zip_index, slide_num, &mut warnings)?;
 
         let slide = DocSlide {
             number: slide_num,
@@ -300,13 +293,14 @@ fn parse_drawingml_table(tbl: Node<'_, '_>) -> DocTable {
 
 fn resolve_and_parse_notes(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
+    zip_index: &OoxmlZipIndex,
     slide_num: u32,
     warnings: &mut Vec<String>,
 ) -> DocsResult<Option<String>> {
     // 1. Check slide relationships (`ppt/slides/_rels/slideN.xml.rels`) for explicit notesSlide target.
     let rels_path = format!("ppt/slides/_rels/slide{slide_num}.xml.rels");
     let mut notes_path: Option<String> = None;
-    if let Some(rels_xml) = read_zip_text_optional(archive, &rels_path)?
+    if let Some(rels_xml) = read_zip_text_indexed(archive, zip_index, &rels_path)?
         && let Ok(rels_doc) = roxmltree::Document::parse(&rels_xml)
     {
         for rel in rels_doc
@@ -325,7 +319,7 @@ fn resolve_and_parse_notes(
 
     // 2. Fall back to direct `ppt/notesSlides/notesSlideN.xml`.
     let candidate = notes_path.unwrap_or_else(|| format!("ppt/notesSlides/notesSlide{slide_num}.xml"));
-    let Some(notes_xml) = read_zip_text_optional(archive, &candidate)? else {
+    let Some(notes_xml) = read_zip_text_indexed(archive, zip_index, &candidate)? else {
         return Ok(None);
     };
 

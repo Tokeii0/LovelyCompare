@@ -13,7 +13,7 @@
 //!   512-bin peak envelopes + shaded divergence bands over every `diff_segments` `[start_sec..end_sec]`
 //!   (with Overlay / Split-Track mode toggle).
 //! - **Signature Visual #2**: Native GPUI `RenderImage` STFT Spectrogram Difference Heatmap
-//!   (PNG-encoded on background executor -> `Image::to_image_data`, zero RGBA/BGRA channel swap)
+//!   (direct BGRA `RenderImage` constructed on background executor, zero PNG encode/decode roundtrip)
 //!   with toggle pills (`Diff Heatmap` / `Left Spectrogram` / `Right Spectrogram`).
 //! - Bottom split: Divergence Segments table (click-to-highlight & Line Detail Strip sync) +
 //!   Technical Audio Properties & ID3/Vorbis/FLAC/RIFF Tag Diff table.
@@ -29,18 +29,19 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_core::{DiffKind, Locale, SessionProfile, VfsUri};
-use lc_data::RgbaImageBuffer;
 use lc_media::{
-    AudioCompareReport, AudioDiffKind, AudioDiffSegment, AudioRgbaImage, AudioTagDiffRow,
-    build_demo_wav_pair, compare_audio_bytes, compare_audio_files, export_audio_html,
-    export_audio_json, export_audio_markdown, render_spectrogram_rgba,
+    AudioCompareReport, AudioDiffKind, AudioDiffSegment, AudioTagDiffRow, build_demo_wav_pair,
+    compare_audio_bytes, compare_audio_files, export_audio_html, export_audio_json,
+    export_audio_markdown, render_spectrogram_rgba,
 };
 use uuid::Uuid;
 
 use crate::state::FocusedLineDetail;
 use crate::theme::DiffThemeColors;
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
-use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
+use crate::ui::view_bridge::{
+    ViewEvent, ViewRuntimeContext, rgba_to_render_image_direct, rgba_vec_to_render_image_direct,
+};
 use crate::ui::{
     LcButtonExt as _, SideDiffStatus, hairline_h, hairline_v, icon_14, icon_16,
     side_diff_badge_compact, status_dot,
@@ -78,11 +79,21 @@ enum AudioExportFormat {
     Json,
 }
 
+struct CachedWaveformData {
+    left_bins: Arc<[(f32, f32)]>,
+    right_bins: Arc<[(f32, f32)]>,
+    left_rms: Arc<[f32]>,
+    right_rms: Arc<[f32]>,
+    duration_secs: f64,
+    diff_bands: Arc<[(f64, f64, AudioDiffKind)]>,
+}
+
 struct LoadedAudioPayload {
     report: AudioCompareReport,
-    diff_heatmap_png: Option<Vec<u8>>,
-    left_spec_png: Option<Vec<u8>>,
-    right_spec_png: Option<Vec<u8>>,
+    waveform_cache: CachedWaveformData,
+    diff_heatmap_render: Option<Arc<RenderImage>>,
+    left_spec_render: Option<Arc<RenderImage>>,
+    right_spec_render: Option<Arc<RenderImage>>,
     is_demo: bool,
     demo_swapped: bool,
 }
@@ -108,6 +119,7 @@ pub struct AudioView {
     demo_swapped: bool,
 
     report: Option<AudioCompareReport>,
+    waveform_cache: Option<CachedWaveformData>,
     diff_heatmap_render: Option<Arc<RenderImage>>,
     left_spec_render: Option<Arc<RenderImage>>,
     right_spec_render: Option<Arc<RenderImage>>,
@@ -196,6 +208,7 @@ impl AudioView {
             is_demo_active: false,
             demo_swapped: false,
             report: None,
+            waveform_cache: None,
             diff_heatmap_render: None,
             left_spec_render: None,
             right_spec_render: None,
@@ -499,15 +512,10 @@ impl AudioView {
                 view.is_loading = false;
                 match result {
                     Ok(payload) => {
-                        view.diff_heatmap_render = payload
-                            .diff_heatmap_png
-                            .and_then(|bytes| png_to_render_image(bytes, cx));
-                        view.left_spec_render = payload
-                            .left_spec_png
-                            .and_then(|bytes| png_to_render_image(bytes, cx));
-                        view.right_spec_render = payload
-                            .right_spec_png
-                            .and_then(|bytes| png_to_render_image(bytes, cx));
+                        view.diff_heatmap_render = payload.diff_heatmap_render;
+                        view.left_spec_render = payload.left_spec_render;
+                        view.right_spec_render = payload.right_spec_render;
+                        view.waveform_cache = Some(payload.waveform_cache);
 
                         let seg_count = payload.report.diff_segments.len();
                         let left_name = payload.report.left.file_name.clone();
@@ -569,28 +577,36 @@ impl AudioView {
         };
 
         save_file_async(title, default_name, filters, window, cx, move |_this, path, _window, cx| {
-            let content_res: Result<String, String> = match fmt {
-                AudioExportFormat::Html => Ok(export_audio_html(&report, theme, locale)),
-                AudioExportFormat::Markdown => Ok(export_audio_markdown(&report)),
-                AudioExportFormat::Json => export_audio_json(&report).map_err(|e| e.to_string()),
-            };
-            match content_res.and_then(|txt| std::fs::write(&path, txt).map_err(|e| e.to_string()))
-            {
-                Ok(()) => {
-                    let msg = format!("Exported audio report: {}", path.display());
-                    cx.emit(ViewEvent::LogOperation(msg.clone()));
-                    cx.emit(ViewEvent::Toast {
-                        is_error: false,
-                        message: msg,
-                    });
-                }
-                Err(err) => {
-                    cx.emit(ViewEvent::Toast {
-                        is_error: true,
-                        message: format!("Export failed: {err}"),
-                    });
-                }
-            }
+            let bg = cx.background_executor().spawn(async move {
+                let content_res: Result<String, String> = match fmt {
+                    AudioExportFormat::Html => Ok(export_audio_html(&report, theme, locale)),
+                    AudioExportFormat::Markdown => Ok(export_audio_markdown(&report)),
+                    AudioExportFormat::Json => export_audio_json(&report).map_err(|e| e.to_string()),
+                };
+                content_res
+                    .and_then(|txt| std::fs::write(&path, txt).map_err(|e| e.to_string()))
+                    .map(|()| path)
+            });
+            cx.spawn(async move |this, cx| {
+                let res = bg.await;
+                let _ = this.update(cx, |_view, cx| match res {
+                    Ok(path) => {
+                        let msg = format!("Exported audio report: {}", path.display());
+                        cx.emit(ViewEvent::LogOperation(msg.clone()));
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: msg,
+                        });
+                    }
+                    Err(err) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: format!("Export failed: {err}"),
+                        });
+                    }
+                });
+            })
+            .detach();
         });
     }
 
@@ -1117,28 +1133,28 @@ impl AudioView {
     fn render_waveform_section(&self, r: &AudioCompareReport) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
-        let left_bins = r.left_waveform.bins.clone();
-        let right_bins = r.right_waveform.bins.clone();
-        let left_rms = r.left_waveform.rms_bins.clone();
-        let right_rms = r.right_waveform.rms_bins.clone();
-        let duration_secs = r
-            .left_waveform
-            .duration_secs
-            .max(r.right_waveform.duration_secs)
-            .max(1e-6);
-        let segments: Vec<(f64, f64, AudioDiffKind, bool)> = r
-            .diff_segments
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| {
+        let (left_bins, right_bins, left_rms, right_rms, duration_secs, diff_bands) =
+            if let Some(wf) = &self.waveform_cache {
                 (
-                    s.start_sec,
-                    s.end_sec,
-                    s.kind,
-                    self.selected_segment_idx == Some(idx),
+                    Arc::clone(&wf.left_bins),
+                    Arc::clone(&wf.right_bins),
+                    Arc::clone(&wf.left_rms),
+                    Arc::clone(&wf.right_rms),
+                    wf.duration_secs,
+                    Arc::clone(&wf.diff_bands),
                 )
-            })
-            .collect();
+            } else {
+                let wf = build_waveform_cache(r);
+                (
+                    wf.left_bins,
+                    wf.right_bins,
+                    wf.left_rms,
+                    wf.right_rms,
+                    wf.duration_secs,
+                    wf.diff_bands,
+                )
+            };
+        let selected_segment_idx = self.selected_segment_idx;
         let mode = self.waveform_mode;
 
         let canvas_h = if mode == WaveformDisplayMode::SplitTracks {
@@ -1244,7 +1260,8 @@ impl AudioView {
                                 }
 
                                 // 2. Shaded divergence bands over exact [start_sec..end_sec]
-                                for &(start_sec, end_sec, kind, selected) in &segments {
+                                for (idx, &(start_sec, end_sec, kind)) in diff_bands.iter().enumerate() {
+                                    let selected = selected_segment_idx == Some(idx);
                                     let x0 = bx + ((start_sec / duration_secs).clamp(0.0, 1.0) as f32) * bw;
                                     let x1 = bx + ((end_sec / duration_secs).clamp(0.0, 1.0) as f32) * bw;
                                     let sw = (x1 - x0).max(2.0);
@@ -2003,35 +2020,55 @@ impl Render for AudioView {
     }
 }
 
+fn build_waveform_cache(report: &AudioCompareReport) -> CachedWaveformData {
+    let duration_secs = report
+        .left_waveform
+        .duration_secs
+        .max(report.right_waveform.duration_secs)
+        .max(1e-6);
+    CachedWaveformData {
+        left_bins: Arc::from(report.left_waveform.bins.as_slice()),
+        right_bins: Arc::from(report.right_waveform.bins.as_slice()),
+        left_rms: Arc::from(report.left_waveform.rms_bins.as_slice()),
+        right_rms: Arc::from(report.right_waveform.rms_bins.as_slice()),
+        duration_secs,
+        diff_bands: report
+            .diff_segments
+            .iter()
+            .map(|s| (s.start_sec, s.end_sec, s.kind))
+            .collect::<Vec<_>>()
+            .into(),
+    }
+}
+
 fn encode_payload(report: AudioCompareReport, is_demo: bool, demo_swapped: bool) -> LoadedAudioPayload {
-    let diff_heatmap_png = audio_rgba_to_png(&report.diff_heatmap);
+    let diff_heatmap_render = rgba_to_render_image_direct(
+        report.diff_heatmap.width,
+        report.diff_heatmap.height,
+        &report.diff_heatmap.rgba,
+    );
     let left_spec_img = render_spectrogram_rgba(&report.left_spectrogram);
     let right_spec_img = render_spectrogram_rgba(&report.right_spectrogram);
-    let left_spec_png = audio_rgba_to_png(&left_spec_img);
-    let right_spec_png = audio_rgba_to_png(&right_spec_img);
+    let left_spec_render = rgba_vec_to_render_image_direct(
+        left_spec_img.width,
+        left_spec_img.height,
+        left_spec_img.rgba,
+    );
+    let right_spec_render = rgba_vec_to_render_image_direct(
+        right_spec_img.width,
+        right_spec_img.height,
+        right_spec_img.rgba,
+    );
+    let waveform_cache = build_waveform_cache(&report);
     LoadedAudioPayload {
         report,
-        diff_heatmap_png,
-        left_spec_png,
-        right_spec_png,
+        waveform_cache,
+        diff_heatmap_render,
+        left_spec_render,
+        right_spec_render,
         is_demo,
         demo_swapped,
     }
-}
-
-fn audio_rgba_to_png(img: &AudioRgbaImage) -> Option<Vec<u8>> {
-    RgbaImageBuffer {
-        width: img.width,
-        height: img.height,
-        rgba: img.rgba.clone(),
-    }
-    .to_png_bytes()
-    .ok()
-}
-
-fn png_to_render_image(png_bytes: Vec<u8>, cx: &App) -> Option<Arc<RenderImage>> {
-    let gpui_img = Image::from_bytes(ImageFormat::Png, png_bytes);
-    gpui_img.to_image_data(cx.svg_renderer()).ok()
 }
 
 fn render_kpi_card(
@@ -2263,19 +2300,47 @@ fn parse_local_audio_path(raw: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_rgba_to_png, encode_payload, short_hash};
+    use gpui_kit::{DevicePixels, Size};
     use lc_media::{build_demo_wav_pair, compare_audio_bytes};
 
+    use super::{encode_payload, short_hash};
+
     #[test]
-    fn demo_audio_payload_encodes_all_three_spectrogram_pngs() {
+    fn demo_audio_payload_builds_direct_spectrogram_render_images_and_waveform_cache() {
         let (left_wav, right_wav) = build_demo_wav_pair();
         let report =
             compare_audio_bytes("left.wav", &left_wav, "right.wav", &right_wav).unwrap();
+        let expected_w = report.diff_heatmap.width as i32;
+        let expected_h = report.diff_heatmap.height as i32;
         let payload = encode_payload(report, true, false);
-        assert!(payload.diff_heatmap_png.as_ref().is_some_and(|b| b.starts_with(b"\x89PNG")));
-        assert!(payload.left_spec_png.as_ref().is_some_and(|b| b.starts_with(b"\x89PNG")));
-        assert!(payload.right_spec_png.as_ref().is_some_and(|b| b.starts_with(b"\x89PNG")));
-        assert!(audio_rgba_to_png(&payload.report.diff_heatmap).is_some());
+
+        let diff_img = payload
+            .diff_heatmap_render
+            .as_ref()
+            .expect("direct diff heatmap RenderImage");
+        assert_eq!(diff_img.frame_count(), 1);
+        assert_eq!(
+            diff_img.size(0),
+            Size {
+                width: DevicePixels(expected_w),
+                height: DevicePixels(expected_h),
+            }
+        );
+        assert!(payload.left_spec_render.is_some());
+        assert!(payload.right_spec_render.is_some());
+
+        assert_eq!(
+            payload.waveform_cache.left_bins.len(),
+            payload.report.left_waveform.bins.len()
+        );
+        assert_eq!(
+            payload.waveform_cache.right_bins.len(),
+            payload.report.right_waveform.bins.len()
+        );
+        assert_eq!(
+            payload.waveform_cache.diff_bands.len(),
+            payload.report.diff_segments.len()
+        );
         assert_eq!(short_hash("0123456789abcdef9999"), "0123456789abcdef…");
         assert_eq!(short_hash("短"), "短");
     }

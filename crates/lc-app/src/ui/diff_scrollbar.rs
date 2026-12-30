@@ -14,6 +14,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::*;
 use lc_core::DiffKind;
@@ -568,6 +569,9 @@ fn paint_wide_viewport_thumb(
 
 /// Render a `20px` Beyond Compare–style wide diff-overview scrollbar attached to a
 /// [`UniformListScrollHandle`].
+///
+/// Accepts either a cached [`Arc<[DiffTrackSegment]>`] (zero per-frame vector cloning) or an
+/// owned [`Vec<DiffTrackSegment>`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_diff_scrollbar<V: 'static>(
     id: impl Into<ElementId>,
@@ -575,7 +579,7 @@ pub fn render_diff_scrollbar<V: 'static>(
     state: &DiffScrollbarState,
     total_items: usize,
     row_height_px: f32,
-    segments: Vec<DiffTrackSegment>,
+    segments: impl Into<Arc<[DiffTrackSegment]>>,
     cursor_ratio: Option<f32>,
     colors: &DiffThemeColors,
     cx: &mut Context<V>,
@@ -596,6 +600,9 @@ pub fn render_diff_scrollbar<V: 'static>(
 
 /// Render a `20px` wide diff-overview scrollbar attached to a [`UniformListScrollHandle`] with
 /// an optional callback invoked when the user clicks on the track outside the viewport thumb.
+///
+/// Accepts either a cached [`Arc<[DiffTrackSegment]>`] (zero per-frame vector cloning) or an
+/// owned [`Vec<DiffTrackSegment>`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_diff_scrollbar_with_click<V, F>(
     id: impl Into<ElementId>,
@@ -603,7 +610,7 @@ pub fn render_diff_scrollbar_with_click<V, F>(
     state: &DiffScrollbarState,
     total_items: usize,
     row_height_px: f32,
-    segments: Vec<DiffTrackSegment>,
+    segments: impl Into<Arc<[DiffTrackSegment]>>,
     cursor_ratio: Option<f32>,
     colors: &DiffThemeColors,
     on_click_ratio: Option<F>,
@@ -613,6 +620,7 @@ where
     V: 'static,
     F: Fn(&mut V, f32, &mut Window, &mut Context<V>) + 'static,
 {
+    let segments: Arc<[DiffTrackSegment]> = segments.into();
     let c = *colors;
     let view_id = cx.entity_id();
 
@@ -783,16 +791,20 @@ where
 
 /// Render a `20px` wide diff-overview scrollbar attached to a standard [`ScrollHandle`]
 /// (e.g. `MergeView`'s synchronized 3-pane diff container).
+///
+/// Accepts either a cached [`Arc<[DiffTrackSegment]>`] (zero per-frame vector cloning) or an
+/// owned [`Vec<DiffTrackSegment>`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_scroll_handle_diff_bar<V: 'static>(
     id: impl Into<ElementId>,
     scroll_handle: &ScrollHandle,
     state: &DiffScrollbarState,
-    segments: Vec<DiffTrackSegment>,
+    segments: impl Into<Arc<[DiffTrackSegment]>>,
     cursor_ratio: Option<f32>,
     colors: &DiffThemeColors,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    let segments: Arc<[DiffTrackSegment]> = segments.into();
     let c = *colors;
     let view_id = cx.entity_id();
 
@@ -1168,5 +1180,18 @@ mod tests {
         assert_eq!(segs[0].kind, DiffTrackKind::Modified);
         assert_eq!(segs[1].kind, DiffTrackKind::Removed);
         assert_eq!(segs[2].kind, DiffTrackKind::Added);
+    }
+
+    #[test]
+    fn segments_convert_seamlessly_into_arc_slice() {
+        use std::sync::Arc;
+
+        use super::DiffTrackSegment;
+
+        let vec_segs = vec![DiffTrackSegment::new(0.1, 0.2, DiffTrackKind::Added, false)];
+        let from_vec: Arc<[DiffTrackSegment]> = vec_segs.into();
+        let cloned_arc: Arc<[DiffTrackSegment]> = Arc::clone(&from_vec).into();
+        assert!(Arc::ptr_eq(&from_vec, &cloned_arc));
+        assert_eq!(cloned_arc.len(), 1);
     }
 }

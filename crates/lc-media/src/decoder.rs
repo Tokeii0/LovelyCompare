@@ -6,7 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{Cursor, ErrorKind};
+use std::fs::File;
+use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -167,16 +168,59 @@ pub struct DecodedAudio {
     pub samples: Vec<f32>,
 }
 
+/// Internal metadata and pre-scanned stream properties shared across file/byte decoding paths.
+struct DecodedSourceInfo {
+    file_name: String,
+    file_size: u64,
+    format: AudioFormat,
+    sha256: String,
+    blake3: String,
+    riff_fallback_tags: Option<AudioTags>,
+}
+
 /// Read and decode an audio file from disk into normalized mono-mix PCM samples and metadata.
+///
+/// Streams directly from [`std::fs::File`] into Symphonia's [`MediaSourceStream`] with zero
+/// full-file `Vec<u8>` allocation and computes SHA-256 + BLAKE3 digests in a single chunked
+/// streaming pass.
 pub fn decode_audio_file(path: impl AsRef<Path>) -> MediaResult<DecodedAudio> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path)?;
-    let name = path
+    let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_string)
         .unwrap_or_else(|| path.display().to_string());
-    decode_audio_bytes(name, &bytes)
+
+    let mut file = File::open(path)?;
+    let (file_size, sha256, blake3, header, header_len) = stream_hash_and_sniff(&mut file)?;
+    if file_size == 0 {
+        return Err(MediaError::InvalidAudio(format!(
+            "audio stream '{file_name}' is empty"
+        )));
+    }
+
+    let format = AudioFormat::detect(Some(&file_name), &header[..header_len]);
+    let riff_fallback_tags = if format == AudioFormat::Wav {
+        let mut fallback = AudioTags::default();
+        merge_riff_info_tags_from_reader(&mut file, file_size, &mut fallback);
+        Some(fallback)
+    } else {
+        None
+    };
+
+    file.seek(SeekFrom::Start(0))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    decode_media_source_stream(
+        mss,
+        DecodedSourceInfo {
+            file_name,
+            file_size,
+            format,
+            sha256,
+            blake3,
+            riff_fallback_tags,
+        },
+    )
 }
 
 /// Decode an in-memory audio byte buffer into normalized mono-mix PCM samples and metadata.
@@ -187,10 +231,56 @@ pub fn decode_audio_bytes(file_name: impl Into<String>, bytes: &[u8]) -> MediaRe
             "audio stream '{file_name}' is empty"
         )));
     }
+    decode_audio_vec(file_name, bytes.to_vec())
+}
 
-    let sha256 = sha256_hex(bytes);
-    let blake3 = blake3::hash(bytes).to_hex().to_string();
-    let format = AudioFormat::detect(Some(&file_name), bytes);
+/// Decode an owned in-memory audio byte buffer without making an extra copy of the buffer.
+pub fn decode_audio_vec(file_name: impl Into<String>, bytes: Vec<u8>) -> MediaResult<DecodedAudio> {
+    let file_name = file_name.into();
+    if bytes.is_empty() {
+        return Err(MediaError::InvalidAudio(format!(
+            "audio stream '{file_name}' is empty"
+        )));
+    }
+
+    let file_size = bytes.len() as u64;
+    let (sha256, blake3) = hash_bytes_pair(&bytes);
+    let format = AudioFormat::detect(Some(&file_name), &bytes);
+    let riff_fallback_tags = if format == AudioFormat::Wav {
+        let mut fallback = AudioTags::default();
+        merge_riff_info_tags(&bytes, &mut fallback);
+        Some(fallback)
+    } else {
+        None
+    };
+
+    let cursor = Cursor::new(bytes);
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    decode_media_source_stream(
+        mss,
+        DecodedSourceInfo {
+            file_name,
+            file_size,
+            format,
+            sha256,
+            blake3,
+            riff_fallback_tags,
+        },
+    )
+}
+
+fn decode_media_source_stream(
+    mss: MediaSourceStream,
+    source: DecodedSourceInfo,
+) -> MediaResult<DecodedAudio> {
+    let DecodedSourceInfo {
+        file_name,
+        file_size,
+        format,
+        sha256,
+        blake3,
+        riff_fallback_tags,
+    } = source;
 
     let mut hint = Hint::new();
     if let Some(ext) = Path::new(&file_name).extension().and_then(|e| e.to_str()) {
@@ -213,8 +303,6 @@ pub fn decode_audio_bytes(file_name: impl Into<String>, bytes: &[u8]) -> MediaRe
         }
     }
 
-    let cursor = Cursor::new(bytes.to_vec());
-    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut probed = symphonia::default::get_probe()
         .format(
             &hint,
@@ -232,7 +320,7 @@ pub fn decode_audio_bytes(file_name: impl Into<String>, bytes: &[u8]) -> MediaRe
     }
     {
         let mut fmt_meta = probed.format.metadata();
-        drain_metadata(&mut fmt_meta, &mut tags);
+        drain_metadata_pending(&mut fmt_meta, &mut tags);
     }
 
     let track = probed
@@ -290,10 +378,10 @@ pub fn decode_audio_bytes(file_name: impl Into<String>, bytes: &[u8]) -> MediaRe
             continue;
         }
 
-        // Capture any mid-stream / chained metadata updates (e.g. Ogg comments or late ID3v1).
+        // Only pop superseded revisions mid-stream (O(1) when unchanged); `current()` is read once at EOF.
         {
             let mut fmt_meta = probed.format.metadata();
-            drain_metadata(&mut fmt_meta, &mut tags);
+            drain_metadata_pending(&mut fmt_meta, &mut tags);
         }
 
         match decoder.decode(&packet) {
@@ -343,13 +431,13 @@ pub fn decode_audio_bytes(file_name: impl Into<String>, bytes: &[u8]) -> MediaRe
         }
     }
 
-    // Drain any trailing metadata (e.g., RIFF LIST/INFO at end of WAV or ID3v1 at EOF).
+    // Drain any remaining revisions plus the final active (`current`) revision once at EOF.
     {
         let mut fmt_meta = probed.format.metadata();
         drain_metadata(&mut fmt_meta, &mut tags);
     }
-    if format == AudioFormat::Wav {
-        merge_riff_info_tags(bytes, &mut tags);
+    if let Some(fallback) = riff_fallback_tags {
+        merge_missing_tags(&mut tags, fallback);
     }
 
     if sample_rate == 0 {
@@ -364,14 +452,14 @@ pub fn decode_audio_bytes(file_name: impl Into<String>, bytes: &[u8]) -> MediaRe
     let total_frames = mono_samples.len() as u64;
     let duration_secs = total_frames as f64 / sample_rate as f64;
     let bitrate_kbps = if duration_secs > 1e-6 {
-        Some(((bytes.len() as f64 * 8.0) / (duration_secs * 1000.0)).round() as u32)
+        Some(((file_size as f64 * 8.0) / (duration_secs * 1000.0)).round() as u32)
     } else {
         None
     };
 
     let metadata = AudioMetadata {
         file_name,
-        file_size: bytes.len() as u64,
+        file_size,
         format,
         codec: codec_name,
         sample_rate,
@@ -391,6 +479,51 @@ pub fn decode_audio_bytes(file_name: impl Into<String>, bytes: &[u8]) -> MediaRe
     })
 }
 
+fn stream_hash_and_sniff<R: Read>(
+    reader: &mut R,
+) -> std::io::Result<(u64, String, String, [u8; 12], usize)> {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let mut sha_hasher = sha2::Sha256::new();
+    let mut b3_hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut total_bytes = 0u64;
+    let mut header = [0u8; 12];
+    let mut header_len = 0usize;
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let chunk = &buf[..n];
+        if header_len < header.len() {
+            let take = (header.len() - header_len).min(n);
+            header[header_len..header_len + take].copy_from_slice(&chunk[..take]);
+            header_len += take;
+        }
+        sha_hasher.update(chunk);
+        b3_hasher.update(chunk);
+        total_bytes += n as u64;
+    }
+
+    let sha256 = digest_to_hex(sha_hasher.finalize().as_slice());
+    let blake3 = b3_hasher.finalize().to_hex().to_string();
+    Ok((total_bytes, sha256, blake3, header, header_len))
+}
+
+fn hash_bytes_pair(bytes: &[u8]) -> (String, String) {
+    if bytes.len() >= 256 * 1024 {
+        rayon::join(
+            || sha256_hex(bytes),
+            || blake3::hash(bytes).to_hex().to_string(),
+        )
+    } else {
+        (sha256_hex(bytes), blake3::hash(bytes).to_hex().to_string())
+    }
+}
+
 fn sanitize_sample(sample: f32) -> f32 {
     if sample.is_finite() {
         sample.clamp(-1.0, 1.0)
@@ -401,8 +534,12 @@ fn sanitize_sample(sample: f32) -> f32 {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = sha2::Sha256::digest(bytes);
+    digest_to_hex(digest.as_slice())
+}
+
+fn digest_to_hex(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
+    for &b in digest {
         let _ = write!(out, "{b:02x}");
     }
     out
@@ -430,13 +567,27 @@ fn codec_display_name(codec: CodecType) -> String {
     }
 }
 
-fn drain_metadata(meta: &mut symphonia::core::meta::Metadata<'_>, tags: &mut AudioTags) {
+/// Drain only superseded metadata revisions (`meta.pop()`), leaving `meta.current()` untouched.
+///
+/// Safe and O(1) to call inside the per-packet decode loop: `meta.pop()` returns `None` immediately
+/// whenever no newer revision has arrived, preventing per-packet re-parsing of active tags.
+fn drain_metadata_pending(meta: &mut symphonia::core::meta::Metadata<'_>, tags: &mut AudioTags) -> usize {
+    let mut applied = 0usize;
     while let Some(rev) = meta.pop() {
         apply_metadata_revision(&rev, tags);
+        applied += 1;
     }
+    applied
+}
+
+/// Drain all superseded metadata revisions plus the active (`current`) revision once.
+fn drain_metadata(meta: &mut symphonia::core::meta::Metadata<'_>, tags: &mut AudioTags) -> usize {
+    let mut applied = drain_metadata_pending(meta, tags);
     if let Some(rev) = meta.current() {
         apply_metadata_revision(rev, tags);
+        applied += 1;
     }
+    applied
 }
 
 fn apply_metadata_revision(rev: &MetadataRevision, tags: &mut AudioTags) {
@@ -485,6 +636,30 @@ fn assign_raw_tag_key(raw_key: &str, value: String, tags: &mut AudioTags) {
     }
 }
 
+fn merge_missing_tags(target: &mut AudioTags, fallback: AudioTags) {
+    if target.title.is_none() {
+        target.title = fallback.title;
+    }
+    if target.artist.is_none() {
+        target.artist = fallback.artist;
+    }
+    if target.album.is_none() {
+        target.album = fallback.album;
+    }
+    if target.date.is_none() {
+        target.date = fallback.date;
+    }
+    if target.encoder.is_none() {
+        target.encoder = fallback.encoder;
+    }
+    if target.comment.is_none() {
+        target.comment = fallback.comment;
+    }
+    for (k, v) in fallback.extra {
+        target.extra.entry(k).or_insert(v);
+    }
+}
+
 /// Lightweight RIFF `LIST/INFO` chunk reader ensuring WAV metadata tags are always preserved
 /// regardless of whether the `LIST` chunk appears before or after the `data` chunk.
 fn merge_riff_info_tags(bytes: &[u8], tags: &mut AudioTags) {
@@ -505,35 +680,159 @@ fn merge_riff_info_tags(bytes: &[u8], tags: &mut AudioTags) {
 
         let end = pos.saturating_add(chunk_size).min(bytes.len());
         if chunk_id == b"LIST" && end >= pos + 4 && &bytes[pos..pos + 4] == b"INFO" {
-            let mut sub = pos + 4;
-            while sub + 8 <= end {
-                let sub_id = &bytes[sub..sub + 4];
-                let sub_size = u32::from_le_bytes([
-                    bytes[sub + 4],
-                    bytes[sub + 5],
-                    bytes[sub + 6],
-                    bytes[sub + 7],
-                ]) as usize;
-                sub += 8;
-                let sub_end = sub.saturating_add(sub_size).min(end);
-                let val = String::from_utf8_lossy(&bytes[sub..sub_end])
-                    .trim_matches('\0')
-                    .trim()
-                    .to_string();
-                if !val.is_empty() {
-                    match sub_id {
-                        b"INAM" if tags.title.is_none() => tags.title = Some(val),
-                        b"IART" if tags.artist.is_none() => tags.artist = Some(val),
-                        b"IPRD" if tags.album.is_none() => tags.album = Some(val),
-                        b"ICRD" if tags.date.is_none() => tags.date = Some(val),
-                        b"ISFT" if tags.encoder.is_none() => tags.encoder = Some(val),
-                        b"ICMT" if tags.comment.is_none() => tags.comment = Some(val),
-                        _ => {}
-                    }
+            parse_riff_info_payload(&bytes[pos + 4..end], tags);
+        }
+        pos = end.saturating_add(chunk_size & 1);
+    }
+}
+
+/// Streaming RIFF `LIST/INFO` chunk reader that seeks over non-`LIST` chunks (such as `data`)
+/// in O(1) without loading audio payload into memory.
+fn merge_riff_info_tags_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    file_size: u64,
+    tags: &mut AudioTags,
+) {
+    const MAX_INFO_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+    if file_size < 12 || reader.seek(SeekFrom::Start(0)).is_err() {
+        return;
+    }
+    let mut riff_hdr = [0u8; 12];
+    if reader.read_exact(&mut riff_hdr).is_err() {
+        return;
+    }
+    if &riff_hdr[0..4] != b"RIFF" || &riff_hdr[8..12] != b"WAVE" {
+        return;
+    }
+
+    let mut pos = 12u64;
+    let mut chunk_hdr = [0u8; 8];
+    while pos.saturating_add(8) <= file_size {
+        if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut chunk_hdr).is_err()
+        {
+            break;
+        }
+        let chunk_id = &chunk_hdr[0..4];
+        let chunk_size = u32::from_le_bytes([
+            chunk_hdr[4],
+            chunk_hdr[5],
+            chunk_hdr[6],
+            chunk_hdr[7],
+        ]) as u64;
+        pos += 8;
+
+        let end = pos.saturating_add(chunk_size).min(file_size);
+        let avail = end - pos;
+
+        if chunk_id == b"LIST" && avail >= 4 {
+            let mut list_type = [0u8; 4];
+            if reader.read_exact(&mut list_type).is_ok() && &list_type == b"INFO" {
+                let info_len = ((avail - 4) as usize).min(MAX_INFO_CHUNK_BYTES);
+                let mut info_buf = vec![0u8; info_len];
+                if reader.read_exact(&mut info_buf).is_ok() {
+                    parse_riff_info_payload(&info_buf, tags);
                 }
-                sub = sub_end + (sub_size & 1);
             }
         }
-        pos = end + (chunk_size & 1);
+
+        if end == file_size {
+            break;
+        }
+        pos = end.saturating_add(chunk_size & 1);
+    }
+}
+
+fn parse_riff_info_payload(payload: &[u8], tags: &mut AudioTags) {
+    let mut sub = 0usize;
+    while sub + 8 <= payload.len() {
+        let sub_id = &payload[sub..sub + 4];
+        let sub_size = u32::from_le_bytes([
+            payload[sub + 4],
+            payload[sub + 5],
+            payload[sub + 6],
+            payload[sub + 7],
+        ]) as usize;
+        sub += 8;
+        let sub_end = sub.saturating_add(sub_size).min(payload.len());
+        let val = String::from_utf8_lossy(&payload[sub..sub_end])
+            .trim_matches('\0')
+            .trim()
+            .to_string();
+        if !val.is_empty() {
+            match sub_id {
+                b"INAM" if tags.title.is_none() => tags.title = Some(val),
+                b"IART" if tags.artist.is_none() => tags.artist = Some(val),
+                b"IPRD" if tags.album.is_none() => tags.album = Some(val),
+                b"ICRD" if tags.date.is_none() => tags.date = Some(val),
+                b"ISFT" if tags.encoder.is_none() => tags.encoder = Some(val),
+                b"ICMT" if tags.comment.is_none() => tags.comment = Some(val),
+                _ => {}
+            }
+        }
+        sub = sub_end.saturating_add(sub_size & 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia::core::meta::{MetadataBuilder, MetadataLog, Tag, Value};
+
+    #[test]
+    fn drain_metadata_pending_avoids_per_packet_reparsing_and_preserves_all_revisions() {
+        let mut log = MetadataLog::default();
+
+        // Initial container header revision
+        let mut b0 = MetadataBuilder::new();
+        b0.add_tag(Tag::new(
+            Some(StandardTagKey::TrackTitle),
+            "TITLE",
+            Value::String("Initial Title".to_string()),
+        ));
+        b0.add_tag(Tag::new(
+            Some(StandardTagKey::Artist),
+            "ARTIST",
+            Value::String("Original Artist".to_string()),
+        ));
+        log.push(b0.metadata());
+
+        let mut tags = AudioTags::default();
+        let mut applied_revisions = 0usize;
+
+        // Simulate 5,000 decoded audio packets: drain_metadata_pending must do 0 revision parses
+        // until a chained mid-stream revision arrives.
+        for packet_idx in 0..5_000 {
+            if packet_idx == 2_500 {
+                let mut b1 = MetadataBuilder::new();
+                b1.add_tag(Tag::new(
+                    Some(StandardTagKey::TrackTitle),
+                    "TITLE",
+                    Value::String("Chained Title".to_string()),
+                ));
+                b1.add_tag(Tag::new(
+                    Some(StandardTagKey::Comment),
+                    "COMMENT",
+                    Value::String("Mid-stream update".to_string()),
+                ));
+                log.push(b1.metadata());
+            }
+            let mut meta = log.metadata();
+            applied_revisions += drain_metadata_pending(&mut meta, &mut tags);
+        }
+
+        // Only the 1 superseded initial revision was popped mid-stream (not 5,000 parses!).
+        assert_eq!(applied_revisions, 1);
+        assert_eq!(tags.title.as_deref(), Some("Initial Title"));
+        assert_eq!(tags.artist.as_deref(), Some("Original Artist"));
+        assert_eq!(tags.comment.as_deref(), None);
+
+        // Final EOF drain parses the active latest revision once.
+        let mut meta = log.metadata();
+        applied_revisions += drain_metadata(&mut meta, &mut tags);
+        assert_eq!(applied_revisions, 2);
+        assert_eq!(tags.title.as_deref(), Some("Chained Title"));
+        assert_eq!(tags.artist.as_deref(), Some("Original Artist"));
+        assert_eq!(tags.comment.as_deref(), Some("Mid-stream update"));
     }
 }

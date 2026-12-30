@@ -43,19 +43,22 @@ pub use parquet_cmp::{
     DEFAULT_PARQUET_MAX_ROWS, ParquetColumnChangeKind, ParquetColumnSchema,
     ParquetColumnSchemaDiff, ParquetCompareResult, ParquetFileSummary, ParquetLoadOptions,
     ParquetLoadResult, ParquetSchemaDiff, compare_parquet_files, compare_parquet_schemas_bytes,
-    compare_parquet_schemas_files, diff_parquet_schemas, inspect_parquet_bytes,
-    inspect_parquet_file, is_parquet_extension, is_parquet_magic, load_parquet_bytes,
-    load_parquet_bytes_with_options, load_parquet_file, load_parquet_file_with_options,
+    compare_parquet_schemas_files, compare_parquet_schemas_only, diff_parquet_schemas,
+    inspect_parquet_bytes, inspect_parquet_file, is_parquet_extension, is_parquet_magic,
+    load_parquet_bytes, load_parquet_bytes_with_options, load_parquet_file,
+    load_parquet_file_with_options,
 };
 pub use sql_dump::{
-    SqlColumnDef, SqlDumpParseResult, SqlTableSchema, is_sql_extension, load_sql_dump_bytes,
-    load_sql_dump_file, load_sql_dump_str, parse_sql_dump,
+    DEFAULT_SQL_MAX_ROWS, SqlColumnDef, SqlDumpParseResult, SqlLoadOptions, SqlTableSchema,
+    is_sql_extension, load_sql_dump_bytes, load_sql_dump_bytes_with_options, load_sql_dump_file,
+    load_sql_dump_file_with_options, load_sql_dump_str, load_sql_dump_str_with_options,
+    parse_sql_dump, parse_sql_dump_with_options,
 };
 pub use structured::{
     FlatStructuredRow, StructuredDiffNode, StructuredDiffOptions, StructuredDiffResult,
     StructuredDiffStats, StructuredFormat, StructuredNodeStatus, StructuredValue,
     StructuredValueType, compare_structured_files, compare_structured_str,
-    compare_structured_values, format_pretty, parse_structured,
+    compare_structured_values, compare_structured_values_owned, format_pretty, parse_structured,
 };
 pub use table::{
     AlignedTableCell, AlignedTableRow, CellDiffStatus, RowAlignmentMode, RowDiffStatus,

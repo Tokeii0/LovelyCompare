@@ -300,42 +300,93 @@ impl RuleEngine {
                 span_cursor += 1;
             }
 
-            let masked = if span_cursor < unimportant_spans.len()
+            let masked: Cow<'a, str> = if span_cursor < unimportant_spans.len()
                 && unimportant_spans[span_cursor].start < line_end
             {
-                strip_ranges_on_line(line.content, line_start, &unimportant_spans[span_cursor..])
+                Cow::Owned(strip_ranges_on_line(
+                    line.content,
+                    line_start,
+                    &unimportant_spans[span_cursor..],
+                ))
             } else {
-                line.content.to_string()
+                Cow::Borrowed(line.content)
             };
 
             let is_blank = masked.trim().is_empty();
-            let mut key = self.normalize_line_str(&masked);
+            let eol_suffix = if self.ignores_eol() { "" } else { line.eol };
+            let key = self.normalize_line_cow(masked, eol_suffix);
 
-            if !self.ignores_eol() {
-                key.push_str(line.eol);
-            }
-
-            keys.push(Cow::Owned(key));
+            keys.push(key);
             blanks.push(is_blank);
         }
 
         (keys, blanks)
     }
 
+    fn normalize_line_cow<'a>(&self, input: Cow<'a, str>, eol_suffix: &str) -> Cow<'a, str> {
+        let needs_ws = self.rules.ignore_whitespace;
+        let needs_trim = !needs_ws && self.rules.ignore_leading_trailing_whitespace;
+        let needs_case = self.rules.ignore_case;
+
+        if !needs_ws && !needs_trim && !needs_case && eol_suffix.is_empty() {
+            return input;
+        }
+        if !needs_ws && needs_trim && !needs_case && eol_suffix.is_empty() {
+            return match input {
+                Cow::Borrowed(s) => Cow::Borrowed(s.trim()),
+                Cow::Owned(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.len() == s.len() {
+                        Cow::Owned(s)
+                    } else {
+                        Cow::Owned(trimmed.to_string())
+                    }
+                }
+            };
+        }
+
+        let src = if needs_trim { input.trim() } else { input.as_ref() };
+        let mut out = String::with_capacity(src.len() + eol_suffix.len());
+        if needs_ws {
+            if needs_case {
+                for ch in src.chars() {
+                    if !ch.is_whitespace() {
+                        if ch.is_ascii() {
+                            out.push(ch.to_ascii_lowercase());
+                        } else {
+                            out.extend(ch.to_lowercase());
+                        }
+                    }
+                }
+            } else {
+                for ch in src.chars() {
+                    if !ch.is_whitespace() {
+                        out.push(ch);
+                    }
+                }
+            }
+        } else if needs_case {
+            if src.is_ascii() {
+                for b in src.bytes() {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            } else {
+                for ch in src.chars() {
+                    out.extend(ch.to_lowercase());
+                }
+            }
+        } else {
+            out.push_str(src);
+        }
+        if !eol_suffix.is_empty() {
+            out.push_str(eol_suffix);
+        }
+        Cow::Owned(out)
+    }
+
     /// Normalize a single line string according to whitespace and case rules.
     pub fn normalize_line_str(&self, input: &str) -> String {
-        let mut s = if self.rules.ignore_whitespace {
-            input.chars().filter(|c| !c.is_whitespace()).collect()
-        } else if self.rules.ignore_leading_trailing_whitespace {
-            input.trim().to_string()
-        } else {
-            input.to_string()
-        };
-
-        if self.rules.ignore_case {
-            s = s.to_lowercase();
-        }
-        s
+        self.normalize_line_cow(Cow::Borrowed(input), "").into_owned()
     }
 
     /// Classify a single aligned row pair into `Equal`, `Unimportant`, or `Important`.

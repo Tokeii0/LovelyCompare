@@ -48,16 +48,19 @@ pub type MediaResult<T> = Result<T, MediaError>;
 // Ergonomic crate-root re-exports for CLI & GUI (`AudioView`) consumers.
 pub use analysis::{
     AudioDiffKind, AudioDiffSegment, AudioFingerprint, AudioLoudnessStats, AudioRgbaImage,
-    DEFAULT_SPECTROGRAM_HEIGHT, DEFAULT_SPECTROGRAM_WIDTH, DEFAULT_WAVEFORM_BINS,
-    HeatmapRenderOutput, SpectrogramData, WaveformTrack, build_waveform_track,
-    compute_audio_fingerprint, compute_loudness_stats, compute_spectral_cosine_similarity,
-    compute_stft_spectrogram, compute_waveform_correlation, detect_diff_segments,
+    DEFAULT_SPECTROGRAM_HEIGHT, DEFAULT_SPECTROGRAM_WIDTH, DEFAULT_WAVEFORM_BINS, DiffFrameRms,
+    FusedPcmAnalysis, HeatmapRenderOutput, SpectrogramData, StftWithLinear, WaveformTrack,
+    analyze_pcm_pair_fused, build_waveform_track, compute_audio_fingerprint,
+    compute_loudness_stats, compute_spectral_cosine_similarity,
+    compute_spectral_cosine_similarity_linear, compute_stft_spectrogram,
+    compute_stft_spectrogram_with_linear, compute_waveform_correlation, detect_diff_segments,
+    detect_diff_segments_from_frame_rms, detect_diff_segments_with_global_rms,
     fingerprint_similarity, render_spectrogram_diff_heatmap, render_spectrogram_rgba,
     resample_linear,
 };
 pub use decoder::{
     AudioFormat, AudioMetadata, AudioTags, DecodedAudio, decode_audio_bytes, decode_audio_file,
-    is_audio_extension,
+    decode_audio_vec, is_audio_extension,
 };
 pub use demo::{
     build_demo_wav_pair, encode_pcm16_flac, encode_pcm16_ogg_flac, encode_pcm16_wav,

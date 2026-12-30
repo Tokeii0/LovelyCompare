@@ -51,6 +51,7 @@ pub struct GitPanelView {
     pick_target: RefPickTarget,
     category: GitRefCategory,
     is_loading: bool,
+    has_loaded_once: bool,
     load_error: Option<String>,
     load_generation: u64,
 
@@ -82,7 +83,7 @@ impl GitPanelView {
         })
         .detach();
 
-        let mut view = Self {
+        Self {
             rt,
             repo_summary: None,
             repo_input,
@@ -91,16 +92,22 @@ impl GitPanelView {
             pick_target: RefPickTarget::Right,
             category: GitRefCategory::Branches,
             is_loading: false,
+            has_loaded_once: false,
             load_error: None,
             load_generation: 0,
             range_review: None,
             range_loading: false,
             range_error: None,
             range_generation: 0,
-        };
+        }
+    }
 
-        view.refresh_repo(cx);
-        view
+    /// Lazily trigger the initial `GitFs::discover_repo` + `summarize_repo` scan the first time
+    /// the Git panel becomes visible, keeping frame-1 startup I/O at zero when hidden.
+    pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.has_loaded_once && !self.is_loading {
+            self.refresh_repo(cx);
+        }
     }
 
     pub fn sync_runtime(&mut self, rt: ViewRuntimeContext, cx: &mut Context<Self>) {
@@ -109,6 +116,7 @@ impl GitPanelView {
     }
 
     fn refresh_repo(&mut self, cx: &mut Context<Self>) {
+        self.has_loaded_once = true;
         let raw_path = self.repo_input.read(cx).value().trim().to_string();
         let search_path = if raw_path.is_empty() {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))

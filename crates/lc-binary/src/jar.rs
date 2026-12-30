@@ -5,15 +5,16 @@
 //! bytecode versions, inventories embedded libraries (`WEB-INF/lib/*.jar`, `BOOT-INF/lib/*.jar`,
 //! `lib/*.jar`), and computes structural diffs across classes, manifest attributes, and libraries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
 use lc_core::DiffKind;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use crate::analyzer::{ArchiveEntryInfo, blake3_hex};
-use crate::strings::{StringsConfig, StringsSummary};
+use crate::strings::{StringsAccumulator, StringsConfig, StringsSummary};
 use crate::{BinaryError, BinaryResult};
 
 /// Defensive decompression limit for buffered in-memory archive entries (128 MiB).
@@ -234,28 +235,160 @@ pub fn jvm_major_to_java_version(major: u16) -> String {
     }
 }
 
-/// Analyze a `.jar` or `.war` ZIP archive from raw bytes.
-pub(crate) fn analyze_jar_zip(
+struct JarEntryTask {
+    idx: usize,
+    name: String,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    crc32: u32,
+    category: &'static str,
+    is_manifest: bool,
+    is_class: bool,
+    is_embedded_jar: bool,
+    string_scan_len: usize,
+}
+
+struct JarEntryResult {
+    name: String,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    crc32: u32,
+    category: &'static str,
+    digest: String,
+    is_manifest: bool,
+    is_class: bool,
+    is_embedded_jar: bool,
+    manifest_bytes: Option<Vec<u8>>,
+    class_version: Option<(u16, u16)>,
+    string_scan_bytes: Option<Vec<u8>>,
+    warning: Option<String>,
+}
+
+fn process_jar_entry(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    task: &JarEntryTask,
+) -> BinaryResult<JarEntryResult> {
+    let mut entry = archive.by_index(task.idx).map_err(|e| {
+        BinaryError::Archive(format!("failed to read JAR entry #{}: {e}", task.idx))
+    })?;
+
+    let mut manifest_bytes = None;
+    let mut class_version = None;
+    let mut string_scan_bytes = None;
+    let mut warning = None;
+
+    let needs_buffer = task.is_manifest || task.string_scan_len > 0;
+    let digest = if needs_buffer {
+        if task.uncompressed_size <= MAX_ENTRY_DECOMPRESSED_BYTES {
+            let mut buf = Vec::with_capacity(task.uncompressed_size.min(4 * 1024 * 1024) as usize);
+            match entry
+                .by_ref()
+                .take(MAX_ENTRY_DECOMPRESSED_BYTES)
+                .read_to_end(&mut buf)
+            {
+                Ok(_) => {
+                    let d = blake3_hex(&buf);
+                    if task.is_class {
+                        class_version = parse_classfile_version(&buf);
+                    }
+                    if task.is_manifest {
+                        if task.string_scan_len > 0 {
+                            let sl = buf.len().min(task.string_scan_len);
+                            string_scan_bytes = Some(buf[..sl].to_vec());
+                        }
+                        manifest_bytes = Some(buf);
+                    } else if task.string_scan_len > 0 {
+                        let sl = buf.len().min(task.string_scan_len);
+                        buf.truncate(sl);
+                        string_scan_bytes = Some(buf);
+                    }
+                    d
+                }
+                Err(err) => {
+                    warning = Some(format!(
+                        "failed to decompress JAR entry `{}`: {err}",
+                        task.name
+                    ));
+                    format!("crc32:{:08x}", task.crc32)
+                }
+            }
+        } else {
+            warning = Some(format!(
+                "skipped oversized JAR entry `{}` ({} bytes > limit)",
+                task.name, task.uncompressed_size
+            ));
+            format!("crc32:{:08x}", task.crc32)
+        }
+    } else if task.uncompressed_size <= MAX_STREAM_HASH_BYTES {
+        // Stream-hash embedded JARs (`BOOT-INF/lib/*.jar`, `WEB-INF/lib/*.jar`), `.class` files
+        // beyond string-scan cap (capturing only the 8-byte header), and binary resources in 64 KiB chunks.
+        match stream_blake3_and_head8(&mut entry, MAX_STREAM_HASH_BYTES) {
+            Ok((d, head8, head_len)) => {
+                if task.is_class {
+                    class_version = parse_classfile_version(&head8[..head_len]);
+                }
+                d
+            }
+            Err(err) => {
+                warning = Some(format!(
+                    "failed to decompress JAR entry `{}`: {err}",
+                    task.name
+                ));
+                format!("crc32:{:08x}", task.crc32)
+            }
+        }
+    } else {
+        warning = Some(format!(
+            "skipped oversized JAR entry `{}` ({} bytes > limit)",
+            task.name, task.uncompressed_size
+        ));
+        format!("crc32:{:08x}", task.crc32)
+    };
+
+    Ok(JarEntryResult {
+        name: task.name.clone(),
+        compressed_size: task.compressed_size,
+        uncompressed_size: task.uncompressed_size,
+        crc32: task.crc32,
+        category: task.category,
+        digest,
+        is_manifest: task.is_manifest,
+        is_class: task.is_class,
+        is_embedded_jar: task.is_embedded_jar,
+        manifest_bytes,
+        class_version,
+        string_scan_bytes,
+        warning,
+    })
+}
+
+/// Analyze a `.jar` or `.war` ZIP archive from raw bytes, optionally reusing an already-opened
+/// [`ZipArchive`] from format detection.
+pub(crate) fn analyze_jar_zip_with_archive<'a>(
     file_name: &str,
-    bytes: &[u8],
+    bytes: &'a [u8],
+    existing_archive: Option<ZipArchive<Cursor<&'a [u8]>>>,
     strings_config: &StringsConfig,
 ) -> BinaryResult<JarParsedData> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| BinaryError::Archive(format!("failed to open JAR/WAR archive: {e}")))?;
+    let mut archive = match existing_archive {
+        Some(a) => a,
+        None => ZipArchive::new(Cursor::new(bytes))
+            .map_err(|e| BinaryError::Archive(format!("failed to open JAR/WAR archive: {e}")))?,
+    };
 
     let mut metadata = JarMetadata {
         is_war: file_name.to_ascii_lowercase().ends_with(".war"),
         ..JarMetadata::default()
     };
-    let mut entries = BTreeMap::new();
-    let mut warnings = Vec::new();
-    let mut strings = StringsSummary::default();
-    let mut scanned_string_bytes = 0usize;
-    let mut version_set = std::collections::BTreeSet::new();
 
-    for idx in 0..archive.len() {
-        let mut entry = archive
-            .by_index(idx)
+    let entry_count = archive.len();
+    let mut tasks = Vec::with_capacity(entry_count);
+    let mut budgeted_string_bytes = 0usize;
+
+    // Pass 1: fast central-directory metadata scan (zero decompression) to plan parallel tasks.
+    for idx in 0..entry_count {
+        let entry = archive
+            .by_index_raw(idx)
             .map_err(|e| BinaryError::Archive(format!("failed to read JAR entry #{idx}: {e}")))?;
         let name = decode_zip_entry_name(entry.name_raw());
         if entry.is_dir() || name.ends_with('/') {
@@ -284,131 +417,141 @@ pub(crate) fn analyze_jar_zip(
             || name.ends_with(".yml")
             || name.ends_with(".yaml")
             || name.ends_with(".json");
-        let needs_buffer =
-            is_manifest || is_class || (should_scan && scanned_string_bytes < MAX_STRING_SCAN_TOTAL);
 
-        let (content, digest) = if needs_buffer {
-            if uncompressed_size <= MAX_ENTRY_DECOMPRESSED_BYTES {
-                let mut buf = Vec::with_capacity(uncompressed_size.min(4 * 1024 * 1024) as usize);
-                match entry
-                    .by_ref()
-                    .take(MAX_ENTRY_DECOMPRESSED_BYTES)
-                    .read_to_end(&mut buf)
-                {
-                    Ok(_) => {
-                        let d = blake3_hex(&buf);
-                        (Some(buf), d)
-                    }
-                    Err(err) => {
-                        warnings.push(format!("failed to decompress JAR entry `{name}`: {err}"));
-                        (None, format!("crc32:{crc32:08x}"))
-                    }
-                }
-            } else {
-                warnings.push(format!(
-                    "skipped oversized JAR entry `{name}` ({uncompressed_size} bytes > limit)"
-                ));
-                (None, format!("crc32:{crc32:08x}"))
-            }
-        } else if uncompressed_size <= MAX_STREAM_HASH_BYTES {
-            // Stream-hash large embedded JARs (`BOOT-INF/lib/*.jar`, `WEB-INF/lib/*.jar`) and
-            // binary resources directly in 64 KiB chunks to keep peak memory O(1) on fat JARs.
-            match stream_blake3_hex(&mut entry, MAX_STREAM_HASH_BYTES) {
-                Ok(d) => (None, d),
-                Err(err) => {
-                    warnings.push(format!("failed to decompress JAR entry `{name}`: {err}"));
-                    (None, format!("crc32:{crc32:08x}"))
-                }
-            }
+        let string_scan_len = if should_scan
+            && uncompressed_size <= MAX_ENTRY_DECOMPRESSED_BYTES
+            && budgeted_string_bytes < MAX_STRING_SCAN_TOTAL
+        {
+            let remaining = MAX_STRING_SCAN_TOTAL.saturating_sub(budgeted_string_bytes);
+            let planned = (uncompressed_size as usize)
+                .min(MAX_STRING_SCAN_PER_ENTRY)
+                .min(remaining);
+            budgeted_string_bytes = budgeted_string_bytes.saturating_add(planned);
+            planned
         } else {
-            warnings.push(format!(
-                "skipped oversized JAR entry `{name}` ({uncompressed_size} bytes > limit)"
-            ));
-            (None, format!("crc32:{crc32:08x}"))
+            0
         };
 
-        // 3. Embedded JAR libraries (WEB-INF/lib/*.jar, BOOT-INF/lib/*.jar, lib/*.jar, etc.)
-        if is_embedded_jar {
-            let lib_file_name = name.rsplit('/').next().unwrap_or(&name).to_string();
+        tasks.push(JarEntryTask {
+            idx,
+            name,
+            compressed_size,
+            uncompressed_size,
+            crc32,
+            category,
+            is_manifest,
+            is_class,
+            is_embedded_jar,
+            string_scan_len,
+        });
+    }
+
+    // Pass 2: decompress & BLAKE3-hash entries in parallel across cores via per-thread ZipArchive.
+    let results: Vec<JarEntryResult> = if tasks.len() >= 8 {
+        tasks
+            .par_iter()
+            .map_init(
+                || ZipArchive::new(Cursor::new(bytes)),
+                |archive_res, task| match archive_res {
+                    Ok(local_archive) => process_jar_entry(local_archive, task),
+                    Err(e) => Err(BinaryError::Archive(format!(
+                        "failed to open worker JAR archive: {e}"
+                    ))),
+                },
+            )
+            .collect::<BinaryResult<Vec<_>>>()?
+    } else {
+        tasks
+            .iter()
+            .map(|task| process_jar_entry(&mut archive, task))
+            .collect::<BinaryResult<Vec<_>>>()?
+    };
+
+    // Pass 3: deterministic reduction into JarMetadata, entries, and a single StringsAccumulator.
+    let mut entries = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let mut strings_acc = StringsAccumulator::new(strings_config);
+    let mut version_set = BTreeSet::new();
+
+    for res in results {
+        if let Some(w) = res.warning {
+            warnings.push(w);
+        }
+
+        if res.is_embedded_jar {
+            let lib_file_name = res.name.rsplit('/').next().unwrap_or(&res.name).to_string();
             metadata.embedded_libs.insert(
-                name.clone(),
+                res.name.clone(),
                 JarEmbeddedLib {
-                    path: name.clone(),
+                    path: res.name.clone(),
                     file_name: lib_file_name,
-                    uncompressed_size,
-                    blake3: digest.clone(),
+                    uncompressed_size: res.uncompressed_size,
+                    blake3: res.digest.clone(),
                 },
             );
         }
 
-        if let Some(ref data) = content {
-            // 1. META-INF/MANIFEST.MF
-            if is_manifest {
-                metadata.manifest_present = true;
-                let text = String::from_utf8_lossy(data);
-                let attrs = parse_manifest_mf(&text);
-                metadata.main_class = lookup_manifest_ci(&attrs, "Main-Class");
-                metadata.implementation_title = lookup_manifest_ci(&attrs, "Implementation-Title");
-                metadata.implementation_version =
-                    lookup_manifest_ci(&attrs, "Implementation-Version");
-                metadata.implementation_vendor =
-                    lookup_manifest_ci(&attrs, "Implementation-Vendor");
-                metadata.bundle_symbolic_name = lookup_manifest_ci(&attrs, "Bundle-SymbolicName");
-                metadata.bundle_version = lookup_manifest_ci(&attrs, "Bundle-Version");
-                metadata.created_by = lookup_manifest_ci(&attrs, "Created-By")
-                    .or_else(|| lookup_manifest_ci(&attrs, "Build-Jdk"));
-                metadata.automatic_module_name =
-                    lookup_manifest_ci(&attrs, "Automatic-Module-Name");
-                metadata.multi_release = lookup_manifest_ci(&attrs, "Multi-Release")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                metadata.manifest_attributes = attrs;
-            }
+        if res.is_manifest
+            && let Some(ref data) = res.manifest_bytes
+        {
+            metadata.manifest_present = true;
+            let text = String::from_utf8_lossy(data);
+            let attrs = parse_manifest_mf(&text);
+            metadata.main_class = lookup_manifest_ci(&attrs, "Main-Class");
+            metadata.implementation_title = lookup_manifest_ci(&attrs, "Implementation-Title");
+            metadata.implementation_version =
+                lookup_manifest_ci(&attrs, "Implementation-Version");
+            metadata.implementation_vendor = lookup_manifest_ci(&attrs, "Implementation-Vendor");
+            metadata.bundle_symbolic_name = lookup_manifest_ci(&attrs, "Bundle-SymbolicName");
+            metadata.bundle_version = lookup_manifest_ci(&attrs, "Bundle-Version");
+            metadata.created_by = lookup_manifest_ci(&attrs, "Created-By")
+                .or_else(|| lookup_manifest_ci(&attrs, "Build-Jdk"));
+            metadata.automatic_module_name = lookup_manifest_ci(&attrs, "Automatic-Module-Name");
+            metadata.multi_release = lookup_manifest_ci(&attrs, "Multi-Release")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            metadata.manifest_attributes = attrs;
+        }
 
-            // 2. .class files
-            if is_class {
-                let (valid_magic, minor_version, major_version, jdk_version) =
-                    match parse_classfile_version(data) {
-                        Some((minor, major)) => {
-                            let jdk = jvm_major_to_java_version(major);
-                            version_set.insert(format!("{jdk} ({major}.{minor})"));
-                            (true, minor, major, jdk)
-                        }
-                        None => (false, 0, 0, "Invalid".to_string()),
-                    };
-                let class_name = path_to_java_class_name(&name);
-                metadata.classes.insert(
-                    name.clone(),
-                    JarClassInfo {
-                        path: name.clone(),
-                        class_name,
-                        valid_magic,
-                        minor_version,
-                        major_version,
-                        jdk_version,
-                        uncompressed_size,
-                        blake3: digest.clone(),
-                    },
-                );
-            }
+        if res.is_class {
+            let (valid_magic, minor_version, major_version, jdk_version) = match res.class_version {
+                Some((minor, major)) => {
+                    let jdk = jvm_major_to_java_version(major);
+                    version_set.insert(format!("{jdk} ({major}.{minor})"));
+                    (true, minor, major, jdk)
+                }
+                None => (false, 0, 0, "Invalid".to_string()),
+            };
+            let class_name = path_to_java_class_name(&res.name);
+            metadata.classes.insert(
+                res.name.clone(),
+                JarClassInfo {
+                    path: res.name.clone(),
+                    class_name,
+                    valid_magic,
+                    minor_version,
+                    major_version,
+                    jdk_version,
+                    uncompressed_size: res.uncompressed_size,
+                    blake3: res.digest.clone(),
+                },
+            );
+        }
 
-            // 4. Scan printable strings from classes, manifest, XML/properties configs
-            if should_scan && scanned_string_bytes < MAX_STRING_SCAN_TOTAL {
-                let remaining = MAX_STRING_SCAN_TOTAL.saturating_sub(scanned_string_bytes);
-                let slice_len = data.len().min(MAX_STRING_SCAN_PER_ENTRY).min(remaining);
-                strings.merge_bytes(&data[..slice_len], strings_config);
-                scanned_string_bytes = scanned_string_bytes.saturating_add(slice_len);
-            }
+        if let Some(ref scan_buf) = res.string_scan_bytes
+            && !strings_acc.is_full()
+        {
+            strings_acc.push_bytes(scan_buf);
         }
 
         entries.insert(
-            name.clone(),
+            res.name.clone(),
             ArchiveEntryInfo {
-                path: name,
-                category: category.to_string(),
-                compressed_size,
-                uncompressed_size,
-                crc32,
-                blake3: digest,
+                path: res.name,
+                category: res.category.to_string(),
+                compressed_size: res.compressed_size,
+                uncompressed_size: res.uncompressed_size,
+                crc32: res.crc32,
+                blake3: res.digest,
             },
         );
     }
@@ -420,7 +563,7 @@ pub(crate) fn analyze_jar_zip(
     Ok(JarParsedData {
         metadata,
         entries,
-        strings,
+        strings: strings_acc.finalize(),
         warnings,
     })
 }
@@ -638,16 +781,26 @@ pub(crate) fn decode_zip_entry_name(raw: &[u8]) -> String {
     encoding_rs::GB18030.decode(raw).0.into_owned()
 }
 
-fn stream_blake3_hex(reader: &mut impl Read, max_bytes: u64) -> std::io::Result<String> {
+fn stream_blake3_and_head8(
+    reader: &mut impl Read,
+    max_bytes: u64,
+) -> std::io::Result<(String, [u8; 8], usize)> {
     let mut hasher = blake3::Hasher::new();
     let mut limited = reader.take(max_bytes);
     let mut buf = [0u8; 64 * 1024];
+    let mut head = [0u8; 8];
+    let mut head_len = 0usize;
     loop {
         let n = limited.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        if head_len < 8 {
+            let take = (8 - head_len).min(n);
+            head[head_len..head_len + take].copy_from_slice(&buf[..take]);
+            head_len += take;
+        }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok((hasher.finalize().to_hex().to_string(), head, head_len))
 }

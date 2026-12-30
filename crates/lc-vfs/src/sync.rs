@@ -1,13 +1,20 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
-use lc_core::{ItemStatus, SyncDirection, SyncOptions, VfsUri};
+use lc_core::{ItemStatus, SyncDirection, SyncOptions, VfsScheme, VfsUri};
 use serde::{Deserialize, Serialize};
 
+use crate::archive::{ZipMutation, normalize_archive_path};
 use crate::error::{VfsError, VfsResult};
 use crate::provider::{DeletePolicy, VfsProvider};
 use crate::scanner::{FolderCompareResult, FolderDiffNode};
+
+static SYNC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Category of a single planned or executed synchronization operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -670,218 +677,90 @@ where
     let total_actions = plan.actions.len();
     let total_bytes = plan.summary.total_bytes_to_copy;
 
+    // Group ZIP-targeted actions per `(is_right_side, archive_path)` so syncing N files/dirs/deletes
+    // into a ZIP performs ONE single atomic repack via `apply_zip_batch` instead of O(N²) repacks!
+    let mut zip_batch_groups: BTreeMap<(bool, PathBuf), Vec<usize>> = BTreeMap::new();
     for (idx, action) in plan.actions.iter().enumerate() {
+        if let Some((is_right, archive_path)) = zip_target_of_action(action) {
+            zip_batch_groups
+                .entry((is_right, archive_path))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let mut batched_indices: HashSet<usize> = HashSet::new();
+    for indices in zip_batch_groups.values() {
+        for &idx in indices {
+            batched_indices.insert(idx);
+        }
+    }
+
+    let mut ordered_outcomes: Vec<Option<SyncActionOutcome>> = vec![None; total_actions];
+    let mut completed_count = 0usize;
+
+    // 1. Execute all non-ZIP-batched actions (local, SFTP, WebDAV, S3, FTP, conflicts).
+    for (idx, action) in plan.actions.iter().enumerate() {
+        if batched_indices.contains(&idx) {
+            continue;
+        }
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
         }
 
         progress(&SyncProgress {
-            completed_actions: idx,
+            completed_actions: completed_count,
             total_actions,
             bytes_transferred: report.bytes_transferred,
             total_bytes,
             current_path: Some(action.relative_path.clone()),
         });
 
-        let outcome = match action.kind {
-            SyncActionKind::Conflict => {
-                report.conflicts_skipped += 1;
-                SyncActionOutcome {
-                    action: action.clone(),
-                    succeeded: true,
-                    skipped: true,
-                    error: None,
-                }
-            }
-            SyncActionKind::CreateDirRight => {
-                let Some(target) = &action.target_uri else {
-                    report.failed += 1;
-                    report.outcomes.push(SyncActionOutcome {
-                        action: action.clone(),
-                        succeeded: false,
-                        skipped: false,
-                        error: Some("missing target URI".into()),
-                    });
-                    continue;
-                };
-                match right_vfs.create_dir_all(target) {
-                    Ok(()) => {
-                        report.created_dirs += 1;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: true,
-                            skipped: false,
-                            error: None,
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: false,
-                            skipped: false,
-                            error: Some(e.to_string()),
-                        }
-                    }
-                }
-            }
-            SyncActionKind::CreateDirLeft => {
-                let Some(target) = &action.target_uri else {
-                    report.failed += 1;
-                    report.outcomes.push(SyncActionOutcome {
-                        action: action.clone(),
-                        succeeded: false,
-                        skipped: false,
-                        error: Some("missing target URI".into()),
-                    });
-                    continue;
-                };
-                match left_vfs.create_dir_all(target) {
-                    Ok(()) => {
-                        report.created_dirs += 1;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: true,
-                            skipped: false,
-                            error: None,
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: false,
-                            skipped: false,
-                            error: Some(e.to_string()),
-                        }
-                    }
-                }
-            }
-            SyncActionKind::CopyToRight | SyncActionKind::UpdateRight => {
-                let is_update = action.kind == SyncActionKind::UpdateRight;
-                match transfer_file(
-                    action,
-                    left_vfs,
-                    right_vfs,
-                    is_update,
-                    options,
-                    delete_policy,
-                ) {
-                    Ok(bytes) => {
-                        if is_update {
-                            report.updated += 1;
-                        } else {
-                            report.copied += 1;
-                        }
-                        report.bytes_transferred += bytes;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: true,
-                            skipped: false,
-                            error: None,
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: false,
-                            skipped: false,
-                            error: Some(e.to_string()),
-                        }
-                    }
-                }
-            }
-            SyncActionKind::CopyToLeft | SyncActionKind::UpdateLeft => {
-                let is_update = action.kind == SyncActionKind::UpdateLeft;
-                match transfer_file(
-                    action,
-                    right_vfs,
-                    left_vfs,
-                    is_update,
-                    options,
-                    delete_policy,
-                ) {
-                    Ok(bytes) => {
-                        if is_update {
-                            report.updated += 1;
-                        } else {
-                            report.copied += 1;
-                        }
-                        report.bytes_transferred += bytes;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: true,
-                            skipped: false,
-                            error: None,
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: false,
-                            skipped: false,
-                            error: Some(e.to_string()),
-                        }
-                    }
-                }
-            }
-            SyncActionKind::DeleteRight => {
-                match delete_target(action, right_vfs, delete_policy) {
-                    Ok(deleted) => {
-                        if deleted {
-                            report.deleted += 1;
-                            report.bytes_deleted += action.bytes;
-                        }
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: true,
-                            skipped: !deleted,
-                            error: None,
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: false,
-                            skipped: false,
-                            error: Some(e.to_string()),
-                        }
-                    }
-                }
-            }
-            SyncActionKind::DeleteLeft => {
-                match delete_target(action, left_vfs, delete_policy) {
-                    Ok(deleted) => {
-                        if deleted {
-                            report.deleted += 1;
-                            report.bytes_deleted += action.bytes;
-                        }
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: true,
-                            skipped: !deleted,
-                            error: None,
-                        }
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        SyncActionOutcome {
-                            action: action.clone(),
-                            succeeded: false,
-                            skipped: false,
-                            error: Some(e.to_string()),
-                        }
-                    }
-                }
-            }
+        let outcome = execute_single_action(
+            action,
+            left_vfs,
+            right_vfs,
+            options,
+            delete_policy,
+            &mut report,
+        );
+        ordered_outcomes[idx] = Some(outcome);
+        completed_count += 1;
+    }
+
+    // 2. Execute each ZIP archive's mutations as a single atomic repack via `apply_zip_batch`.
+    for ((is_right, archive_path), indices) in zip_batch_groups {
+        if report.cancelled || cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            break;
+        }
+
+        let (src_vfs, target_vfs) = if is_right {
+            (left_vfs, right_vfs)
+        } else {
+            (right_vfs, left_vfs)
         };
 
-        report.outcomes.push(outcome);
+        execute_zip_action_batch(
+            &archive_path,
+            &indices,
+            &plan.actions,
+            src_vfs,
+            target_vfs,
+            options,
+            delete_policy,
+            total_actions,
+            total_bytes,
+            &mut completed_count,
+            &mut ordered_outcomes,
+            &mut report,
+            &mut progress,
+            cancel,
+        );
     }
+
+    report.outcomes = ordered_outcomes.into_iter().flatten().collect();
 
     progress(&SyncProgress {
         completed_actions: report.outcomes.len(),
@@ -892,6 +771,506 @@ where
     });
 
     Ok(report)
+}
+
+fn zip_target_of_action(action: &SyncAction) -> Option<(bool, PathBuf)> {
+    let is_right = match action.kind {
+        SyncActionKind::CreateDirRight
+        | SyncActionKind::CopyToRight
+        | SyncActionKind::UpdateRight
+        | SyncActionKind::DeleteRight => true,
+        SyncActionKind::CreateDirLeft
+        | SyncActionKind::CopyToLeft
+        | SyncActionKind::UpdateLeft
+        | SyncActionKind::DeleteLeft => false,
+        SyncActionKind::Conflict => return None,
+    };
+    match action.target_uri.as_ref()? {
+        VfsUri::Zip { archive, .. } => Some((is_right, archive.clone())),
+        _ => None,
+    }
+}
+
+enum PendingZipOutcome {
+    CreateDir { idx: usize },
+    Transfer { idx: usize, is_update: bool, bytes: u64 },
+    Delete { idx: usize, bytes: u64 },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_zip_action_batch<F>(
+    archive_path: &Path,
+    indices: &[usize],
+    actions: &[SyncAction],
+    src_vfs: &dyn VfsProvider,
+    target_vfs: &dyn VfsProvider,
+    options: &SyncOptions,
+    delete_policy: DeletePolicy,
+    total_actions: usize,
+    total_bytes: u64,
+    completed_count: &mut usize,
+    ordered_outcomes: &mut [Option<SyncActionOutcome>],
+    report: &mut SyncReport,
+    progress: &mut F,
+    cancel: &Arc<AtomicBool>,
+) where
+    F: FnMut(&SyncProgress),
+{
+    let mut mutations: Vec<ZipMutation> = Vec::with_capacity(indices.len());
+    let mut pending: Vec<PendingZipOutcome> = Vec::with_capacity(indices.len());
+    let mut delete_paths: Vec<String> = Vec::new();
+    let mut staged_bytes = 0u64;
+
+    for &idx in indices {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return;
+        }
+        let action = &actions[idx];
+        progress(&SyncProgress {
+            completed_actions: *completed_count,
+            total_actions,
+            bytes_transferred: report.bytes_transferred + staged_bytes,
+            total_bytes,
+            current_path: Some(action.relative_path.clone()),
+        });
+
+        let Some(VfsUri::Zip { inner, .. }) = action.target_uri.as_ref() else {
+            report.failed += 1;
+            ordered_outcomes[idx] = Some(SyncActionOutcome {
+                action: action.clone(),
+                succeeded: false,
+                skipped: false,
+                error: Some("missing ZIP target URI".into()),
+            });
+            *completed_count += 1;
+            continue;
+        };
+
+        let norm_inner = match normalize_archive_path(inner) {
+            Ok(p) => p,
+            Err(e) => {
+                report.failed += 1;
+                ordered_outcomes[idx] = Some(SyncActionOutcome {
+                    action: action.clone(),
+                    succeeded: false,
+                    skipped: false,
+                    error: Some(e.to_string()),
+                });
+                *completed_count += 1;
+                continue;
+            }
+        };
+
+        match action.kind {
+            SyncActionKind::CreateDirRight | SyncActionKind::CreateDirLeft => {
+                mutations.push(ZipMutation::EnsureDir {
+                    path: norm_inner,
+                    mtime: action.source_mtime.unwrap_or_else(Utc::now),
+                });
+                pending.push(PendingZipOutcome::CreateDir { idx });
+            }
+            SyncActionKind::CopyToRight
+            | SyncActionKind::UpdateRight
+            | SyncActionKind::CopyToLeft
+            | SyncActionKind::UpdateLeft => {
+                let is_update = matches!(
+                    action.kind,
+                    SyncActionKind::UpdateRight | SyncActionKind::UpdateLeft
+                );
+                let Some(src_uri) = action.source_uri.as_ref() else {
+                    report.failed += 1;
+                    ordered_outcomes[idx] = Some(SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: false,
+                        skipped: false,
+                        error: Some("sync copy missing source URI".into()),
+                    });
+                    *completed_count += 1;
+                    continue;
+                };
+                match src_vfs.read_bytes(src_uri) {
+                    Ok(data) => {
+                        let bytes = data.len() as u64;
+                        staged_bytes += bytes;
+                        let mtime = if options.preserve_timestamps {
+                            action.source_mtime.unwrap_or_else(Utc::now)
+                        } else {
+                            Utc::now()
+                        };
+                        mutations.push(ZipMutation::UpsertFile {
+                            path: norm_inner,
+                            data,
+                            mtime,
+                        });
+                        pending.push(PendingZipOutcome::Transfer {
+                            idx,
+                            is_update,
+                            bytes,
+                        });
+                    }
+                    Err(e) => {
+                        report.failed += 1;
+                        ordered_outcomes[idx] = Some(SyncActionOutcome {
+                            action: action.clone(),
+                            succeeded: false,
+                            skipped: false,
+                            error: Some(e.to_string()),
+                        });
+                        *completed_count += 1;
+                    }
+                }
+            }
+            SyncActionKind::DeleteRight | SyncActionKind::DeleteLeft => {
+                let target_uri = action.target_uri.as_ref().unwrap();
+                match target_vfs.exists(target_uri) {
+                    Ok(false) => {
+                        ordered_outcomes[idx] = Some(SyncActionOutcome {
+                            action: action.clone(),
+                            succeeded: true,
+                            skipped: true,
+                            error: None,
+                        });
+                        *completed_count += 1;
+                    }
+                    Err(e) => {
+                        report.failed += 1;
+                        ordered_outcomes[idx] = Some(SyncActionOutcome {
+                            action: action.clone(),
+                            succeeded: false,
+                            skipped: false,
+                            error: Some(e.to_string()),
+                        });
+                        *completed_count += 1;
+                    }
+                    Ok(true) => {
+                        delete_paths.push(norm_inner);
+                        pending.push(PendingZipOutcome::Delete {
+                            idx,
+                            bytes: action.bytes,
+                        });
+                    }
+                }
+            }
+            SyncActionKind::Conflict => {}
+        }
+    }
+
+    // Collapse redundant descendant deletes when an ancestor directory is also deleted
+    // (avoids `NotFound` when an implicit virtual ZIP directory vanishes after its last child).
+    if !delete_paths.is_empty() {
+        delete_paths.sort_by_key(|p| (p.matches('/').count(), p.len()));
+        let mut minimal_deletes: Vec<String> = Vec::with_capacity(delete_paths.len());
+        for path in delete_paths {
+            let covered = minimal_deletes.iter().any(|anc| {
+                path == *anc
+                    || (path.len() > anc.len()
+                        && path.starts_with(anc.as_str())
+                        && path.as_bytes()[anc.len()] == b'/')
+            });
+            if !covered {
+                minimal_deletes.push(path);
+            }
+        }
+        for path in minimal_deletes {
+            mutations.push(ZipMutation::Delete { path });
+        }
+    }
+
+    if pending.is_empty() {
+        return;
+    }
+
+    match target_vfs.apply_zip_batch(archive_path, mutations) {
+        Some(Ok(())) => {
+            for op in pending {
+                match op {
+                    PendingZipOutcome::CreateDir { idx } => {
+                        report.created_dirs += 1;
+                        ordered_outcomes[idx] = Some(SyncActionOutcome {
+                            action: actions[idx].clone(),
+                            succeeded: true,
+                            skipped: false,
+                            error: None,
+                        });
+                    }
+                    PendingZipOutcome::Transfer {
+                        idx,
+                        is_update,
+                        bytes,
+                    } => {
+                        if is_update {
+                            report.updated += 1;
+                        } else {
+                            report.copied += 1;
+                        }
+                        report.bytes_transferred += bytes;
+                        ordered_outcomes[idx] = Some(SyncActionOutcome {
+                            action: actions[idx].clone(),
+                            succeeded: true,
+                            skipped: false,
+                            error: None,
+                        });
+                    }
+                    PendingZipOutcome::Delete { idx, bytes } => {
+                        report.deleted += 1;
+                        report.bytes_deleted += bytes;
+                        ordered_outcomes[idx] = Some(SyncActionOutcome {
+                            action: actions[idx].clone(),
+                            succeeded: true,
+                            skipped: false,
+                            error: None,
+                        });
+                    }
+                }
+                *completed_count += 1;
+            }
+        }
+        Some(Err(err)) => {
+            let msg = err.to_string();
+            for op in pending {
+                let idx = match op {
+                    PendingZipOutcome::CreateDir { idx }
+                    | PendingZipOutcome::Transfer { idx, .. }
+                    | PendingZipOutcome::Delete { idx, .. } => idx,
+                };
+                report.failed += 1;
+                ordered_outcomes[idx] = Some(SyncActionOutcome {
+                    action: actions[idx].clone(),
+                    succeeded: false,
+                    skipped: false,
+                    error: Some(msg.clone()),
+                });
+                *completed_count += 1;
+            }
+        }
+        None => {
+            // Provider did not advertise `apply_zip_batch`: fall back cleanly to per-action ops.
+            for op in pending {
+                let idx = match op {
+                    PendingZipOutcome::CreateDir { idx }
+                    | PendingZipOutcome::Transfer { idx, .. }
+                    | PendingZipOutcome::Delete { idx, .. } => idx,
+                };
+                let (l_vfs, r_vfs) = match actions[idx].kind {
+                    SyncActionKind::CreateDirRight
+                    | SyncActionKind::CopyToRight
+                    | SyncActionKind::UpdateRight
+                    | SyncActionKind::DeleteRight => (src_vfs, target_vfs),
+                    _ => (target_vfs, src_vfs),
+                };
+                let outcome = execute_single_action(
+                    &actions[idx],
+                    l_vfs,
+                    r_vfs,
+                    options,
+                    delete_policy,
+                    report,
+                );
+                ordered_outcomes[idx] = Some(outcome);
+                *completed_count += 1;
+            }
+        }
+    }
+}
+
+fn execute_single_action(
+    action: &SyncAction,
+    left_vfs: &dyn VfsProvider,
+    right_vfs: &dyn VfsProvider,
+    options: &SyncOptions,
+    delete_policy: DeletePolicy,
+    report: &mut SyncReport,
+) -> SyncActionOutcome {
+    match action.kind {
+        SyncActionKind::Conflict => {
+            report.conflicts_skipped += 1;
+            SyncActionOutcome {
+                action: action.clone(),
+                succeeded: true,
+                skipped: true,
+                error: None,
+            }
+        }
+        SyncActionKind::CreateDirRight => {
+            let Some(target) = &action.target_uri else {
+                report.failed += 1;
+                return SyncActionOutcome {
+                    action: action.clone(),
+                    succeeded: false,
+                    skipped: false,
+                    error: Some("missing target URI".into()),
+                };
+            };
+            match right_vfs.create_dir_all(target) {
+                Ok(()) => {
+                    report.created_dirs += 1;
+                    SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: true,
+                        skipped: false,
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: false,
+                        skipped: false,
+                        error: Some(e.to_string()),
+                    }
+                }
+            }
+        }
+        SyncActionKind::CreateDirLeft => {
+            let Some(target) = &action.target_uri else {
+                report.failed += 1;
+                return SyncActionOutcome {
+                    action: action.clone(),
+                    succeeded: false,
+                    skipped: false,
+                    error: Some("missing target URI".into()),
+                };
+            };
+            match left_vfs.create_dir_all(target) {
+                Ok(()) => {
+                    report.created_dirs += 1;
+                    SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: true,
+                        skipped: false,
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: false,
+                        skipped: false,
+                        error: Some(e.to_string()),
+                    }
+                }
+            }
+        }
+        SyncActionKind::CopyToRight | SyncActionKind::UpdateRight => {
+            let is_update = action.kind == SyncActionKind::UpdateRight;
+            match transfer_file(
+                action,
+                left_vfs,
+                right_vfs,
+                is_update,
+                options,
+                delete_policy,
+            ) {
+                Ok(bytes) => {
+                    if is_update {
+                        report.updated += 1;
+                    } else {
+                        report.copied += 1;
+                    }
+                    report.bytes_transferred += bytes;
+                    SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: true,
+                        skipped: false,
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: false,
+                        skipped: false,
+                        error: Some(e.to_string()),
+                    }
+                }
+            }
+        }
+        SyncActionKind::CopyToLeft | SyncActionKind::UpdateLeft => {
+            let is_update = action.kind == SyncActionKind::UpdateLeft;
+            match transfer_file(
+                action,
+                right_vfs,
+                left_vfs,
+                is_update,
+                options,
+                delete_policy,
+            ) {
+                Ok(bytes) => {
+                    if is_update {
+                        report.updated += 1;
+                    } else {
+                        report.copied += 1;
+                    }
+                    report.bytes_transferred += bytes;
+                    SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: true,
+                        skipped: false,
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    SyncActionOutcome {
+                        action: action.clone(),
+                        succeeded: false,
+                        skipped: false,
+                        error: Some(e.to_string()),
+                    }
+                }
+            }
+        }
+        SyncActionKind::DeleteRight => match delete_target(action, right_vfs, delete_policy) {
+            Ok(deleted) => {
+                if deleted {
+                    report.deleted += 1;
+                    report.bytes_deleted += action.bytes;
+                }
+                SyncActionOutcome {
+                    action: action.clone(),
+                    succeeded: true,
+                    skipped: !deleted,
+                    error: None,
+                }
+            }
+            Err(e) => {
+                report.failed += 1;
+                SyncActionOutcome {
+                    action: action.clone(),
+                    succeeded: false,
+                    skipped: false,
+                    error: Some(e.to_string()),
+                }
+            }
+        },
+        SyncActionKind::DeleteLeft => match delete_target(action, left_vfs, delete_policy) {
+            Ok(deleted) => {
+                if deleted {
+                    report.deleted += 1;
+                    report.bytes_deleted += action.bytes;
+                }
+                SyncActionOutcome {
+                    action: action.clone(),
+                    succeeded: true,
+                    skipped: !deleted,
+                    error: None,
+                }
+            }
+            Err(e) => {
+                report.failed += 1;
+                SyncActionOutcome {
+                    action: action.clone(),
+                    succeeded: false,
+                    skipped: false,
+                    error: Some(e.to_string()),
+                }
+            }
+        },
+    }
 }
 
 fn transfer_file(
@@ -911,24 +1290,124 @@ fn transfer_file(
         .as_ref()
         .ok_or_else(|| VfsError::InvalidUri("sync copy missing target URI".into()))?;
 
-    // Read source bytes completely before touching destination so source errors never lose target.
-    let bytes = src_vfs.read_bytes(src_uri)?;
-
-    // Move previous version of overwritten file to Recycle Bin when supported & enabled.
     let dst_caps = dst_vfs.capabilities_for(dst_uri);
-    if is_update && options.use_trash && dst_caps.recycle_bin && dst_vfs.exists(dst_uri)? {
-        dst_vfs.delete(dst_uri, delete_policy)?;
-    }
 
-    dst_vfs.write_bytes(dst_uri, &bytes)?;
-
-    if options.preserve_timestamps && dst_caps.preserve_mtime {
-        if let Some(mtime) = action.source_mtime {
+    // Fast path: local file -> local file uses OS kernel `fs::copy` (zero user-space RAM buffer).
+    if let (VfsUri::File { path: src_path }, VfsUri::File { path: dst_path }) = (src_uri, dst_uri)
+        && src_vfs.scheme() == VfsScheme::File
+        && dst_vfs.scheme() == VfsScheme::File
+    {
+        let src_meta = fs::metadata(src_path)
+            .map_err(|e| VfsError::from_io(src_path.display().to_string(), e))?;
+        if src_meta.is_dir() {
+            return Err(VfsError::NotAFile(src_path.display().to_string()));
+        }
+        if let Some(parent) = dst_path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| VfsError::from_io(parent.display().to_string(), e))?;
+        }
+        if is_update && options.use_trash && dst_caps.recycle_bin && dst_vfs.exists(dst_uri)? {
+            dst_vfs.delete(dst_uri, delete_policy)?;
+        }
+        let copied = fs::copy(src_path, dst_path).map_err(|e| {
+            VfsError::from_io(format!("{} -> {}", src_path.display(), dst_path.display()), e)
+        })?;
+        if options.preserve_timestamps
+            && dst_caps.preserve_mtime
+            && let Some(mtime) = action.source_mtime
+        {
             let _ = dst_vfs.set_mtime(dst_uri, mtime);
         }
+        return Ok(copied);
     }
 
-    Ok(bytes.len() as u64)
+    // Open streaming reader FIRST so source errors never touch or trash the destination.
+    let mut reader = src_vfs.open_read(src_uri)?;
+
+    // For updates into a local file from any non-local VFS (e.g. archive/SFTP -> file://),
+    // stream into a sibling temp file first so a mid-stream read error never destroys the target.
+    let bytes_written = if is_update
+        && let VfsUri::File { path: dst_path } = dst_uri
+        && dst_vfs.scheme() == VfsScheme::File
+    {
+        if let Some(parent) = dst_path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| VfsError::from_io(parent.display().to_string(), e))?;
+        }
+        let seq = SYNC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = dst_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sync".into());
+        let tmp_path = dst_path.with_file_name(format!(
+            ".{file_name}.lc_sync_{}_{seq}.tmp",
+            std::process::id()
+        ));
+
+        let streamed = (|| -> VfsResult<u64> {
+            let mut out = File::create(&tmp_path)
+                .map_err(|e| VfsError::from_io(tmp_path.display().to_string(), e))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(VfsError::from_io(src_uri.to_string(), e)),
+                };
+                out.write_all(&buf[..n])
+                    .map_err(|e| VfsError::from_io(tmp_path.display().to_string(), e))?;
+                total += n as u64;
+            }
+            out.flush()
+                .map_err(|e| VfsError::from_io(tmp_path.display().to_string(), e))?;
+            Ok(total)
+        })();
+
+        let written = match streamed {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+
+        if options.use_trash && dst_caps.recycle_bin && dst_vfs.exists(dst_uri)? {
+            if let Err(e) = dst_vfs.delete(dst_uri, delete_policy) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        } else if dst_path.exists() {
+            let _ = fs::remove_file(dst_path);
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, dst_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VfsError::from_io(dst_path.display().to_string(), e));
+        }
+        written
+    } else {
+        if is_update && options.use_trash && dst_caps.recycle_bin && dst_vfs.exists(dst_uri)? {
+            dst_vfs.delete(dst_uri, delete_policy)?;
+        }
+        dst_vfs.write_stream(dst_uri, &mut *reader)?
+    };
+
+    if options.preserve_timestamps
+        && dst_caps.preserve_mtime
+        && let Some(mtime) = action.source_mtime
+    {
+        let _ = dst_vfs.set_mtime(dst_uri, mtime);
+    }
+
+    Ok(bytes_written)
 }
 
 fn delete_target(

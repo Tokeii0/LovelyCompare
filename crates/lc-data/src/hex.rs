@@ -269,6 +269,19 @@ impl HexDocument {
         self.source.file_path()
     }
 
+    /// Borrow the full contiguous backing bytes zero-copy when no sparse patches or length
+    /// overrides are present.
+    fn unpatched_slice(&self) -> Option<&[u8]> {
+        if !self.patches.is_empty() || self.override_len.is_some() {
+            return None;
+        }
+        match &self.source {
+            HexSource::Empty { .. } => Some(&[]),
+            HexSource::Mmap { mmap, .. } => Some(&mmap[..]),
+            HexSource::Memory { data, .. } => Some(&data[..]),
+        }
+    }
+
     /// Sparse in-memory byte patch overlay (`offset -> byte`).
     pub fn patches(&self) -> &BTreeMap<u64, u8> {
         &self.patches
@@ -448,13 +461,17 @@ impl HexDocument {
             let total = self.len();
             let mut pos = 0u64;
             const CHUNK: usize = 64 * 1024;
+            let mut chunk = vec![0u8; CHUNK];
             while pos < total {
                 let to_read = (total - pos).min(CHUNK as u64) as usize;
-                let chunk = self.read_slice(pos, to_read);
+                let n = self.read_slice_into(pos, &mut chunk[..to_read]);
+                if n == 0 {
+                    break;
+                }
                 writer
-                    .write_all(&chunk)
+                    .write_all(&chunk[..n])
                     .map_err(|e| DataError::io_path(&tmp_path, e))?;
-                pos += chunk.len() as u64;
+                pos += n as u64;
             }
             writer.flush().map_err(|e| DataError::io_path(&tmp_path, e))?;
             let inner = writer
@@ -670,7 +687,7 @@ pub fn parse_hex_pattern(pattern: &str) -> DataResult<Vec<Option<u8>>> {
     if compact.is_empty() {
         return Err(DataError::InvalidHexPattern("pattern is empty".into()));
     }
-    if compact.len() % 2 != 0 {
+    if !compact.len().is_multiple_of(2) {
         return Err(DataError::InvalidHexPattern(format!(
             "hex pattern must contain an even number of nibbles (got {})",
             compact.len()
@@ -679,7 +696,7 @@ pub fn parse_hex_pattern(pattern: &str) -> DataResult<Vec<Option<u8>>> {
 
     let mut out = Vec::with_capacity(compact.len() / 2);
     let bytes = compact.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         if pair == b"??" || pair == b"**" {
             out.push(None);
         } else {
@@ -815,9 +832,10 @@ fn decode_utf16_preview(bytes: &[u8], little_endian: bool) -> Option<String> {
         return None;
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| {
-            let arr = [c[0], c[1]];
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&arr| {
             if little_endian {
                 u16::from_le_bytes(arr)
             } else {
@@ -997,155 +1015,17 @@ impl HexCompareSession {
             .right
             .read_slice(right_start, max_bytes.saturating_add(lookahead + min_sync));
 
-        let mut chunks: Vec<HexResyncChunk> = Vec::new();
-        let (mut li, mut ri) = (0usize, 0usize);
-        let mut emitted = 0usize;
-
-        while emitted < max_bytes && (li < left_buf.len() || ri < right_buf.len()) {
-            // Equal run
-            if li < left_buf.len() && ri < right_buf.len() && left_buf[li] == right_buf[ri] {
-                let start_l = li;
-                let start_r = ri;
-                while emitted < max_bytes
-                    && li < left_buf.len()
-                    && ri < right_buf.len()
-                    && left_buf[li] == right_buf[ri]
-                {
-                    li += 1;
-                    ri += 1;
-                    emitted += 1;
-                }
-                push_or_merge_chunk(
-                    &mut chunks,
-                    HexResyncChunk {
-                        status: HexByteStatus::Equal,
-                        left_offset: left_start + start_l as u64,
-                        right_offset: right_start + start_r as u64,
-                        left_len: li - start_l,
-                        right_len: ri - start_r,
-                    },
-                );
-                continue;
-            }
-
-            // One side exhausted
-            if li >= left_buf.len() {
-                let take = (right_buf.len() - ri).min(max_bytes - emitted);
-                push_or_merge_chunk(
-                    &mut chunks,
-                    HexResyncChunk {
-                        status: HexByteStatus::RightOnly,
-                        left_offset: left_start + li as u64,
-                        right_offset: right_start + ri as u64,
-                        left_len: 0,
-                        right_len: take,
-                    },
-                );
-                break;
-            }
-            if ri >= right_buf.len() {
-                let take = (left_buf.len() - li).min(max_bytes - emitted);
-                push_or_merge_chunk(
-                    &mut chunks,
-                    HexResyncChunk {
-                        status: HexByteStatus::LeftOnly,
-                        left_offset: left_start + li as u64,
-                        right_offset: right_start + ri as u64,
-                        left_len: take,
-                        right_len: 0,
-                    },
-                );
-                break;
-            }
-
-            // Diverged: search forward for earliest resync anchor (deletion, insertion, or substitution).
-            let mut best_sync: Option<(usize, usize)> = None;
-            let max_d = lookahead.min((left_buf.len() - li).max(right_buf.len() - ri));
-
-            for d in 1..=max_d {
-                // Check insertion on right (right shifted ahead by d)
-                if matches_run(&left_buf, li, &right_buf, ri + d, min_sync) {
-                    best_sync = Some((0, d));
-                    break;
-                }
-                // Check deletion from left (left shifted ahead by d)
-                if matches_run(&left_buf, li + d, &right_buf, ri, min_sync) {
-                    best_sync = Some((d, 0));
-                    break;
-                }
-                // Check in-place modification of length d
-                if matches_run(&left_buf, li + d, &right_buf, ri + d, min_sync) {
-                    best_sync = Some((d, d));
-                    break;
-                }
-            }
-
-            match best_sync {
-                Some((0, ins)) => {
-                    let take = ins.min(max_bytes - emitted);
-                    push_or_merge_chunk(
-                        &mut chunks,
-                        HexResyncChunk {
-                            status: HexByteStatus::Inserted,
-                            left_offset: left_start + li as u64,
-                            right_offset: right_start + ri as u64,
-                            left_len: 0,
-                            right_len: take,
-                        },
-                    );
-                    ri += take;
-                    emitted += take;
-                }
-                Some((del, 0)) => {
-                    let take = del.min(max_bytes - emitted);
-                    push_or_merge_chunk(
-                        &mut chunks,
-                        HexResyncChunk {
-                            status: HexByteStatus::Deleted,
-                            left_offset: left_start + li as u64,
-                            right_offset: right_start + ri as u64,
-                            left_len: take,
-                            right_len: 0,
-                        },
-                    );
-                    li += take;
-                    emitted += take;
-                }
-                Some((dl, dr)) => {
-                    let take = dl.min(dr).min(max_bytes - emitted);
-                    push_or_merge_chunk(
-                        &mut chunks,
-                        HexResyncChunk {
-                            status: HexByteStatus::Modified,
-                            left_offset: left_start + li as u64,
-                            right_offset: right_start + ri as u64,
-                            left_len: take,
-                            right_len: take,
-                        },
-                    );
-                    li += take;
-                    ri += take;
-                    emitted += take;
-                }
-                None => {
-                    push_or_merge_chunk(
-                        &mut chunks,
-                        HexResyncChunk {
-                            status: HexByteStatus::Modified,
-                            left_offset: left_start + li as u64,
-                            right_offset: right_start + ri as u64,
-                            left_len: 1,
-                            right_len: 1,
-                        },
-                    );
-                    li += 1;
-                    ri += 1;
-                    emitted += 1;
-                }
-            }
-        }
-
-        chunks
+        let mut scratch = ResyncScratch::default();
+        resync_diff_buffers(
+            left_start,
+            right_start,
+            &left_buf,
+            &right_buf,
+            max_bytes,
+            lookahead,
+            min_sync,
+            &mut scratch,
+        )
     }
 
     fn row_window_resync(
@@ -1157,16 +1037,37 @@ impl HexCompareSession {
         lookahead: usize,
         min_sync_bytes: usize,
     ) -> Vec<HexRow> {
-        let chunks =
-            self.resync_diff_window(left_start, right_start, max_bytes, lookahead, min_sync_bytes);
+        let lookahead = lookahead.clamp(1, 4096);
+        let min_sync = min_sync_bytes.clamp(1, 64);
+        let read_len = max_bytes.saturating_add(lookahead + min_sync);
+
+        let left_buf = self.left.read_slice(left_start, read_len);
+        let right_buf = self.right.read_slice(right_start, read_len);
+        let mut scratch = ResyncScratch::default();
+        let chunks = resync_diff_buffers(
+            left_start,
+            right_start,
+            &left_buf,
+            &right_buf,
+            max_bytes,
+            lookahead,
+            min_sync,
+            &mut scratch,
+        );
         let bpr = self.bytes_per_row.as_usize();
 
-        let mut pairs: Vec<(Option<(u64, u8)>, Option<(u64, u8)>, HexByteStatus)> =
-            Vec::with_capacity(max_bytes);
+        type ResyncBytePair = (Option<(u64, u8)>, Option<(u64, u8)>, HexByteStatus);
+        let mut pairs: Vec<ResyncBytePair> = Vec::with_capacity(max_bytes);
 
         for chunk in chunks {
-            let l_slice = self.left.read_slice(chunk.left_offset, chunk.left_len);
-            let r_slice = self.right.read_slice(chunk.right_offset, chunk.right_len);
+            let l_rel = (chunk.left_offset - left_start) as usize;
+            let r_rel = (chunk.right_offset - right_start) as usize;
+            let l_slice = left_buf
+                .get(l_rel..l_rel.saturating_add(chunk.left_len))
+                .unwrap_or(&[]);
+            let r_slice = right_buf
+                .get(r_rel..r_rel.saturating_add(chunk.right_len))
+                .unwrap_or(&[]);
             let count = chunk.left_len.max(chunk.right_len);
             for k in 0..count {
                 let l_item = l_slice.get(k).map(|&b| (chunk.left_offset + k as u64, b));
@@ -1226,16 +1127,52 @@ impl HexCompareSession {
     /// Find the very first differing byte offset in the comparison (O(1) RAM streaming).
     pub fn first_diff_offset(&self) -> Option<u64> {
         let max_len = self.left.len().max(self.right.len());
+        if max_len == 0 {
+            return None;
+        }
         const CHUNK: usize = 64 * 1024;
+
+        if let (Some(l_all), Some(r_all)) = (self.left.unpatched_slice(), self.right.unpatched_slice())
+        {
+            let common = l_all.len().min(r_all.len());
+            let mut pos = 0usize;
+            while pos < common {
+                let end = (pos + CHUNK).min(common);
+                if l_all[pos..end] != r_all[pos..end] {
+                    let rel = l_all[pos..end]
+                        .iter()
+                        .zip(&r_all[pos..end])
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    return Some((pos + rel) as u64);
+                }
+                pos = end;
+            }
+            return if l_all.len() != r_all.len() {
+                Some(common as u64)
+            } else {
+                None
+            };
+        }
+
+        let mut l_buf = vec![0u8; CHUNK];
+        let mut r_buf = vec![0u8; CHUNK];
         let mut pos = 0u64;
         while pos < max_len {
             let n = (max_len - pos).min(CHUNK as u64) as usize;
-            let lb = self.left.read_slice(pos, n);
-            let rb = self.right.read_slice(pos, n);
-            for i in 0..n {
-                if lb.get(i) != rb.get(i) {
-                    return Some(pos + i as u64);
-                }
+            let ln = self.left.read_slice_into(pos, &mut l_buf[..n]);
+            let rn = self.right.read_slice_into(pos, &mut r_buf[..n]);
+            let common = ln.min(rn);
+            if l_buf[..common] != r_buf[..common] {
+                let rel = l_buf[..common]
+                    .iter()
+                    .zip(&r_buf[..common])
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0);
+                return Some(pos + rel as u64);
+            }
+            if ln != rn {
+                return Some(pos + common as u64);
             }
             pos += n as u64;
         }
@@ -1245,30 +1182,101 @@ impl HexCompareSession {
     /// Jump to the start of the next differing byte run strictly after `current_offset`.
     /// If `current_offset` is currently inside a contiguous diff run, skips past that run first.
     pub fn next_diff_offset(&self, current_offset: u64) -> Option<u64> {
-        let max_len = self.left.len().max(self.right.len());
+        let left_len = self.left.len();
+        let right_len = self.right.len();
+        let min_len = left_len.min(right_len);
+        let max_len = left_len.max(right_len);
         if current_offset >= max_len {
             return None;
         }
 
         const CHUNK: usize = 64 * 1024;
-        let mut pos = current_offset;
         let mut skipping_current_run = self.is_diff_at(current_offset);
+        let mut pos = current_offset.saturating_add(1);
+        if pos >= max_len {
+            return None;
+        }
+        // Beyond min_len every byte is a diff, so if we're still skipping the current run
+        // there can be no equal separator before EOF.
+        if skipping_current_run && pos >= min_len {
+            return None;
+        }
+
+        let mut l_buf = Vec::new();
+        let mut r_buf = Vec::new();
+        let unpatched = match (self.left.unpatched_slice(), self.right.unpatched_slice()) {
+            (Some(l), Some(r)) => Some((l, r)),
+            _ => {
+                l_buf.resize(CHUNK, 0);
+                r_buf.resize(CHUNK, 0);
+                None
+            }
+        };
 
         while pos < max_len {
+            if skipping_current_run && pos >= min_len {
+                return None;
+            }
             let n = (max_len - pos).min(CHUNK as u64) as usize;
-            let lb = self.left.read_slice(pos, n);
-            let rb = self.right.read_slice(pos, n);
-            for i in 0..n {
-                let off = pos + i as u64;
-                let diff = lb.get(i) != rb.get(i);
-                if skipping_current_run {
-                    if !diff {
-                        skipping_current_run = false;
+            let (ls, rs): (&[u8], &[u8]) = if let Some((l_all, r_all)) = unpatched {
+                let p = pos as usize;
+                let le = p.saturating_add(n).min(l_all.len());
+                let re = p.saturating_add(n).min(r_all.len());
+                let l_slice = if p < le { &l_all[p..le] } else { &[] };
+                let r_slice = if p < re { &r_all[p..re] } else { &[] };
+                (l_slice, r_slice)
+            } else {
+                let ln = self.left.read_slice_into(pos, &mut l_buf[..n]);
+                let rn = self.right.read_slice_into(pos, &mut r_buf[..n]);
+                (&l_buf[..ln], &r_buf[..rn])
+            };
+
+            let common = ls.len().min(rs.len());
+            if ls.len() == rs.len() && ls == rs {
+                // Entire chunk is equal: if we were skipping a diff run, it just ended!
+                skipping_current_run = false;
+                pos += n as u64;
+                continue;
+            }
+
+            if !skipping_current_run {
+                if ls[..common] != rs[..common] {
+                    let rel = ls[..common]
+                        .iter()
+                        .zip(&rs[..common])
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    return Some(pos + rel as u64);
+                }
+                if ls.len() != rs.len() {
+                    return Some(pos + common as u64);
+                }
+            } else {
+                // Scan until we hit an equal byte in `[0..common)`, then find first diff after it.
+                let mut eq_idx = None;
+                for i in 0..common {
+                    if ls[i] == rs[i] {
+                        eq_idx = Some(i);
+                        break;
                     }
-                } else if diff && off > current_offset {
-                    return Some(off);
+                }
+                if let Some(first_eq) = eq_idx {
+                    skipping_current_run = false;
+                    let start = first_eq + 1;
+                    if start < common && ls[start..common] != rs[start..common] {
+                        let rel = ls[start..common]
+                            .iter()
+                            .zip(&rs[start..common])
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(0);
+                        return Some(pos + (start + rel) as u64);
+                    }
+                    if ls.len() != rs.len() {
+                        return Some(pos + common as u64);
+                    }
                 }
             }
+
             pos += n as u64;
         }
         None
@@ -1284,41 +1292,122 @@ impl HexCompareSession {
         let mut cursor = current_offset.min(max_len);
         // First walk back to the start of the current diff run if we're inside one.
         if cursor < max_len && self.is_diff_at(cursor) {
-            while cursor > 0 && self.is_diff_at(cursor - 1) {
-                cursor -= 1;
-            }
+            cursor = self.skip_back_diff_run(cursor);
         }
         if cursor == 0 {
             return None;
         }
 
-        // Now stream backward in 64 KiB blocks to locate the end of the previous diff run.
-        const CHUNK: u64 = 64 * 1024;
-        let mut end = cursor;
-        let mut found_diff_end: Option<u64> = None;
+        let found_diff_end = self.find_prev_diff_end(cursor)?;
+        Some(self.skip_back_diff_run(found_diff_end))
+    }
 
+    /// Walk backward in 64 KiB chunks from `pos` over contiguous differing bytes, returning the
+    /// smallest offset `start <= pos` such that `start == 0 || !is_diff_at(start - 1)`.
+    fn skip_back_diff_run(&self, mut pos: u64) -> u64 {
+        let min_len = self.left.len().min(self.right.len());
+        if pos > min_len {
+            pos = min_len;
+        }
+        if pos == 0 {
+            return 0;
+        }
+
+        const CHUNK: u64 = 64 * 1024;
+        if let (Some(l_all), Some(r_all)) = (self.left.unpatched_slice(), self.right.unpatched_slice())
+        {
+            while pos > 0 {
+                let start = pos.saturating_sub(CHUNK);
+                let s = start as usize;
+                let e = pos as usize;
+                let ls = &l_all[s..e];
+                let rs = &r_all[s..e];
+                if ls == rs {
+                    return pos;
+                }
+                for i in (0..ls.len()).rev() {
+                    if ls[i] == rs[i] {
+                        return start + i as u64 + 1;
+                    }
+                }
+                pos = start;
+            }
+            return 0;
+        }
+
+        let mut l_buf = vec![0u8; CHUNK as usize];
+        let mut r_buf = vec![0u8; CHUNK as usize];
+        while pos > 0 {
+            let start = pos.saturating_sub(CHUNK);
+            let n = (pos - start) as usize;
+            let ln = self.left.read_slice_into(start, &mut l_buf[..n]);
+            let rn = self.right.read_slice_into(start, &mut r_buf[..n]);
+            let common = ln.min(rn);
+            if common == n && l_buf[..n] == r_buf[..n] {
+                return pos;
+            }
+            for i in (0..common).rev() {
+                if l_buf[i] == r_buf[i] {
+                    return start + i as u64 + 1;
+                }
+            }
+            pos = start;
+        }
+        0
+    }
+
+    /// Stream backward in 64 KiB chunks strictly before `end` with SIMD slice equality skips to
+    /// find the highest offset `< end` where left and right differ.
+    fn find_prev_diff_end(&self, mut end: u64) -> Option<u64> {
+        let min_len = self.left.len().min(self.right.len());
+        if end == 0 {
+            return None;
+        }
+        if end > min_len {
+            return Some(end - 1);
+        }
+
+        const CHUNK: u64 = 64 * 1024;
+        if let (Some(l_all), Some(r_all)) = (self.left.unpatched_slice(), self.right.unpatched_slice())
+        {
+            while end > 0 {
+                let start = end.saturating_sub(CHUNK);
+                let s = start as usize;
+                let e = end as usize;
+                let ls = &l_all[s..e];
+                let rs = &r_all[s..e];
+                if ls != rs {
+                    for i in (0..ls.len()).rev() {
+                        if ls[i] != rs[i] {
+                            return Some(start + i as u64);
+                        }
+                    }
+                }
+                end = start;
+            }
+            return None;
+        }
+
+        let mut l_buf = vec![0u8; CHUNK as usize];
+        let mut r_buf = vec![0u8; CHUNK as usize];
         while end > 0 {
             let start = end.saturating_sub(CHUNK);
             let n = (end - start) as usize;
-            let lb = self.left.read_slice(start, n);
-            let rb = self.right.read_slice(start, n);
-            for i in (0..n).rev() {
-                if lb.get(i) != rb.get(i) {
-                    found_diff_end = Some(start + i as u64);
-                    break;
-                }
+            let ln = self.left.read_slice_into(start, &mut l_buf[..n]);
+            let rn = self.right.read_slice_into(start, &mut r_buf[..n]);
+            if ln != rn {
+                return Some(start + (ln.max(rn) - 1) as u64);
             }
-            if found_diff_end.is_some() {
-                break;
+            if l_buf[..ln] != r_buf[..rn] {
+                for i in (0..ln).rev() {
+                    if l_buf[i] != r_buf[i] {
+                        return Some(start + i as u64);
+                    }
+                }
             }
             end = start;
         }
-
-        let mut run_start = found_diff_end?;
-        while run_start > 0 && self.is_diff_at(run_start - 1) {
-            run_start -= 1;
-        }
-        Some(run_start)
+        None
     }
 
     /// Search for a hex pattern, ASCII, UTF-8, or raw byte sequence on `side` starting at `start_offset`.
@@ -1584,22 +1673,37 @@ impl HexCompareSession {
         let nb = num_buckets as u128;
         let tr = total_rows as u128;
 
+        let lookahead = lookahead.clamp(1, 4096);
+        let min_sync = min_sync_bytes.clamp(1, 64);
+
         if total_rows <= full_row_limit {
             let mut total_counts = vec![0u64; num_buckets];
             let mut diff_counts = vec![0u64; num_buckets];
 
             const WINDOW_ROWS: usize = 256;
+            let max_window_bytes = WINDOW_ROWS.saturating_mul(bpr);
+            let buf_cap = max_window_bytes.saturating_add(lookahead + min_sync);
+            let mut l_buf = vec![0u8; buf_cap];
+            let mut r_buf = vec![0u8; buf_cap];
+            let mut scratch = ResyncScratch::default();
+
             let mut start_row = 0u64;
             while start_row < total_rows {
                 let rows_this = (total_rows - start_row).min(WINDOW_ROWS as u64) as usize;
                 let byte_start = start_row.saturating_mul(bpr as u64);
                 let max_bytes = rows_this.saturating_mul(bpr);
-                let chunks = self.resync_diff_window(
+                let read_len = max_bytes.saturating_add(lookahead + min_sync);
+                let ln = self.left.read_slice_into(byte_start, &mut l_buf[..read_len]);
+                let rn = self.right.read_slice_into(byte_start, &mut r_buf[..read_len]);
+                let chunks = resync_diff_buffers(
                     byte_start,
                     byte_start,
+                    &l_buf[..ln],
+                    &r_buf[..rn],
                     max_bytes,
                     lookahead,
-                    min_sync_bytes,
+                    min_sync,
+                    &mut scratch,
                 );
 
                 let mut emitted = 0usize;
@@ -1655,15 +1759,25 @@ impl HexCompareSession {
             }
         } else {
             let sample_bytes = (16 * bpr).min(4096);
+            let read_len = sample_bytes.saturating_add(lookahead + min_sync);
+            let mut l_buf = vec![0u8; read_len];
+            let mut r_buf = vec![0u8; read_len];
+            let mut scratch = ResyncScratch::default();
+
             for (b_idx, bucket) in buckets.iter_mut().enumerate() {
                 let sample_row = ((b_idx as u128) * tr / nb) as u64;
                 let byte_start = sample_row.saturating_mul(bpr as u64);
-                let chunks = self.resync_diff_window(
+                let ln = self.left.read_slice_into(byte_start, &mut l_buf[..read_len]);
+                let rn = self.right.read_slice_into(byte_start, &mut r_buf[..read_len]);
+                let chunks = resync_diff_buffers(
                     byte_start,
                     byte_start,
+                    &l_buf[..ln],
+                    &r_buf[..rn],
                     sample_bytes,
                     lookahead,
-                    min_sync_bytes,
+                    min_sync,
+                    &mut scratch,
                 );
                 let mut total_units = 0u64;
                 let mut diff_units = 0u64;
@@ -1736,7 +1850,7 @@ impl HexCompareSession {
     }
 }
 
-/// Streaming O(1)-RAM search over a [`HexDocument`].
+/// Streaming O(1)-RAM SIMD-accelerated search over a [`HexDocument`].
 pub fn search_document(
     doc: &HexDocument,
     query: &HexSearchQuery,
@@ -1750,14 +1864,18 @@ pub fn search_document(
     match query {
         HexSearchQuery::HexPattern(pat_str) => {
             let pattern = parse_hex_pattern(pat_str)?;
-            Ok(stream_search_masked(doc, &pattern, start_offset))
+            if pattern.iter().all(Option::is_some) {
+                let exact: Vec<u8> = pattern.into_iter().map(Option::unwrap).collect();
+                Ok(stream_search_exact(doc, &exact, start_offset))
+            } else {
+                Ok(stream_search_masked(doc, &pattern, start_offset))
+            }
         }
         HexSearchQuery::Bytes(bytes) => {
             if bytes.is_empty() {
                 return Err(DataError::InvalidHexPattern("search bytes empty".into()));
             }
-            let pattern: Vec<Option<u8>> = bytes.iter().copied().map(Some).collect();
-            Ok(stream_search_masked(doc, &pattern, start_offset))
+            Ok(stream_search_exact(doc, bytes, start_offset))
         }
         HexSearchQuery::Ascii {
             text,
@@ -1771,14 +1889,74 @@ pub fn search_document(
                 return Err(DataError::InvalidHexPattern("search text empty".into()));
             }
             if *case_sensitive {
-                let pattern: Vec<Option<u8>> = text.as_bytes().iter().copied().map(Some).collect();
-                Ok(stream_search_masked(doc, &pattern, start_offset))
+                Ok(stream_search_exact(doc, text.as_bytes(), start_offset))
             } else {
                 let needle = text.to_ascii_lowercase().into_bytes();
                 Ok(stream_search_ascii_ci(doc, &needle, start_offset))
             }
         }
     }
+}
+
+fn stream_search_exact(doc: &HexDocument, needle: &[u8], start_offset: u64) -> Option<u64> {
+    let pat_len = needle.len();
+    let total = doc.len();
+    if pat_len == 0 || total.saturating_sub(start_offset) < pat_len as u64 {
+        return None;
+    }
+
+    let finder = memchr::memmem::Finder::new(needle);
+
+    if let Some(data) = doc.unpatched_slice() {
+        let start = usize::try_from(start_offset).ok()?;
+        if start >= data.len() || data.len() - start < pat_len {
+            return None;
+        }
+        return finder
+            .find(&data[start..])
+            .map(|rel| start_offset + rel as u64);
+    }
+
+    const CHUNK: usize = 64 * 1024;
+    let step = CHUNK.max(pat_len);
+    let read_cap = step + pat_len - 1;
+    let mut buf = vec![0u8; read_cap];
+    let mut pos = start_offset;
+
+    while pos + pat_len as u64 <= total {
+        let read_len = ((total - pos) as usize).min(read_cap);
+        let n = doc.read_slice_into(pos, &mut buf[..read_len]);
+        if n < pat_len {
+            break;
+        }
+        if let Some(rel) = finder.find(&buf[..n]) {
+            return Some(pos + rel as u64);
+        }
+        if pos + n as u64 >= total {
+            break;
+        }
+        pos = pos.saturating_add(step as u64);
+    }
+    None
+}
+
+fn find_masked_in_slice(
+    haystack: &[u8],
+    pat_len: usize,
+    anchor_idx: usize,
+    anchor_byte: u8,
+    rest_checks: &[(usize, u8)],
+) -> Option<usize> {
+    if haystack.len() < pat_len {
+        return None;
+    }
+    let search_end = haystack.len() - pat_len + anchor_idx + 1;
+    let search_slice = &haystack[anchor_idx..search_end];
+    memchr::memchr_iter(anchor_byte, search_slice).find(|&i| {
+        rest_checks
+            .iter()
+            .all(|&(j, expected)| haystack[i + j] == expected)
+    })
 }
 
 fn stream_search_masked(
@@ -1792,32 +1970,77 @@ fn stream_search_masked(
         return None;
     }
 
+    let Some((anchor_idx, anchor_byte)) = pattern
+        .iter()
+        .enumerate()
+        .find_map(|(i, &opt)| opt.map(|b| (i, b)))
+    else {
+        // Pure wildcard pattern (`?? ?? ...`) matches immediately at `start_offset`.
+        return Some(start_offset);
+    };
+
+    let rest_checks: Vec<(usize, u8)> = pattern
+        .iter()
+        .enumerate()
+        .filter_map(|(j, &opt)| opt.filter(|_| j != anchor_idx).map(|b| (j, b)))
+        .collect();
+
+    if let Some(data) = doc.unpatched_slice() {
+        let start = usize::try_from(start_offset).ok()?;
+        if start >= data.len() || data.len() - start < pat_len {
+            return None;
+        }
+        return find_masked_in_slice(&data[start..], pat_len, anchor_idx, anchor_byte, &rest_checks)
+            .map(|rel| start_offset + rel as u64);
+    }
+
     const CHUNK: usize = 64 * 1024;
     let step = CHUNK.max(pat_len);
+    let read_cap = step + pat_len - 1;
+    let mut buf = vec![0u8; read_cap];
     let mut pos = start_offset;
 
     while pos + pat_len as u64 <= total {
-        let read_len = ((total - pos) as usize).min(step + pat_len - 1);
-        let buf = doc.read_slice(pos, read_len);
-        if buf.len() < pat_len {
+        let read_len = ((total - pos) as usize).min(read_cap);
+        let n = doc.read_slice_into(pos, &mut buf[..read_len]);
+        if n < pat_len {
             break;
         }
-        let max_i = buf.len() - pat_len;
-        for i in 0..=max_i {
-            let mut matched = true;
-            for (j, &expected) in pattern.iter().enumerate() {
-                if let Some(b) = expected
-                    && buf[i + j] != b
-                {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                return Some(pos + i as u64);
-            }
+        if let Some(rel) =
+            find_masked_in_slice(&buf[..n], pat_len, anchor_idx, anchor_byte, &rest_checks)
+        {
+            return Some(pos + rel as u64);
+        }
+        if pos + n as u64 >= total {
+            break;
         }
         pos = pos.saturating_add(step as u64);
+    }
+    None
+}
+
+fn find_ascii_ci_in_slice(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let pat_len = needle_lower.len();
+    if pat_len == 0 || haystack.len() < pat_len {
+        return None;
+    }
+    let search_slice = &haystack[..haystack.len() - pat_len + 1];
+    let b0 = needle_lower[0];
+    let tail = &needle_lower[1..];
+
+    if b0.is_ascii_lowercase() {
+        let b0_upper = b0.to_ascii_uppercase();
+        for i in memchr::memchr2_iter(b0, b0_upper, search_slice) {
+            if haystack[i + 1..i + pat_len].eq_ignore_ascii_case(tail) {
+                return Some(i);
+            }
+        }
+    } else {
+        for i in memchr::memchr_iter(b0, search_slice) {
+            if haystack[i + 1..i + pat_len].eq_ignore_ascii_case(tail) {
+                return Some(i);
+            }
+        }
     }
     None
 }
@@ -1829,32 +2052,391 @@ fn stream_search_ascii_ci(doc: &HexDocument, needle_lower: &[u8], start_offset: 
         return None;
     }
 
+    if let Some(data) = doc.unpatched_slice() {
+        let start = usize::try_from(start_offset).ok()?;
+        if start >= data.len() || data.len() - start < pat_len {
+            return None;
+        }
+        return find_ascii_ci_in_slice(&data[start..], needle_lower)
+            .map(|rel| start_offset + rel as u64);
+    }
+
     const CHUNK: usize = 64 * 1024;
     let step = CHUNK.max(pat_len);
+    let read_cap = step + pat_len - 1;
+    let mut buf = vec![0u8; read_cap];
     let mut pos = start_offset;
 
     while pos + pat_len as u64 <= total {
-        let read_len = ((total - pos) as usize).min(step + pat_len - 1);
-        let buf = doc.read_slice(pos, read_len);
-        if buf.len() < pat_len {
+        let read_len = ((total - pos) as usize).min(read_cap);
+        let n = doc.read_slice_into(pos, &mut buf[..read_len]);
+        if n < pat_len {
             break;
         }
-        let max_i = buf.len() - pat_len;
-        for i in 0..=max_i {
-            let mut matched = true;
-            for (j, &expected) in needle_lower.iter().enumerate() {
-                if buf[i + j].to_ascii_lowercase() != expected {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                return Some(pos + i as u64);
-            }
+        if let Some(rel) = find_ascii_ci_in_slice(&buf[..n], needle_lower) {
+            return Some(pos + rel as u64);
+        }
+        if pos + n as u64 >= total {
+            break;
         }
         pos = pos.saturating_add(step as u64);
     }
     None
+}
+
+const RESYNC_TABLE_BITS: usize = 12;
+const RESYNC_TABLE_SIZE: usize = 1 << RESYNC_TABLE_BITS;
+const RESYNC_NONE: u32 = u32::MAX;
+const RESYNC_MAX_PROBES: usize = 64;
+
+#[derive(Default)]
+struct ResyncScratch {
+    head_l: Vec<u32>,
+    head_r: Vec<u32>,
+    next_l: Vec<u32>,
+    next_r: Vec<u32>,
+}
+
+impl ResyncScratch {
+    fn build_index(&mut self, left_buf: &[u8], right_buf: &[u8], min_sync: usize) {
+        if self.head_l.len() != RESYNC_TABLE_SIZE {
+            self.head_l.resize(RESYNC_TABLE_SIZE, RESYNC_NONE);
+            self.head_r.resize(RESYNC_TABLE_SIZE, RESYNC_NONE);
+        } else {
+            self.head_l.fill(RESYNC_NONE);
+            self.head_r.fill(RESYNC_NONE);
+        }
+
+        let l_count = left_buf.len().saturating_add(1).saturating_sub(min_sync);
+        self.next_l.resize(l_count, RESYNC_NONE);
+        for pos in (0..l_count).rev() {
+            let h = resync_anchor_hash(left_buf, pos, min_sync);
+            self.next_l[pos] = self.head_l[h];
+            self.head_l[h] = pos as u32;
+        }
+
+        let r_count = right_buf.len().saturating_add(1).saturating_sub(min_sync);
+        self.next_r.resize(r_count, RESYNC_NONE);
+        for pos in (0..r_count).rev() {
+            let h = resync_anchor_hash(right_buf, pos, min_sync);
+            self.next_r[pos] = self.head_r[h];
+            self.head_r[h] = pos as u32;
+        }
+    }
+
+    /// Find smallest `d` in `1..=max_d` where `left_buf[li..li+min_sync] == right_buf[ri+d..ri+d+min_sync]`.
+    fn find_earliest_in_right(
+        &mut self,
+        left_buf: &[u8],
+        li: usize,
+        right_buf: &[u8],
+        ri: usize,
+        max_d: usize,
+        min_sync: usize,
+    ) -> Option<usize> {
+        if li + min_sync > left_buf.len() || ri + 1 + min_sync > right_buf.len() {
+            return None;
+        }
+        let h = resync_anchor_hash(left_buf, li, min_sync);
+        let mut head = self.head_r[h];
+        while head != RESYNC_NONE && (head as usize) <= ri {
+            head = self.next_r[head as usize];
+        }
+        self.head_r[h] = head;
+
+        let mut p = head;
+        let mut probes = 0usize;
+        while p != RESYNC_NONE && probes < RESYNC_MAX_PROBES {
+            let pos = p as usize;
+            let d = pos - ri;
+            if d > max_d {
+                break;
+            }
+            if matches_run(left_buf, li, right_buf, pos, min_sync) {
+                return Some(d);
+            }
+            p = self.next_r[pos];
+            probes += 1;
+        }
+        None
+    }
+
+    /// Find smallest `d` in `1..=max_d` where `left_buf[li+d..li+d+min_sync] == right_buf[ri..ri+min_sync]`.
+    fn find_earliest_in_left(
+        &mut self,
+        left_buf: &[u8],
+        li: usize,
+        right_buf: &[u8],
+        ri: usize,
+        max_d: usize,
+        min_sync: usize,
+    ) -> Option<usize> {
+        if ri + min_sync > right_buf.len() || li + 1 + min_sync > left_buf.len() {
+            return None;
+        }
+        let h = resync_anchor_hash(right_buf, ri, min_sync);
+        let mut head = self.head_l[h];
+        while head != RESYNC_NONE && (head as usize) <= li {
+            head = self.next_l[head as usize];
+        }
+        self.head_l[h] = head;
+
+        let mut p = head;
+        let mut probes = 0usize;
+        while p != RESYNC_NONE && probes < RESYNC_MAX_PROBES {
+            let pos = p as usize;
+            let d = pos - li;
+            if d > max_d {
+                break;
+            }
+            if matches_run(left_buf, pos, right_buf, ri, min_sync) {
+                return Some(d);
+            }
+            p = self.next_l[pos];
+            probes += 1;
+        }
+        None
+    }
+}
+
+#[inline]
+fn resync_anchor_hash(buf: &[u8], pos: usize, min_sync: usize) -> usize {
+    let key: u32 = if min_sync >= 4 {
+        let first = u32::from_ne_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        if min_sync > 4 {
+            let end = pos + min_sync - 4;
+            let last = u32::from_ne_bytes([buf[end], buf[end + 1], buf[end + 2], buf[end + 3]]);
+            first ^ last.rotate_left(13)
+        } else {
+            first
+        }
+    } else {
+        let mut k = 0u32;
+        for i in 0..min_sync {
+            k = (k << 8) | (buf[pos + i] as u32);
+        }
+        k
+    };
+    ((key.wrapping_mul(0x9E37_79B1)) >> (32 - RESYNC_TABLE_BITS)) as usize
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resync_diff_buffers(
+    left_start: u64,
+    right_start: u64,
+    left_buf: &[u8],
+    right_buf: &[u8],
+    max_bytes: usize,
+    lookahead: usize,
+    min_sync: usize,
+    scratch: &mut ResyncScratch,
+) -> Vec<HexResyncChunk> {
+    let mut chunks: Vec<HexResyncChunk> = Vec::new();
+    let (mut li, mut ri) = (0usize, 0usize);
+    let mut emitted = 0usize;
+    let mut index_built = false;
+    let mut miss_streak = 0u32;
+
+    while emitted < max_bytes && (li < left_buf.len() || ri < right_buf.len()) {
+        // Equal run (with full-remaining SIMD fast path)
+        if li < left_buf.len() && ri < right_buf.len() && left_buf[li] == right_buf[ri] {
+            miss_streak = 0;
+            let rem = (max_bytes - emitted)
+                .min(left_buf.len() - li)
+                .min(right_buf.len() - ri);
+            let start_l = li;
+            let start_r = ri;
+            if left_buf[li..li + rem] == right_buf[ri..ri + rem] {
+                li += rem;
+                ri += rem;
+                emitted += rem;
+            } else {
+                let mut eq_len = 0usize;
+                while eq_len < rem && left_buf[li + eq_len] == right_buf[ri + eq_len] {
+                    eq_len += 1;
+                }
+                li += eq_len;
+                ri += eq_len;
+                emitted += eq_len;
+            }
+            push_or_merge_chunk(
+                &mut chunks,
+                HexResyncChunk {
+                    status: HexByteStatus::Equal,
+                    left_offset: left_start + start_l as u64,
+                    right_offset: right_start + start_r as u64,
+                    left_len: li - start_l,
+                    right_len: ri - start_r,
+                },
+            );
+            continue;
+        }
+
+        // One side exhausted
+        if li >= left_buf.len() {
+            let take = (right_buf.len() - ri).min(max_bytes - emitted);
+            push_or_merge_chunk(
+                &mut chunks,
+                HexResyncChunk {
+                    status: HexByteStatus::RightOnly,
+                    left_offset: left_start + li as u64,
+                    right_offset: right_start + ri as u64,
+                    left_len: 0,
+                    right_len: take,
+                },
+            );
+            break;
+        }
+        if ri >= right_buf.len() {
+            let take = (left_buf.len() - li).min(max_bytes - emitted);
+            push_or_merge_chunk(
+                &mut chunks,
+                HexResyncChunk {
+                    status: HexByteStatus::LeftOnly,
+                    left_offset: left_start + li as u64,
+                    right_offset: right_start + ri as u64,
+                    left_len: take,
+                    right_len: 0,
+                },
+            );
+            break;
+        }
+
+        // Lazily build the 4-byte anchor hash chains on first divergence.
+        if !index_built {
+            scratch.build_index(left_buf, right_buf, min_sync);
+            index_built = true;
+        }
+
+        let max_d = lookahead.min((left_buf.len() - li).max(right_buf.len() - ri));
+        let d_ins = scratch.find_earliest_in_right(left_buf, li, right_buf, ri, max_d, min_sync);
+        let d_del = scratch.find_earliest_in_left(left_buf, li, right_buf, ri, max_d, min_sync);
+
+        let shift_best = match (d_ins, d_del) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        // Only search for an in-place modification anchor strictly closer than a found shift;
+        // when neither shift exists, advancing in lockstep merges consecutive Modified bytes
+        // and naturally re-enters the Equal branch as soon as streams match again.
+        let mut best_sync: Option<(usize, usize)> = None;
+        if let Some(limit) = shift_best {
+            let max_mod = (limit - 1)
+                .min(left_buf.len().saturating_sub(li + min_sync))
+                .min(right_buf.len().saturating_sub(ri + min_sync));
+            let mut d_mod = None;
+            for d in 1..=max_mod {
+                if left_buf[li + d] == right_buf[ri + d]
+                    && matches_run(left_buf, li + d, right_buf, ri + d, min_sync)
+                {
+                    d_mod = Some(d);
+                    break;
+                }
+            }
+            if let Some(dm) = d_mod {
+                best_sync = Some((dm, dm));
+            } else if d_ins.is_some_and(|di| di == limit) {
+                best_sync = Some((0, limit));
+            } else {
+                best_sync = Some((limit, 0));
+            }
+        }
+
+        match best_sync {
+            Some((0, ins)) => {
+                miss_streak = 0;
+                let take = ins.min(max_bytes - emitted);
+                push_or_merge_chunk(
+                    &mut chunks,
+                    HexResyncChunk {
+                        status: HexByteStatus::Inserted,
+                        left_offset: left_start + li as u64,
+                        right_offset: right_start + ri as u64,
+                        left_len: 0,
+                        right_len: take,
+                    },
+                );
+                ri += take;
+                emitted += take;
+            }
+            Some((del, 0)) => {
+                miss_streak = 0;
+                let take = del.min(max_bytes - emitted);
+                push_or_merge_chunk(
+                    &mut chunks,
+                    HexResyncChunk {
+                        status: HexByteStatus::Deleted,
+                        left_offset: left_start + li as u64,
+                        right_offset: right_start + ri as u64,
+                        left_len: take,
+                        right_len: 0,
+                    },
+                );
+                li += take;
+                emitted += take;
+            }
+            Some((dl, dr)) => {
+                miss_streak = 0;
+                let take = dl.min(dr).min(max_bytes - emitted);
+                push_or_merge_chunk(
+                    &mut chunks,
+                    HexResyncChunk {
+                        status: HexByteStatus::Modified,
+                        left_offset: left_start + li as u64,
+                        right_offset: right_start + ri as u64,
+                        left_len: take,
+                        right_len: take,
+                    },
+                );
+                li += take;
+                ri += take;
+                emitted += take;
+            }
+            None => {
+                // Exponential backoff when no sync anchor exists in lookahead, stopping early
+                // on the first aligned matching byte so equal runs are never skipped.
+                let max_step = (max_bytes - emitted)
+                    .min(left_buf.len() - li)
+                    .min(right_buf.len() - ri);
+                let backoff_cap = (lookahead / 8).clamp(1, 64);
+                let target_step = if miss_streak < 8 {
+                    1
+                } else {
+                    (1usize << (miss_streak - 7).min(6)).min(backoff_cap)
+                }
+                .min(max_step);
+
+                let mut step = 1usize;
+                while step < target_step && left_buf[li + step] != right_buf[ri + step] {
+                    step += 1;
+                }
+
+                push_or_merge_chunk(
+                    &mut chunks,
+                    HexResyncChunk {
+                        status: HexByteStatus::Modified,
+                        left_offset: left_start + li as u64,
+                        right_offset: right_start + ri as u64,
+                        left_len: step,
+                        right_len: step,
+                    },
+                );
+                li += step;
+                ri += step;
+                emitted += step;
+                if li < left_buf.len() && ri < right_buf.len() && left_buf[li] == right_buf[ri] {
+                    miss_streak = 0;
+                } else {
+                    miss_streak = miss_streak.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    chunks
 }
 
 fn matches_run(a: &[u8], a_off: usize, b: &[u8], b_off: usize, len: usize) -> bool {
@@ -2231,5 +2813,143 @@ mod tests {
         assert!(buckets.iter().any(|b| b.has_added), "expected inserted/right-only bytes");
         assert!(buckets.iter().any(|b| b.has_modified), "expected modified bytes");
         assert!(!buckets[0].has_diff(), "identical header should remain clean");
+    }
+
+    #[test]
+    fn resync_incompressible_differing_data_completes_fast_without_freeze() {
+        use std::time::Instant;
+
+        // Deterministic xorshift64 pseudo-random incompressible buffers (64 KiB each).
+        let gen_random = |mut state: u64, len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.push((state & 0xFF) as u8);
+            }
+            out
+        };
+
+        let left_bytes = gen_random(0x1234_5678_9ABC_DEF0, 64 * 1024);
+        let right_bytes = gen_random(0xFEDC_BA98_7654_3210, 64 * 1024);
+
+        let mut session = HexCompareSession::new(
+            HexDocument::from_bytes(left_bytes),
+            HexDocument::from_bytes(right_bytes),
+        );
+        session.set_mode(HexDiffMode::Resync {
+            lookahead: 4096,
+            min_sync_bytes: 4,
+        });
+
+        let t0 = Instant::now();
+        let chunks = session.resync_diff_window(0, 0, 4096, 4096, 4);
+        let rows = session.row_window(0, 16);
+        let overview = session.compute_overview_buckets(64);
+        let elapsed = t0.elapsed();
+
+        assert!(!chunks.is_empty());
+        assert_eq!(rows.len(), 16);
+        assert!(rows.iter().all(|r| r.has_diff));
+        assert_eq!(overview.len(), 64);
+        assert!(overview.iter().all(|b| b.has_diff()));
+        assert!(
+            elapsed.as_secs() < 5,
+            "resync on 64 KiB incompressible data + overview should finish in milliseconds, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn search_document_exact_masked_ci_and_diff_jump_parity_across_chunks_and_patches() {
+        // Construct a 140 KiB document with needles spanning the 64 KiB chunk boundary (65_536).
+        let len = 140 * 1024usize;
+        let mut data = vec![0x11u8; len];
+        let boundary_off = 65_534usize; // crosses 65_536 boundary
+        data[boundary_off..boundary_off + 6].copy_from_slice(b"HeLLo!");
+        let tail_off = 135_000usize;
+        data[tail_off..tail_off + 5].copy_from_slice(&[0xDE, 0xAD, 0x42, 0xBE, 0xEF]);
+
+        let unpatched = HexDocument::from_bytes(data.clone());
+        let mut patched = HexDocument::from_bytes(data.clone());
+        // Patch an unrelated byte at offset 10 to force the buffered `read_slice_into` path.
+        patched.set_byte(10, 0x99).unwrap();
+
+        let queries: Vec<(HexSearchQuery, Option<u64>)> = vec![
+            (HexSearchQuery::Bytes(b"HeLLo!".to_vec()), Some(boundary_off as u64)),
+            (
+                HexSearchQuery::HexPattern("DE AD 42 BE EF".into()),
+                Some(tail_off as u64),
+            ),
+            (
+                HexSearchQuery::HexPattern("DE ?? 42 ?? EF".into()),
+                Some(tail_off as u64),
+            ),
+            (
+                HexSearchQuery::HexPattern("?? AD ?? BE".into()),
+                Some(tail_off as u64),
+            ),
+            (HexSearchQuery::HexPattern("?? ??".into()), Some(5)),
+            (
+                HexSearchQuery::Ascii {
+                    text: "hello!".into(),
+                    case_sensitive: false,
+                },
+                Some(boundary_off as u64),
+            ),
+            (
+                HexSearchQuery::Utf8 {
+                    text: "HeLLo!".into(),
+                    case_sensitive: true,
+                },
+                Some(boundary_off as u64),
+            ),
+            (
+                HexSearchQuery::Ascii {
+                    text: "hello!".into(),
+                    case_sensitive: true,
+                },
+                None,
+            ),
+        ];
+
+        for (q, expected) in &queries {
+            let start = if matches!(q, HexSearchQuery::HexPattern(s) if s == "?? ??") {
+                5
+            } else {
+                0
+            };
+            assert_eq!(search_document(&unpatched, q, start).unwrap(), *expected, "unpatched {q:?}");
+            assert_eq!(search_document(&patched, q, start).unwrap(), *expected, "patched {q:?}");
+        }
+
+        // Verify chunked first/next/prev_diff_offset across multi-64KiB equal gaps,
+        // multi-byte diff runs, and length-tail diffs (both unpatched and patched).
+        let mut right_data = data.clone();
+        right_data[100] ^= 0xFF;
+        right_data[101] ^= 0xFF;
+        right_data[102] ^= 0xFF;
+        right_data[131_072] ^= 0xAA; // 2 chunks later
+        right_data.extend_from_slice(&[0x77, 0x88, 0x99]); // length tail
+
+        let mut sess = HexCompareSession::new(
+            HexDocument::from_bytes(data),
+            HexDocument::from_bytes(right_data),
+        );
+        for pass in 0..2 {
+            if pass == 1 {
+                // Force patched path while keeping byte values identical
+                sess.left.set_byte(100, sess.left.byte_at(100).unwrap() ^ 1).unwrap();
+            }
+            assert_eq!(sess.first_diff_offset(), Some(100));
+            assert_eq!(sess.next_diff_offset(100), Some(131_072));
+            assert_eq!(sess.next_diff_offset(101), Some(131_072));
+            assert_eq!(sess.next_diff_offset(131_072), Some(len as u64));
+            assert_eq!(sess.next_diff_offset(len as u64), None);
+            assert_eq!(sess.prev_diff_offset(len as u64 + 2), Some(131_072));
+            assert_eq!(sess.prev_diff_offset(131_072), Some(100));
+            assert_eq!(sess.prev_diff_offset(102), None);
+            assert_eq!(sess.prev_diff_offset(100), None);
+        }
     }
 }

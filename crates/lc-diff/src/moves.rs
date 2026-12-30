@@ -71,70 +71,101 @@ pub fn detect_moves(
     let min_chars = config.min_non_whitespace_chars;
     let min_sim = config.min_similarity.clamp(0.1, 1.0);
 
-    // Collect deleted and inserted ranges tagged with their originating hunk index.
-    let del_blocks: Vec<(usize, Range<usize>)> = hunks
+    // Collect deleted and inserted ranges tagged with their originating hunk index,
+    // normalizing ONLY lines that belong to changed hunks (avoiding O(total_file_lines) allocs).
+    struct BlockData {
+        hunk_idx: usize,
+        range: Range<usize>,
+        norm: Vec<String>,
+        non_ws_prefix: Vec<usize>,
+        total_non_ws: usize,
+    }
+
+    let build_block = |hunk_idx: usize, range: Range<usize>, lines: &[&str]| -> BlockData {
+        let len = range.len();
+        let mut norm = Vec::with_capacity(len);
+        let mut non_ws_prefix = Vec::with_capacity(len + 1);
+        non_ws_prefix.push(0);
+        let mut running = 0usize;
+        for &line in &lines[range.clone()] {
+            running += line.chars().filter(|c| !c.is_whitespace()).count();
+            non_ws_prefix.push(running);
+            norm.push(normalize_for_move(line));
+        }
+        BlockData {
+            hunk_idx,
+            range,
+            norm,
+            non_ws_prefix,
+            total_non_ws: running,
+        }
+    };
+
+    let del_blocks: Vec<BlockData> = hunks
         .iter()
         .enumerate()
         .filter(|(_, h)| !h.left_range.is_empty() && h.left_range.end <= left_lines.len())
-        .map(|(idx, h)| (idx, h.left_range.clone()))
+        .map(|(idx, h)| build_block(idx, h.left_range.clone(), left_lines))
         .collect();
 
-    let ins_blocks: Vec<(usize, Range<usize>)> = hunks
+    let ins_blocks: Vec<BlockData> = hunks
         .iter()
         .enumerate()
         .filter(|(_, h)| !h.right_range.is_empty() && h.right_range.end <= right_lines.len())
-        .map(|(idx, h)| (idx, h.right_range.clone()))
+        .map(|(idx, h)| build_block(idx, h.right_range.clone(), right_lines))
         .collect();
 
     if del_blocks.is_empty() || ins_blocks.is_empty() {
         return Vec::new();
     }
 
-    let left_norm: Vec<String> = left_lines.iter().map(|s| normalize_for_move(s)).collect();
-    let right_norm: Vec<String> = right_lines.iter().map(|s| normalize_for_move(s)).collect();
+    // Precompute Stage 1 eligible blocks & signature sets ONCE before the outer loop.
+    let ins_stage1: Vec<(usize, HashSet<&str>)> = ins_blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.range.len() >= min_lines && b.total_non_ws >= min_chars)
+        .map(|(idx, b)| (idx, block_line_set(&b.norm)))
+        .collect();
 
     let mut candidates: Vec<CandidateMove> = Vec::new();
 
     // Stage 1: Whole-hunk fuzzy & exact matching between distinct hunks.
-    for &(del_hunk_idx, ref del_range) in &del_blocks {
-        if del_range.len() < min_lines {
+    // Cap pair budget on huge multi-thousand-hunk diffs; Stage 2's hash index handles exact moves in O(N).
+    const MAX_STAGE1_PAIR_CHECKS: usize = 65_536;
+    let mut stage1_checks = 0usize;
+
+    'stage1: for del in &del_blocks {
+        if del.range.len() < min_lines || del.total_non_ws < min_chars {
             continue;
         }
-        let del_chars = count_non_ws_chars(&left_lines[del_range.clone()]);
-        if del_chars < min_chars {
-            continue;
-        }
-        let del_sig = block_line_set(&left_norm[del_range.clone()]);
+        let del_sig = block_line_set(&del.norm);
 
-        for &(ins_hunk_idx, ref ins_range) in &ins_blocks {
-            if del_hunk_idx == ins_hunk_idx || ins_range.len() < min_lines {
+        for &(ins_idx, ref ins_sig) in &ins_stage1 {
+            let ins = &ins_blocks[ins_idx];
+            if del.hunk_idx == ins.hunk_idx {
                 continue;
             }
-            // Fast length ratio filter before full LCS computation.
-            let min_len = del_range.len().min(ins_range.len());
-            let max_len = del_range.len().max(ins_range.len());
-            if (2.0 * min_len as f32) / ((del_range.len() + ins_range.len()) as f32) < min_sim {
+            // Fast length ratio filter before overlap / LCS computation.
+            let min_len = del.range.len().min(ins.range.len());
+            let max_len = del.range.len().max(ins.range.len());
+            if (2.0 * min_len as f32) / ((del.range.len() + ins.range.len()) as f32) < min_sim {
                 continue;
             }
-            let ins_chars = count_non_ws_chars(&right_lines[ins_range.clone()]);
-            if ins_chars < min_chars {
-                continue;
+            stage1_checks += 1;
+            if stage1_checks > MAX_STAGE1_PAIR_CHECKS {
+                break 'stage1;
             }
 
-            // Fast set overlap pre-filter.
-            let ins_sig = block_line_set(&right_norm[ins_range.clone()]);
-            if quick_overlap_upper_bound(&del_sig, &ins_sig) < min_sim * 0.85 {
+            // Fast set overlap pre-filter using precomputed `ins_sig`.
+            if quick_overlap_upper_bound(&del_sig, ins_sig) < min_sim * 0.85 {
                 continue;
             }
 
-            let sim = block_similarity(
-                &left_norm[del_range.clone()],
-                &right_norm[ins_range.clone()],
-            );
+            let sim = block_similarity(&del.norm, &ins.norm);
             if sim >= min_sim {
                 candidates.push(CandidateMove {
-                    source_range: del_range.clone(),
-                    dest_range: ins_range.clone(),
+                    source_range: del.range.clone(),
+                    dest_range: ins.range.clone(),
                     similarity: sim,
                     line_count: max_len,
                 });
@@ -143,61 +174,71 @@ pub fn detect_moves(
     }
 
     // Stage 2: Sub-block exact normalized run matching for moved blocks embedded inside larger hunks.
-    let mut ins_line_index: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
-    for &(ins_hunk_idx, ref ins_range) in &ins_blocks {
-        for r_line in ins_range.clone() {
-            let key = right_norm[r_line].as_str();
-            if !key.is_empty() {
-                ins_line_index
-                    .entry(key)
-                    .or_default()
-                    .push((ins_hunk_idx, r_line));
+    // Cap posting frequency per normalized line (<= 32) so ubiquitous lines like `}` or `return;`
+    // never cause quadratic scanning.
+    const MAX_STAGE2_POSTING_FREQ: usize = 32;
+    enum PostingList {
+        Entries(Vec<(usize, usize)>),
+        Saturated,
+    }
+
+    let mut ins_line_index: HashMap<&str, PostingList> = HashMap::new();
+    for (ins_idx, ins) in ins_blocks.iter().enumerate() {
+        for (r_off, key) in ins.norm.iter().enumerate() {
+            if key.is_empty() {
+                continue;
+            }
+            match ins_line_index.get_mut(key.as_str()) {
+                Some(PostingList::Saturated) => {}
+                Some(PostingList::Entries(vec)) => {
+                    if vec.len() >= MAX_STAGE2_POSTING_FREQ {
+                        ins_line_index.insert(key.as_str(), PostingList::Saturated);
+                    } else {
+                        vec.push((ins_idx, r_off));
+                    }
+                }
+                None => {
+                    ins_line_index.insert(
+                        key.as_str(),
+                        PostingList::Entries(vec![(ins_idx, r_off)]),
+                    );
+                }
             }
         }
     }
 
-    // Build quick lookup from right_line -> its hunk end boundary.
-    let mut right_hunk_bounds: HashMap<usize, (usize, usize)> = HashMap::new();
-    for &(ins_hunk_idx, ref ins_range) in &ins_blocks {
-        for r_line in ins_range.clone() {
-            right_hunk_bounds.insert(r_line, (ins_hunk_idx, ins_range.end));
-        }
-    }
-
-    for &(del_hunk_idx, ref del_range) in &del_blocks {
-        let mut l_line = del_range.start;
-        while l_line < del_range.end {
-            let key = left_norm[l_line].as_str();
+    for del in &del_blocks {
+        let mut l_off = 0usize;
+        let del_len = del.norm.len();
+        while l_off < del_len {
+            let key = del.norm[l_off].as_str();
             if key.is_empty() {
-                l_line += 1;
+                l_off += 1;
                 continue;
             }
 
             let mut best_run: Option<(Range<usize>, Range<usize>)> = None;
-            if let Some(matches) = ins_line_index.get(key) {
-                for &(ins_hunk_idx, r_start) in matches {
-                    if ins_hunk_idx == del_hunk_idx {
+            if let Some(PostingList::Entries(matches)) = ins_line_index.get(key) {
+                for &(ins_idx, r_off) in matches {
+                    let ins = &ins_blocks[ins_idx];
+                    if ins.hunk_idx == del.hunk_idx {
                         continue;
                     }
-                    let Some(&(_, r_hunk_end)) = right_hunk_bounds.get(&r_start) else {
-                        continue;
-                    };
+                    let max_run = (del_len - l_off).min(ins.norm.len() - r_off);
                     let mut len = 1usize;
-                    while l_line + len < del_range.end
-                        && r_start + len < r_hunk_end
-                        && left_norm[l_line + len] == right_norm[r_start + len]
-                    {
+                    while len < max_run && del.norm[l_off + len] == ins.norm[r_off + len] {
                         len += 1;
                     }
                     if len >= min_lines {
-                        let candidate_l = l_line..l_line + len;
-                        let candidate_r = r_start..r_start + len;
-                        if count_non_ws_chars(&left_lines[candidate_l.clone()]) >= min_chars {
+                        let non_ws = del.non_ws_prefix[l_off + len] - del.non_ws_prefix[l_off];
+                        if non_ws >= min_chars {
                             let is_better = best_run
                                 .as_ref()
-                                .is_none_or(|(bl, _)| candidate_l.len() > bl.len());
+                                .is_none_or(|(bl, _)| len > bl.len());
                             if is_better {
-                                best_run = Some((candidate_l, candidate_r));
+                                let l_abs = del.range.start + l_off;
+                                let r_abs = ins.range.start + r_off;
+                                best_run = Some((l_abs..l_abs + len, r_abs..r_abs + len));
                             }
                         }
                     }
@@ -212,9 +253,9 @@ pub fn detect_moves(
                     dest_range: dst,
                     similarity: 1.0,
                 });
-                l_line += advance;
+                l_off += advance;
             } else {
-                l_line += 1;
+                l_off += 1;
             }
         }
     }
@@ -263,14 +304,16 @@ pub fn detect_moves(
 }
 
 fn normalize_for_move(line: &str) -> String {
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn count_non_ws_chars(lines: &[&str]) -> usize {
-    lines
-        .iter()
-        .map(|l| l.chars().filter(|c| !c.is_whitespace()).count())
-        .sum()
+    let mut out = String::with_capacity(line.len().min(128));
+    let mut first = true;
+    for word in line.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(word);
+        first = false;
+    }
+    out
 }
 
 fn block_line_set(lines: &[String]) -> HashSet<&str> {

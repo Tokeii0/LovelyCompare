@@ -3,14 +3,17 @@
 //! binary builder for tests and interactive demos.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use lc_core::DiffKind;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
 
 use crate::smali::{
-    DexFieldRef, DexMethodRef, DexTables, SmaliMethodInput, disassemble_method,
-    instruction_width_units,
+    DexSymbolResolver, SmaliMethodInput, disassemble_method_with, escape_smali_string_into,
+    hash_insns_opcodes_and_symbolic, instruction_width_units,
 };
 use crate::{ApkError, ApkResult};
 
@@ -45,6 +48,338 @@ pub struct DexFieldInfo {
     pub is_static: bool,
 }
 
+/// Transparent wrapper whose contents are skipped during serde and ignored in `PartialEq`/`Eq`
+/// so internal lazy-disassembly caches never affect JSON round-trip equality.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IgnoredInEq<T>(pub(crate) T);
+
+impl<T> PartialEq for IgnoredInEq<T> {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<T> Eq for IgnoredInEq<T> {}
+
+/// Compact pointer to a method's `code_item` inside an owning `LazyDexStore` for on-demand
+/// Smali disassembly of only the ~1–3% added/removed/modified methods.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LazyMethodCode {
+    pub(crate) dex_idx: usize,
+    pub(crate) code_off: u32,
+    pub(crate) method_idx: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IndexedFieldId {
+    pub(crate) class_idx: u16,
+    pub(crate) type_idx: u16,
+    pub(crate) name_idx: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IndexedMethodId {
+    pub(crate) class_idx: u16,
+    pub(crate) proto_idx: u16,
+    pub(crate) name_idx: u32,
+}
+
+/// Compact zero-clone DEX reference tables indexing into `strings`/`type_string_idxs`/`proto_raw`
+/// by integer IDs instead of duplicating hundreds of thousands of `String`s.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedDexTables {
+    pub(crate) strings: Vec<String>,
+    pub(crate) type_string_idxs: Vec<u32>,
+    pub(crate) proto_raw: Vec<String>,
+    pub(crate) fields: Vec<IndexedFieldId>,
+    pub(crate) methods: Vec<IndexedMethodId>,
+}
+
+/// Borrowed view used during `parse_dex_file` before `strings` is moved into `ParsedDexFile`.
+struct IndexedDexTablesRef<'a> {
+    strings: &'a [String],
+    type_string_idxs: &'a [u32],
+    proto_raw: &'a [String],
+    fields: &'a [IndexedFieldId],
+    methods: &'a [IndexedMethodId],
+}
+
+impl IndexedDexTablesRef<'_> {
+    #[inline]
+    fn type_desc(&self, type_idx: usize) -> Option<&str> {
+        let s_idx = *self.type_string_idxs.get(type_idx)? as usize;
+        self.strings.get(s_idx).map(String::as_str)
+    }
+
+    #[inline]
+    fn str_at(&self, str_idx: usize) -> Option<&str> {
+        self.strings.get(str_idx).map(String::as_str)
+    }
+}
+
+impl IndexedDexTables {
+    #[inline]
+    fn as_ref(&self) -> IndexedDexTablesRef<'_> {
+        IndexedDexTablesRef {
+            strings: &self.strings,
+            type_string_idxs: &self.type_string_idxs,
+            proto_raw: &self.proto_raw,
+            fields: &self.fields,
+            methods: &self.methods,
+        }
+    }
+}
+
+impl DexSymbolResolver for IndexedDexTablesRef<'_> {
+    fn write_string(&self, out: &mut String, idx: usize) {
+        match self.str_at(idx) {
+            Some(s) => {
+                out.push('"');
+                escape_smali_string_into(s, out);
+                out.push('"');
+            }
+            None => {
+                let _ = write!(out, "string@{idx} # out-of-bounds");
+            }
+        }
+    }
+
+    fn write_type(&self, out: &mut String, idx: usize) {
+        match self.type_desc(idx) {
+            Some(t) if !t.is_empty() => out.push_str(t),
+            _ => {
+                let _ = write!(out, "type@{idx}");
+            }
+        }
+    }
+
+    fn write_proto(&self, out: &mut String, idx: usize) {
+        match self.proto_raw.get(idx) {
+            Some(p) if !p.is_empty() => out.push_str(p),
+            _ => {
+                let _ = write!(out, "proto@{idx}");
+            }
+        }
+    }
+
+    fn write_field(&self, out: &mut String, idx: usize) {
+        match self.fields.get(idx) {
+            Some(f) => {
+                match self.type_desc(usize::from(f.class_idx)) {
+                    Some(c) if !c.is_empty() => out.push_str(c),
+                    _ => {
+                        let _ = write!(out, "type@{}", f.class_idx);
+                    }
+                }
+                out.push_str("->");
+                if let Some(name) = self.str_at(f.name_idx as usize) {
+                    out.push_str(name);
+                }
+                out.push(':');
+                match self.type_desc(usize::from(f.type_idx)) {
+                    Some(t) if !t.is_empty() => out.push_str(t),
+                    _ => {
+                        let _ = write!(out, "type@{}", f.type_idx);
+                    }
+                }
+            }
+            None => {
+                let _ = write!(out, "field@{idx}");
+            }
+        }
+    }
+
+    fn write_method(&self, out: &mut String, idx: usize) {
+        match self.methods.get(idx) {
+            Some(m) => {
+                match self.type_desc(usize::from(m.class_idx)) {
+                    Some(c) if !c.is_empty() => out.push_str(c),
+                    _ => {
+                        let _ = write!(out, "type@{}", m.class_idx);
+                    }
+                }
+                out.push_str("->");
+                if let Some(name) = self.str_at(m.name_idx as usize) {
+                    out.push_str(name);
+                }
+                match self.proto_raw.get(usize::from(m.proto_idx)) {
+                    Some(p) if !p.is_empty() => out.push_str(p),
+                    _ => out.push_str("()V"),
+                }
+            }
+            None => {
+                let _ = write!(out, "method@{idx}");
+            }
+        }
+    }
+
+    fn hash_string(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.str_at(idx) {
+            Some(s) => {
+                hasher.update(&[0x11]);
+                hasher.update(s.as_bytes());
+                hasher.update(&[0x00]);
+            }
+            None => {
+                hasher.update(&[0x21]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+
+    fn hash_type(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.type_desc(idx) {
+            Some(t) if !t.is_empty() => {
+                hasher.update(&[0x12]);
+                hasher.update(t.as_bytes());
+                hasher.update(&[0x00]);
+            }
+            _ => {
+                hasher.update(&[0x22]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+
+    fn hash_proto(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.proto_raw.get(idx) {
+            Some(p) if !p.is_empty() => {
+                hasher.update(&[0x15]);
+                hasher.update(p.as_bytes());
+                hasher.update(&[0x00]);
+            }
+            _ => {
+                hasher.update(&[0x25]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+
+    fn hash_field(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.fields.get(idx) {
+            Some(f) => {
+                hasher.update(&[0x13]);
+                match self.type_desc(usize::from(f.class_idx)) {
+                    Some(c) if !c.is_empty() => {
+                        hasher.update(c.as_bytes());
+                    }
+                    _ => {
+                        hasher.update(&[0xFE]);
+                        hasher.update(&f.class_idx.to_le_bytes());
+                    }
+                }
+                hasher.update(&[0x00]);
+                if let Some(name) = self.str_at(f.name_idx as usize) {
+                    hasher.update(name.as_bytes());
+                }
+                hasher.update(&[0x00]);
+                match self.type_desc(usize::from(f.type_idx)) {
+                    Some(t) if !t.is_empty() => {
+                        hasher.update(t.as_bytes());
+                    }
+                    _ => {
+                        hasher.update(&[0xFE]);
+                        hasher.update(&f.type_idx.to_le_bytes());
+                    }
+                }
+                hasher.update(&[0x00]);
+            }
+            None => {
+                hasher.update(&[0x23]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+
+    fn hash_method(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        match self.methods.get(idx) {
+            Some(m) => {
+                hasher.update(&[0x14]);
+                match self.type_desc(usize::from(m.class_idx)) {
+                    Some(c) if !c.is_empty() => {
+                        hasher.update(c.as_bytes());
+                    }
+                    _ => {
+                        hasher.update(&[0xFE]);
+                        hasher.update(&m.class_idx.to_le_bytes());
+                    }
+                }
+                hasher.update(&[0x00]);
+                if let Some(name) = self.str_at(m.name_idx as usize) {
+                    hasher.update(name.as_bytes());
+                }
+                hasher.update(&[0x00]);
+                match self.proto_raw.get(usize::from(m.proto_idx)) {
+                    Some(p) if !p.is_empty() => {
+                        hasher.update(p.as_bytes());
+                    }
+                    _ => {
+                        hasher.update(b"()V");
+                    }
+                }
+                hasher.update(&[0x00]);
+            }
+            None => {
+                hasher.update(&[0x24]);
+                hasher.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+}
+
+impl DexSymbolResolver for IndexedDexTables {
+    fn write_string(&self, out: &mut String, idx: usize) {
+        self.as_ref().write_string(out, idx);
+    }
+    fn write_type(&self, out: &mut String, idx: usize) {
+        self.as_ref().write_type(out, idx);
+    }
+    fn write_proto(&self, out: &mut String, idx: usize) {
+        self.as_ref().write_proto(out, idx);
+    }
+    fn write_field(&self, out: &mut String, idx: usize) {
+        self.as_ref().write_field(out, idx);
+    }
+    fn write_method(&self, out: &mut String, idx: usize) {
+        self.as_ref().write_method(out, idx);
+    }
+    fn hash_string(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        self.as_ref().hash_string(hasher, idx);
+    }
+    fn hash_type(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        self.as_ref().hash_type(hasher, idx);
+    }
+    fn hash_proto(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        self.as_ref().hash_proto(hasher, idx);
+    }
+    fn hash_field(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        self.as_ref().hash_field(hasher, idx);
+    }
+    fn hash_method(&self, hasher: &mut blake3::Hasher, idx: usize) {
+        self.as_ref().hash_method(hasher, idx);
+    }
+}
+
+/// Retained raw DEX bytes & compact indexed tables allowing lazy on-demand Smali disassembly
+/// during `diff_dex_summaries` without keeping 100k+ eager Smali strings in memory.
+#[derive(Debug, Clone)]
+pub(crate) struct LazyDexStore {
+    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) endian: DexEndian,
+    pub(crate) tables: IndexedDexTables,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LazyDexSeed {
+    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) endian: DexEndian,
+    pub(crate) type_string_idxs: Vec<u32>,
+    pub(crate) proto_raw: Vec<String>,
+    pub(crate) fields: Vec<IndexedFieldId>,
+    pub(crate) methods: Vec<IndexedMethodId>,
+    pub(crate) string_hashes: Vec<u64>,
+}
+
 /// Structural information and bytecode fingerprints for a Dalvik method.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DexMethodInfo {
@@ -60,9 +395,16 @@ pub struct DexMethodInfo {
     pub bytecode_hash: Option<String>,
     /// BLAKE3 hex digest of the extracted Dalvik instruction opcode stream (obfuscation-resistant).
     pub opcode_hash: Option<String>,
-    /// Authentic Smali disassembly of this method's Dalvik bytecode (`None` for abstract/native).
+    /// Authentic Smali disassembly of this method's Dalvik bytecode (`None` during initial parse;
+    /// lazily materialized for added/removed/modified methods in [`diff_dex_summaries`]).
     #[serde(default)]
     pub smali: Option<String>,
+    /// Zero-alloc resolved symbolic bytecode BLAKE3 digest (immune to DEX pool index renumbering).
+    #[serde(skip)]
+    pub(crate) symbolic_hash: IgnoredInEq<Option<[u8; 32]>>,
+    /// Compact offset into owning [`DexSummary`]'s lazy DEX store for on-demand Smali disassembly.
+    #[serde(skip)]
+    pub(crate) lazy_code: IgnoredInEq<Option<LazyMethodCode>>,
 }
 
 impl DexMethodInfo {
@@ -102,6 +444,9 @@ pub struct DexSummary {
     pub unique_string_hashes: BTreeSet<u64>,
     /// Multiset of method opcode BLAKE3 fingerprints (`opcode_hash -> occurrence count`).
     pub opcode_fingerprint_counts: BTreeMap<String, u32>,
+    /// Retained DEX bytes & compact indexed tables for lazy Smali disassembly during diffing.
+    #[serde(skip)]
+    pub(crate) lazy_stores: IgnoredInEq<Vec<Arc<LazyDexStore>>>,
 }
 
 /// Method-level modification details within a modified DEX class.
@@ -199,10 +544,11 @@ pub struct ParsedDexFile {
     pub summary: DexFileSummary,
     pub classes: Vec<DexClassInfo>,
     pub strings: Vec<String>,
+    pub(crate) lazy_seed: Option<LazyDexSeed>,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum DexEndian {
+pub(crate) enum DexEndian {
     Little,
     Big,
 }
@@ -273,7 +619,17 @@ pub fn format_dex_descriptor(desc: &str) -> String {
 
 /// Parse a single DEX binary (`dex\n035\0` .. `dex\n041\0`).
 pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<ParsedDexFile> {
+    parse_dex_file_owned(file_name, bytes.to_vec())
+}
+
+/// Zero-copy owned-buffer variant of [`parse_dex_file`] used by the APK analyzer so raw DEX bytes
+/// can be retained inside `Arc<Vec<u8>>` for lazy Smali disassembly without an extra copy.
+pub(crate) fn parse_dex_file_owned(
+    file_name: impl Into<String>,
+    raw_bytes: Vec<u8>,
+) -> ApkResult<ParsedDexFile> {
     let file_name = file_name.into();
+    let bytes: &[u8] = &raw_bytes;
     if bytes.len() < 112 {
         return Err(ApkError::InvalidDex(format!(
             "{file_name}: DEX file too short ({} bytes, minimum 112)",
@@ -309,11 +665,18 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
     };
 
     let checksum = endian.read_u32(bytes, 8)?;
-    let computed_adler = adler32(&bytes[12..]);
-    let checksum_valid = checksum == computed_adler;
-
     let stored_sha1 = &bytes[12..32];
-    let computed_sha1 = sha1::Sha1::digest(&bytes[32..]);
+
+    // Run chunked Adler32 checksum and SHA-1 signature validation concurrently on large DEX files.
+    let (computed_adler, computed_sha1) = if bytes.len() >= 128 * 1024 {
+        rayon::join(
+            || adler32(&bytes[12..]),
+            || sha1::Sha1::digest(&bytes[32..]),
+        )
+    } else {
+        (adler32(&bytes[12..]), sha1::Sha1::digest(&bytes[32..]))
+    };
+    let checksum_valid = checksum == computed_adler;
     let signature_valid = stored_sha1 == computed_sha1.as_slice();
     let sha1_signature = to_lower_hex(stored_sha1);
 
@@ -331,7 +694,7 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
     let class_defs_size = endian.read_u32(bytes, 96)? as usize;
     let class_defs_off = endian.read_u32(bytes, 100)? as usize;
 
-    // 1. Decode string_ids (MUTF-8)
+    // 1. Decode string_ids (MUTF-8 with zero-copy ASCII fast-path)
     let mut strings = Vec::with_capacity(string_ids_size.min(131_072));
     for i in 0..string_ids_size {
         let entry_off = checked_table_off(string_ids_off, i, 4, bytes.len(), "string_ids")?;
@@ -343,122 +706,114 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
         strings.push(decode_mutf8_string_data(bytes, str_data_off)?);
     }
 
-    // 2. Decode type_ids (raw descriptor strings)
-    let mut type_descriptors = Vec::with_capacity(type_ids_size.min(65_536));
+    // 2. Decode type_ids as u32 string indices (zero String clones!) + formatted pretty cache
+    let mut type_string_idxs = Vec::with_capacity(type_ids_size.min(65_536));
+    let mut type_pretty = Vec::with_capacity(type_ids_size.min(65_536));
     for i in 0..type_ids_size {
         let entry_off = checked_table_off(type_ids_off, i, 4, bytes.len(), "type_ids")?;
-        let desc_idx = endian.read_u32(bytes, entry_off)? as usize;
-        let desc = strings.get(desc_idx).cloned().unwrap_or_default();
-        type_descriptors.push(desc);
+        let desc_idx = endian.read_u32(bytes, entry_off)?;
+        type_string_idxs.push(desc_idx);
+        let desc = strings
+            .get(desc_idx as usize)
+            .map(String::as_str)
+            .unwrap_or("");
+        type_pretty.push(format_dex_descriptor(desc));
     }
 
-    // 3. Decode proto_ids (both pretty human signature and raw Dalvik descriptor)
-    let mut protos = Vec::with_capacity(proto_ids_size.min(65_536));
-    let mut raw_protos = Vec::with_capacity(proto_ids_size.min(65_536));
+    // 3. Decode proto_ids (pretty human signature and raw Dalvik descriptor, computed once per proto)
+    let mut proto_pretty = Vec::with_capacity(proto_ids_size.min(65_536));
+    let mut proto_raw = Vec::with_capacity(proto_ids_size.min(65_536));
     for i in 0..proto_ids_size {
         let entry_off = checked_table_off(proto_ids_off, i, 12, bytes.len(), "proto_ids")?;
         let return_type_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
         let params_off = endian.read_u32(bytes, entry_off + 8)? as usize;
-        let raw_return_type = type_descriptors
+        let raw_return_type = type_string_idxs
             .get(return_type_idx)
+            .and_then(|&si| strings.get(si as usize))
             .map(String::as_str)
             .unwrap_or("V");
-        let return_type = format_dex_descriptor(raw_return_type);
-        let raw_params = if params_off == 0 {
-            Vec::new()
-        } else {
-            read_type_list_raw(bytes, params_off, endian, &type_descriptors)?
-        };
-        let params: Vec<String> = raw_params
-            .iter()
-            .map(|d| format_dex_descriptor(d))
-            .collect();
-        protos.push(format!("({}) -> {}", params.join(", "), return_type));
-        raw_protos.push(format!("({}){}", raw_params.join(""), raw_return_type));
+        let pretty_return = type_pretty
+            .get(return_type_idx)
+            .map(String::as_str)
+            .unwrap_or("void");
+
+        let mut pretty_sig = String::with_capacity(32);
+        let mut raw_sig = String::with_capacity(32);
+        pretty_sig.push('(');
+        raw_sig.push('(');
+        if params_off != 0 && params_off + 4 <= bytes.len() {
+            let count = endian.read_u32(bytes, params_off)? as usize;
+            for k in 0..count {
+                let Some(pos) = params_off
+                    .checked_add(4)
+                    .and_then(|base| base.checked_add(k * 2))
+                else {
+                    break;
+                };
+                if pos + 2 > bytes.len() {
+                    break;
+                }
+                let t_idx = endian.read_u16(bytes, pos)? as usize;
+                if let Some(&s_idx) = type_string_idxs.get(t_idx)
+                    && let Some(raw_d) = strings.get(s_idx as usize)
+                {
+                    if k > 0 {
+                        pretty_sig.push_str(", ");
+                    }
+                    if let Some(p_d) = type_pretty.get(t_idx) {
+                        pretty_sig.push_str(p_d);
+                    }
+                    raw_sig.push_str(raw_d);
+                }
+            }
+        }
+        pretty_sig.push_str(") -> ");
+        pretty_sig.push_str(pretty_return);
+        raw_sig.push(')');
+        raw_sig.push_str(raw_return_type);
+        proto_pretty.push(pretty_sig);
+        proto_raw.push(raw_sig);
     }
 
-    // 4. Decode field_ids
-    struct RawField {
-        type_name: String,
-        name: String,
-    }
-    let mut fields_table = Vec::with_capacity(field_ids_size.min(65_536));
-    let mut field_refs = Vec::with_capacity(field_ids_size.min(65_536));
+    // 4. Decode field_ids as compact 8-byte index records (zero String cloning!)
+    let mut fields = Vec::with_capacity(field_ids_size.min(65_536));
     for i in 0..field_ids_size {
         let entry_off = checked_table_off(field_ids_off, i, 8, bytes.len(), "field_ids")?;
-        let class_idx = endian.read_u16(bytes, entry_off)? as usize;
-        let type_idx = endian.read_u16(bytes, entry_off + 2)? as usize;
-        let name_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
-        let class_descriptor = type_descriptors
-            .get(class_idx)
-            .cloned()
-            .unwrap_or_else(|| format!("type@{class_idx}"));
-        let type_descriptor = type_descriptors
-            .get(type_idx)
-            .cloned()
-            .unwrap_or_else(|| format!("type@{type_idx}"));
-        let type_name = type_descriptors
-            .get(type_idx)
-            .map(|d| format_dex_descriptor(d))
-            .unwrap_or_else(|| "?".to_string());
-        let name = strings.get(name_idx).cloned().unwrap_or_default();
-        field_refs.push(DexFieldRef {
-            class_descriptor,
-            name: name.clone(),
-            type_descriptor,
+        let class_idx = endian.read_u16(bytes, entry_off)?;
+        let type_idx = endian.read_u16(bytes, entry_off + 2)?;
+        let name_idx = endian.read_u32(bytes, entry_off + 4)?;
+        fields.push(IndexedFieldId {
+            class_idx,
+            type_idx,
+            name_idx,
         });
-        fields_table.push(RawField { type_name, name });
     }
 
-    // 5. Decode method_ids
-    struct RawMethod {
-        signature: String,
-        raw_proto: String,
-        name: String,
-    }
-    let mut methods_table = Vec::with_capacity(method_ids_size.min(131_072));
-    let mut method_refs = Vec::with_capacity(method_ids_size.min(131_072));
+    // 5. Decode method_ids as compact 8-byte index records (zero String cloning!)
+    let mut methods = Vec::with_capacity(method_ids_size.min(131_072));
     for i in 0..method_ids_size {
         let entry_off = checked_table_off(method_ids_off, i, 8, bytes.len(), "method_ids")?;
-        let class_idx = endian.read_u16(bytes, entry_off)? as usize;
-        let proto_idx = endian.read_u16(bytes, entry_off + 2)? as usize;
-        let name_idx = endian.read_u32(bytes, entry_off + 4)? as usize;
-        let class_descriptor = type_descriptors
-            .get(class_idx)
-            .cloned()
-            .unwrap_or_else(|| format!("type@{class_idx}"));
-        let signature = protos
-            .get(proto_idx)
-            .cloned()
-            .unwrap_or_else(|| "() -> void".to_string());
-        let raw_proto = raw_protos
-            .get(proto_idx)
-            .cloned()
-            .unwrap_or_else(|| "()V".to_string());
-        let name = strings.get(name_idx).cloned().unwrap_or_default();
-        method_refs.push(DexMethodRef {
-            class_descriptor,
-            name: name.clone(),
-            proto_descriptor: raw_proto.clone(),
-        });
-        methods_table.push(RawMethod {
-            signature,
-            raw_proto,
-            name,
+        let class_idx = endian.read_u16(bytes, entry_off)?;
+        let proto_idx = endian.read_u16(bytes, entry_off + 2)?;
+        let name_idx = endian.read_u32(bytes, entry_off + 4)?;
+        methods.push(IndexedMethodId {
+            class_idx,
+            proto_idx,
+            name_idx,
         });
     }
 
-    let dex_tables = DexTables {
-        strings,
-        types: type_descriptors,
-        protos: raw_protos,
-        fields: field_refs,
-        methods: method_refs,
+    let tables_ref = IndexedDexTablesRef {
+        strings: &strings,
+        type_string_idxs: &type_string_idxs,
+        proto_raw: &proto_raw,
+        fields: &fields,
+        methods: &methods,
     };
 
-    // 6. Decode class_defs + class_data_item + code_item
-    let mut classes = Vec::with_capacity(class_defs_size.min(65_536));
-    for i in 0..class_defs_size {
+    // 6. Decode class_defs + class_data_item + code_item (zero eager Smali, parallel across classes!)
+    // Also compute 64-bit unique string hashes concurrently on multi-core CPUs.
+    let parse_one_class = |i: usize| -> ApkResult<DexClassInfo> {
         let entry_off = checked_table_off(class_defs_off, i, 32, bytes.len(), "class_defs")?;
         let class_idx = endian.read_u32(bytes, entry_off)? as usize;
         let access_flags = endian.read_u32(bytes, entry_off + 4)?;
@@ -467,32 +822,42 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
         let source_file_idx = endian.read_u32(bytes, entry_off + 16)?;
         let class_data_off = endian.read_u32(bytes, entry_off + 24)? as usize;
 
-        let descriptor = dex_tables
-            .types
+        let descriptor = tables_ref.type_desc(class_idx).unwrap_or("").to_string();
+        let name = type_pretty
             .get(class_idx)
             .cloned()
-            .unwrap_or_default();
-        let name = format_dex_descriptor(&descriptor);
+            .unwrap_or_else(|| format_dex_descriptor(&descriptor));
         let superclass = if superclass_idx == NO_INDEX {
             None
         } else {
-            dex_tables
-                .types
-                .get(superclass_idx as usize)
-                .map(|d| format_dex_descriptor(d))
+            type_pretty.get(superclass_idx as usize).cloned()
         };
-        let interfaces = if interfaces_off == 0 {
+        let interfaces = if interfaces_off == 0 || interfaces_off + 4 > bytes.len() {
             Vec::new()
         } else {
-            read_type_list_raw(bytes, interfaces_off, endian, &dex_tables.types)?
-                .into_iter()
-                .map(|d| format_dex_descriptor(&d))
-                .collect()
+            let count = endian.read_u32(bytes, interfaces_off)? as usize;
+            let mut ifaces = Vec::with_capacity(count.min(4096));
+            for k in 0..count {
+                let Some(pos) = interfaces_off
+                    .checked_add(4)
+                    .and_then(|base| base.checked_add(k * 2))
+                else {
+                    break;
+                };
+                if pos + 2 > bytes.len() {
+                    break;
+                }
+                let t_idx = endian.read_u16(bytes, pos)? as usize;
+                if let Some(p_d) = type_pretty.get(t_idx) {
+                    ifaces.push(p_d.clone());
+                }
+            }
+            ifaces
         };
         let source_file = if source_file_idx == NO_INDEX {
             None
         } else {
-            dex_tables.strings.get(source_file_idx as usize).cloned()
+            strings.get(source_file_idx as usize).cloned()
         };
 
         let mut class_fields = Vec::new();
@@ -505,15 +870,24 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
             let direct_methods_size = read_uleb128(bytes, &mut cursor)? as usize;
             let virtual_methods_size = read_uleb128(bytes, &mut cursor)? as usize;
 
+            class_fields.reserve((static_fields_size + instance_fields_size).min(4096));
+            class_methods.reserve((direct_methods_size + virtual_methods_size).min(4096));
+
             let mut field_idx = 0u32;
             for _ in 0..static_fields_size {
                 let diff = read_uleb128(bytes, &mut cursor)?;
                 let f_flags = read_uleb128(bytes, &mut cursor)?;
                 field_idx = field_idx.wrapping_add(diff);
-                if let Some(rf) = fields_table.get(field_idx as usize) {
+                if let Some(rf) = fields.get(field_idx as usize) {
                     class_fields.push(DexFieldInfo {
-                        name: rf.name.clone(),
-                        field_type: rf.type_name.clone(),
+                        name: strings
+                            .get(rf.name_idx as usize)
+                            .cloned()
+                            .unwrap_or_default(),
+                        field_type: type_pretty
+                            .get(usize::from(rf.type_idx))
+                            .cloned()
+                            .unwrap_or_else(|| "?".to_string()),
                         access_flags: f_flags,
                         is_static: true,
                     });
@@ -525,10 +899,16 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
                 let diff = read_uleb128(bytes, &mut cursor)?;
                 let f_flags = read_uleb128(bytes, &mut cursor)?;
                 field_idx = field_idx.wrapping_add(diff);
-                if let Some(rf) = fields_table.get(field_idx as usize) {
+                if let Some(rf) = fields.get(field_idx as usize) {
                     class_fields.push(DexFieldInfo {
-                        name: rf.name.clone(),
-                        field_type: rf.type_name.clone(),
+                        name: strings
+                            .get(rf.name_idx as usize)
+                            .cloned()
+                            .unwrap_or_default(),
+                        field_type: type_pretty
+                            .get(usize::from(rf.type_idx))
+                            .cloned()
+                            .unwrap_or_else(|| "?".to_string()),
                         access_flags: f_flags,
                         is_static: false,
                     });
@@ -543,63 +923,72 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
                 for _ in 0..count {
                     let diff = read_uleb128(bytes, &mut cursor)?;
                     let m_flags = read_uleb128(bytes, &mut cursor)?;
-                    let code_off = read_uleb128(bytes, &mut cursor)? as usize;
+                    let code_off = read_uleb128(bytes, &mut cursor)?;
                     method_idx = method_idx.wrapping_add(diff);
 
-                    let parsed_code = if code_off != 0 && code_off + 16 <= bytes.len() {
-                        Some(parse_code_item(bytes, code_off, endian)?)
+                    let code_off_usize = code_off as usize;
+                    let parsed_code = if code_off_usize != 0 && code_off_usize + 16 <= bytes.len() {
+                        Some(parse_code_item_fast(bytes, code_off_usize, endian, &tables_ref)?)
                     } else {
                         None
                     };
 
-                    if let Some(rm) = methods_table.get(method_idx as usize) {
-                        let (registers_size, insns_size, bytecode_hash, opcode_hash, smali) =
-                            match parsed_code {
-                                Some(code) => {
-                                    let smali = if code.insns.is_empty() {
-                                        None
-                                    } else {
-                                        Some(disassemble_method(
-                                            &SmaliMethodInput {
-                                                name: &rm.name,
-                                                proto_descriptor: &rm.raw_proto,
-                                                access_flags: m_flags,
-                                                registers_size: code.registers_size,
-                                                ins_size: code.ins_size,
-                                                outs_size: code.outs_size,
-                                                insns: &code.insns,
-                                            },
-                                            &dex_tables,
-                                        ))
-                                    };
-                                    (
-                                        code.registers_size,
-                                        code.insns_size,
-                                        code.bytecode_hash,
-                                        code.opcode_hash,
-                                        smali,
-                                    )
-                                }
-                                None => (0, 0, None, None, None),
-                            };
+                    if let Some(rm) = methods.get(method_idx as usize) {
+                        let (
+                            registers_size,
+                            insns_size,
+                            bytecode_hash,
+                            opcode_hash,
+                            symbolic_hash,
+                            lazy_code,
+                        ) = match parsed_code {
+                            Some(code) => {
+                                let lazy = if code.insns_size > 0 {
+                                    Some(LazyMethodCode {
+                                        dex_idx: 0,
+                                        code_off,
+                                        method_idx,
+                                    })
+                                } else {
+                                    None
+                                };
+                                (
+                                    code.registers_size,
+                                    code.insns_size,
+                                    code.bytecode_hash,
+                                    code.opcode_hash,
+                                    code.symbolic_hash,
+                                    lazy,
+                                )
+                            }
+                            None => (0, 0, None, None, None, None),
+                        };
 
                         class_methods.push(DexMethodInfo {
-                            name: rm.name.clone(),
-                            signature: rm.signature.clone(),
+                            name: strings
+                                .get(rm.name_idx as usize)
+                                .cloned()
+                                .unwrap_or_default(),
+                            signature: proto_pretty
+                                .get(usize::from(rm.proto_idx))
+                                .cloned()
+                                .unwrap_or_else(|| "() -> void".to_string()),
                             access_flags: m_flags,
                             is_direct,
                             registers_size,
                             insns_size,
                             bytecode_hash,
                             opcode_hash,
-                            smali,
+                            smali: None,
+                            symbolic_hash: IgnoredInEq(symbolic_hash),
+                            lazy_code: IgnoredInEq(lazy_code),
                         });
                     }
                 }
             }
         }
 
-        classes.push(DexClassInfo {
+        Ok(DexClassInfo {
             name,
             descriptor,
             superclass,
@@ -609,8 +998,43 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
             dex_file: file_name.clone(),
             fields: class_fields,
             methods: class_methods,
-        });
-    }
+        })
+    };
+
+    let compute_string_hashes = || -> Vec<u64> {
+        if strings.len() >= 1024 {
+            strings
+                .par_iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| hash_string_64(s))
+                .collect()
+        } else {
+            strings
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| hash_string_64(s))
+                .collect()
+        }
+    };
+
+    let (classes_res, string_hashes) = if class_defs_size >= 64 {
+        rayon::join(
+            || {
+                (0..class_defs_size)
+                    .into_par_iter()
+                    .map(parse_one_class)
+                    .collect::<ApkResult<Vec<_>>>()
+            },
+            compute_string_hashes,
+        )
+    } else {
+        let mut classes = Vec::with_capacity(class_defs_size);
+        for i in 0..class_defs_size {
+            classes.push(parse_one_class(i)?);
+        }
+        (Ok(classes), compute_string_hashes())
+    };
+    let classes = classes_res?;
 
     let summary = DexFileSummary {
         file_name,
@@ -628,10 +1052,21 @@ pub fn parse_dex_file(file_name: impl Into<String>, bytes: &[u8]) -> ApkResult<P
         class_count: class_defs_size,
     };
 
+    let lazy_seed = LazyDexSeed {
+        bytes: Arc::new(raw_bytes),
+        endian,
+        type_string_idxs,
+        proto_raw,
+        fields,
+        methods,
+        string_hashes,
+    };
+
     Ok(ParsedDexFile {
         summary,
         classes,
-        strings: dex_tables.strings,
+        strings,
+        lazy_seed: Some(lazy_seed),
     })
 }
 
@@ -645,24 +1080,53 @@ pub fn aggregate_dex_files(parsed_files: Vec<ParsedDexFile>) -> DexSummary {
         summary.total_fields += dex.summary.field_count;
         summary.dex_files.push(dex.summary);
 
-        for s in dex.strings {
-            if s.is_empty() {
-                continue;
-            }
-            summary.unique_string_hashes.insert(hash_string_64(&s));
-            if summary.string_pool_sample.len() < 256
-                && s.len() >= 4
-                && s.len() <= 160
-                && !s.starts_with('L')
-                && !s.starts_with('[')
-                && sample_seen.insert(s.clone())
-            {
-                summary.string_pool_sample.push(s);
+        // Collect bounded string sample borrowing `&str` (no move yet so `dex.strings` moves zero-copy into LazyDexStore).
+        if summary.string_pool_sample.len() < 256 {
+            for s in &dex.strings {
+                if summary.string_pool_sample.len() >= 256 {
+                    break;
+                }
+                if s.len() >= 4
+                    && s.len() <= 160
+                    && !s.starts_with('L')
+                    && !s.starts_with('[')
+                    && sample_seen.insert(s.clone())
+                {
+                    summary.string_pool_sample.push(s.clone());
+                }
             }
         }
 
-        for cls in dex.classes {
-            for m in &cls.methods {
+        let store_idx = summary.lazy_stores.0.len();
+        if let Some(seed) = dex.lazy_seed {
+            for h in seed.string_hashes {
+                summary.unique_string_hashes.insert(h);
+            }
+            let store = Arc::new(LazyDexStore {
+                bytes: seed.bytes,
+                endian: seed.endian,
+                tables: IndexedDexTables {
+                    strings: dex.strings,
+                    type_string_idxs: seed.type_string_idxs,
+                    proto_raw: seed.proto_raw,
+                    fields: seed.fields,
+                    methods: seed.methods,
+                },
+            });
+            summary.lazy_stores.0.push(store);
+        } else {
+            for s in &dex.strings {
+                if !s.is_empty() {
+                    summary.unique_string_hashes.insert(hash_string_64(s));
+                }
+            }
+        }
+
+        for mut cls in dex.classes {
+            for m in &mut cls.methods {
+                if let Some(ref mut lazy) = m.lazy_code.0 {
+                    lazy.dex_idx = store_idx;
+                }
                 if let Some(ref op_hash) = m.opcode_hash {
                     *summary
                         .opcode_fingerprint_counts
@@ -680,13 +1144,83 @@ pub fn aggregate_dex_files(parsed_files: Vec<ParsedDexFile>) -> DexSummary {
     summary
 }
 
+/// Disassemble a single method's Smali lazily on demand from its owning `LazyDexStore`
+/// (or reuse an already-materialized `method.smali` if present, e.g. from JSON deserialization).
+fn resolve_method_smali(
+    method: &DexMethodInfo,
+    stores: &[Arc<LazyDexStore>],
+) -> Option<String> {
+    if method.smali.is_some() {
+        return method.smali.clone();
+    }
+    let lazy = method.lazy_code.0?;
+    let store = stores.get(lazy.dex_idx)?;
+    let bytes: &[u8] = &store.bytes;
+    let code_off = lazy.code_off as usize;
+    if code_off + 16 > bytes.len() {
+        return None;
+    }
+    let registers_size = store.endian.read_u16(bytes, code_off).ok()?;
+    let ins_size = store.endian.read_u16(bytes, code_off + 2).ok()?;
+    let outs_size = store.endian.read_u16(bytes, code_off + 4).ok()?;
+    let insns_size = store.endian.read_u32(bytes, code_off + 12).ok()? as usize;
+    if insns_size == 0 {
+        return None;
+    }
+    let insns_start = code_off + 16;
+    let insns_end = insns_start.checked_add(insns_size.checked_mul(2)?)?;
+    let raw_insns = bytes.get(insns_start..insns_end)?;
+
+    let mut insns = Vec::with_capacity(insns_size);
+    for &[b0, b1] in raw_insns.as_chunks::<2>().0 {
+        let unit = match store.endian {
+            DexEndian::Little => u16::from_le_bytes([b0, b1]),
+            DexEndian::Big => u16::from_be_bytes([b0, b1]),
+        };
+        insns.push(unit);
+    }
+
+    let proto_descriptor = store
+        .tables
+        .methods
+        .get(lazy.method_idx as usize)
+        .and_then(|rm| store.tables.proto_raw.get(usize::from(rm.proto_idx)))
+        .map(String::as_str)
+        .unwrap_or("()V");
+
+    Some(disassemble_method_with(
+        &SmaliMethodInput {
+            name: &method.name,
+            proto_descriptor,
+            access_flags: method.access_flags,
+            registers_size,
+            ins_size,
+            outs_size,
+            insns: &insns,
+        },
+        &store.tables,
+    ))
+}
+
+struct LazySmaliJob<'a> {
+    method_diff_idx: usize,
+    mod_slot: Option<(usize, usize)>,
+    left: Option<&'a DexMethodInfo>,
+    right: Option<&'a DexMethodInfo>,
+}
+
 /// Compare two aggregated [`DexSummary`] trees and compute structural deltas + similarity metrics.
+///
+/// Uses zero-alloc resolved symbolic bytecode BLAKE3 hashes to detect changed methods without
+/// disassembling unchanged methods, then lazily disassembles ONLY the added/removed/modified
+/// methods in parallel via `rayon`.
 pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
     let mut added_classes = Vec::new();
     let mut removed_classes = Vec::new();
     let mut modified_classes = Vec::new();
     let mut unchanged_classes = Vec::new();
     let mut method_diffs = Vec::new();
+    let mut smali_jobs: Vec<LazySmaliJob<'_>> = Vec::new();
     let mut unchanged_class_count = 0usize;
 
     let mut added_methods_total = 0usize;
@@ -710,6 +1244,7 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                     r_cls.methods.iter().map(|m| (m.key(), m)).collect();
                 r_methods.sort_by(|a, b| a.0.cmp(&b.0));
                 for (k, rm) in r_methods {
+                    let md_idx = method_diffs.len();
                     method_diffs.push(DexMethodDiff {
                         class_name: class_name.to_string(),
                         method_key: k,
@@ -720,7 +1255,13 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                         opcode_changed: true,
                         access_flags_changed: false,
                         left_smali: None,
-                        right_smali: rm.smali.clone(),
+                        right_smali: None,
+                    });
+                    smali_jobs.push(LazySmaliJob {
+                        method_diff_idx: md_idx,
+                        mod_slot: None,
+                        left: None,
+                        right: Some(rm),
                     });
                 }
             }
@@ -731,6 +1272,7 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                     l_cls.methods.iter().map(|m| (m.key(), m)).collect();
                 l_methods.sort_by(|a, b| a.0.cmp(&b.0));
                 for (k, lm) in l_methods {
+                    let md_idx = method_diffs.len();
                     method_diffs.push(DexMethodDiff {
                         class_name: class_name.to_string(),
                         method_key: k,
@@ -740,8 +1282,14 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                         bytecode_changed: true,
                         opcode_changed: true,
                         access_flags_changed: false,
-                        left_smali: lm.smali.clone(),
+                        left_smali: None,
                         right_smali: None,
+                    });
+                    smali_jobs.push(LazySmaliJob {
+                        method_diff_idx: md_idx,
+                        mod_slot: None,
+                        left: Some(lm),
+                        right: None,
                     });
                 }
             }
@@ -754,11 +1302,14 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                 let mut added_m = Vec::new();
                 let mut removed_m = Vec::new();
                 let mut modified_m = Vec::new();
+                let mut pending_mod_jobs: Vec<(usize, usize, &DexMethodInfo, &DexMethodInfo)> =
+                    Vec::new();
 
                 for (k, rm) in &r_methods {
                     match l_methods.get(k) {
                         None => {
                             added_m.push(k.clone());
+                            let md_idx = method_diffs.len();
                             method_diffs.push(DexMethodDiff {
                                 class_name: class_name.to_string(),
                                 method_key: k.clone(),
@@ -769,25 +1320,38 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                                 opcode_changed: true,
                                 access_flags_changed: false,
                                 left_smali: None,
-                                right_smali: rm.smali.clone(),
+                                right_smali: None,
+                            });
+                            smali_jobs.push(LazySmaliJob {
+                                method_diff_idx: md_idx,
+                                mod_slot: None,
+                                left: None,
+                                right: Some(rm),
                             });
                         }
                         Some(lm) => {
-                            let bytecode_changed = match (&lm.smali, &rm.smali) {
-                                // When both methods have resolved Smali (with DEX pool indices
-                                // resolved to symbolic strings/types/fields/methods), compare the
-                                // resolved Smali so routine DEX pool index renumbering across
-                                // builds does not flag unchanged library methods as modified.
-                                (Some(ls), Some(rs)) => ls != rs || lm.insns_size != rm.insns_size,
-                                _ => {
-                                    lm.bytecode_hash != rm.bytecode_hash
-                                        || lm.insns_size != rm.insns_size
-                                        || lm.smali != rm.smali
+                            let bytecode_changed = match (lm.symbolic_hash.0, rm.symbolic_hash.0) {
+                                // Fast path: compare resolved symbolic bytecode BLAKE3 digests
+                                // (ignores DEX constant-pool index renumbering with zero Smali allocs).
+                                (Some(lh), Some(rh)) => {
+                                    lh != rh || lm.insns_size != rm.insns_size
                                 }
+                                (Some(_), None) | (None, Some(_)) => true,
+                                (None, None) => match (&lm.smali, &rm.smali) {
+                                    (Some(ls), Some(rs)) => {
+                                        ls != rs || lm.insns_size != rm.insns_size
+                                    }
+                                    _ => {
+                                        lm.bytecode_hash != rm.bytecode_hash
+                                            || lm.insns_size != rm.insns_size
+                                            || lm.smali != rm.smali
+                                    }
+                                },
                             };
                             let opcode_changed = lm.opcode_hash != rm.opcode_hash;
                             let access_flags_changed = lm.access_flags != rm.access_flags;
                             if bytecode_changed || opcode_changed || access_flags_changed {
+                                let mm_idx = modified_m.len();
                                 modified_m.push(DexMethodModification {
                                     method_key: k.clone(),
                                     left_insns_size: lm.insns_size,
@@ -795,9 +1359,10 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                                     bytecode_changed,
                                     opcode_changed,
                                     access_flags_changed,
-                                    left_smali: lm.smali.clone(),
-                                    right_smali: rm.smali.clone(),
+                                    left_smali: None,
+                                    right_smali: None,
                                 });
+                                let md_idx = method_diffs.len();
                                 method_diffs.push(DexMethodDiff {
                                     class_name: class_name.to_string(),
                                     method_key: k.clone(),
@@ -807,9 +1372,10 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                                     bytecode_changed,
                                     opcode_changed,
                                     access_flags_changed,
-                                    left_smali: lm.smali.clone(),
-                                    right_smali: rm.smali.clone(),
+                                    left_smali: None,
+                                    right_smali: None,
                                 });
+                                pending_mod_jobs.push((md_idx, mm_idx, lm, rm));
                             }
                         }
                     }
@@ -817,6 +1383,7 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                 for (k, lm) in &l_methods {
                     if !r_methods.contains_key(k) {
                         removed_m.push(k.clone());
+                        let md_idx = method_diffs.len();
                         method_diffs.push(DexMethodDiff {
                             class_name: class_name.to_string(),
                             method_key: k.clone(),
@@ -826,8 +1393,14 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                             bytecode_changed: true,
                             opcode_changed: true,
                             access_flags_changed: false,
-                            left_smali: lm.smali.clone(),
+                            left_smali: None,
                             right_smali: None,
+                        });
+                        smali_jobs.push(LazySmaliJob {
+                            method_diff_idx: md_idx,
+                            mod_slot: None,
+                            left: Some(lm),
+                            right: None,
                         });
                     }
                 }
@@ -862,6 +1435,15 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                     added_methods_total += added_m.len();
                     removed_methods_total += removed_m.len();
                     modified_methods_total += modified_m.len();
+                    let mc_idx = modified_classes.len();
+                    for (md_idx, mm_idx, lm, rm) in pending_mod_jobs {
+                        smali_jobs.push(LazySmaliJob {
+                            method_diff_idx: md_idx,
+                            mod_slot: Some((mc_idx, mm_idx)),
+                            left: Some(lm),
+                            right: Some(rm),
+                        });
+                    }
                     modified_classes.push(DexClassDiff {
                         class_name: class_name.to_string(),
                         superclass_changed,
@@ -876,6 +1458,42 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
                 }
             }
             (None, None) => {}
+        }
+    }
+
+    // Lazily disassemble ONLY the ~1–3% added/removed/modified methods in parallel via rayon.
+    if !smali_jobs.is_empty() {
+        let left_stores = &left.lazy_stores.0;
+        let right_stores = &right.lazy_stores.0;
+        let resolved: Vec<(Option<String>, Option<String>)> = if smali_jobs.len() >= 8 {
+            smali_jobs
+                .par_iter()
+                .map(|job| {
+                    let ls = job.left.and_then(|m| resolve_method_smali(m, left_stores));
+                    let rs = job.right.and_then(|m| resolve_method_smali(m, right_stores));
+                    (ls, rs)
+                })
+                .collect()
+        } else {
+            smali_jobs
+                .iter()
+                .map(|job| {
+                    let ls = job.left.and_then(|m| resolve_method_smali(m, left_stores));
+                    let rs = job.right.and_then(|m| resolve_method_smali(m, right_stores));
+                    (ls, rs)
+                })
+                .collect()
+        };
+
+        for (job, (ls, rs)) in smali_jobs.into_iter().zip(resolved) {
+            if let Some((mc_idx, mm_idx)) = job.mod_slot {
+                let mm = &mut modified_classes[mc_idx].modified_methods[mm_idx];
+                mm.left_smali = ls.clone();
+                mm.right_smali = rs.clone();
+            }
+            let md = &mut method_diffs[job.method_diff_idx];
+            md.left_smali = ls;
+            md.right_smali = rs;
         }
     }
 
@@ -921,30 +1539,30 @@ pub fn diff_dex_summaries(left: &DexSummary, right: &DexSummary) -> DexDiff {
     }
 }
 
-struct ParsedCodeItem {
+struct ParsedCodeFast {
     registers_size: u16,
-    ins_size: u16,
-    outs_size: u16,
     insns_size: u32,
-    insns: Vec<u16>,
     bytecode_hash: Option<String>,
     opcode_hash: Option<String>,
+    symbolic_hash: Option<[u8; 32]>,
 }
 
-fn parse_code_item(bytes: &[u8], code_off: usize, endian: DexEndian) -> ApkResult<ParsedCodeItem> {
+fn parse_code_item_fast(
+    bytes: &[u8],
+    code_off: usize,
+    endian: DexEndian,
+    tables: &IndexedDexTablesRef<'_>,
+) -> ApkResult<ParsedCodeFast> {
     let registers_size = endian.read_u16(bytes, code_off)?;
     let ins_size = endian.read_u16(bytes, code_off + 2)?;
-    let outs_size = endian.read_u16(bytes, code_off + 4)?;
     let insns_size = endian.read_u32(bytes, code_off + 12)?;
     if insns_size == 0 {
-        return Ok(ParsedCodeItem {
+        return Ok(ParsedCodeFast {
             registers_size,
-            ins_size,
-            outs_size,
             insns_size: 0,
-            insns: Vec::new(),
             bytecode_hash: None,
             opcode_hash: None,
+            symbolic_hash: None,
         });
     }
     let insns_start = code_off + 16;
@@ -962,108 +1580,17 @@ fn parse_code_item(bytes: &[u8], code_off: usize, endian: DexEndian) -> ApkResul
     }
     let raw_insns = &bytes[insns_start..insns_end];
     let bytecode_hash = blake3::hash(raw_insns).to_hex().to_string();
+    let little_endian = matches!(endian, DexEndian::Little);
+    let (opcode_hash, symbolic_hash) =
+        hash_insns_opcodes_and_symbolic(raw_insns, little_endian, registers_size, ins_size, tables);
 
-    let mut insns = Vec::with_capacity(insns_size as usize);
-    for &[b0, b1] in raw_insns.as_chunks::<2>().0 {
-        let unit = match endian {
-            DexEndian::Little => u16::from_le_bytes([b0, b1]),
-            DexEndian::Big => u16::from_be_bytes([b0, b1]),
-        };
-        insns.push(unit);
-    }
-
-    let opcodes = extract_dalvik_opcodes(&insns);
-    let opcode_hash = blake3::hash(&opcodes).to_hex().to_string();
-
-    Ok(ParsedCodeItem {
+    Ok(ParsedCodeFast {
         registers_size,
-        ins_size,
-        outs_size,
         insns_size,
-        insns,
         bytecode_hash: Some(bytecode_hash),
         opcode_hash: Some(opcode_hash),
+        symbolic_hash: Some(symbolic_hash),
     })
-}
-
-/// Walk a Dalvik instruction stream (`insns` 16-bit code units) and extract the canonical sequence
-/// of Dalvik opcode bytes while skipping operands and inline switch/array payload tables.
-fn extract_dalvik_opcodes(insns: &[u16]) -> Vec<u8> {
-    let unit_count = insns.len();
-    let mut opcodes = Vec::with_capacity(unit_count / 2 + 1);
-    let mut idx = 0usize;
-
-    while idx < unit_count {
-        let unit = insns[idx];
-        let op = (unit & 0x00FF) as u8;
-
-        // Handle Dalvik pseudo-instruction payload tables encoded with low byte 0x00.
-        if op == 0x00 {
-            match unit {
-                0x0100 => {
-                    // packed-switch-payload: 4 + size * 2 code units
-                    if idx + 1 < unit_count {
-                        let size = usize::from(insns[idx + 1]);
-                        idx = idx.saturating_add(4usize.saturating_add(size.saturating_mul(2)).max(1));
-                        continue;
-                    }
-                }
-                0x0200 => {
-                    // sparse-switch-payload: 2 + size * 4 code units
-                    if idx + 1 < unit_count {
-                        let size = usize::from(insns[idx + 1]);
-                        idx = idx.saturating_add(2usize.saturating_add(size.saturating_mul(4)).max(1));
-                        continue;
-                    }
-                }
-                0x0300 => {
-                    // fill-array-data-payload: 4 + ceil(size * element_width / 2) code units
-                    if idx + 3 < unit_count {
-                        let elem_width = usize::from(insns[idx + 1]);
-                        let count =
-                            usize::from(insns[idx + 2]) | (usize::from(insns[idx + 3]) << 16);
-                        let payload_units =
-                            elem_width.saturating_mul(count).saturating_add(1) / 2;
-                        idx = idx.saturating_add(4usize.saturating_add(payload_units).max(1));
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        opcodes.push(op);
-        let step = instruction_width_units(op);
-        idx = idx.saturating_add(step);
-    }
-
-    opcodes
-}
-
-fn read_type_list_raw(
-    bytes: &[u8],
-    offset: usize,
-    endian: DexEndian,
-    type_descriptors: &[String],
-) -> ApkResult<Vec<String>> {
-    if offset + 4 > bytes.len() {
-        return Ok(Vec::new());
-    }
-    let count = endian.read_u32(bytes, offset)? as usize;
-    let mut out = Vec::with_capacity(count.min(4096));
-    for i in 0..count {
-        let Some(pos) = offset.checked_add(4).and_then(|base| base.checked_add(i * 2)) else {
-            break;
-        };
-        if pos + 2 > bytes.len() {
-            break;
-        }
-        let type_idx = endian.read_u16(bytes, pos)? as usize;
-        if let Some(desc) = type_descriptors.get(type_idx) {
-            out.push(desc.clone());
-        }
-    }
-    Ok(out)
 }
 
 fn checked_table_off(
@@ -1108,8 +1635,29 @@ fn read_uleb128(bytes: &[u8], cursor: &mut usize) -> ApkResult<u32> {
 fn decode_mutf8_string_data(bytes: &[u8], start: usize) -> ApkResult<String> {
     let mut pos = start;
     let utf16_len = read_uleb128(bytes, &mut pos)? as usize;
-    let mut units = Vec::with_capacity(utf16_len.min(65_536));
 
+    // Fast path for pure-ASCII DEX strings (~99% of string_ids): zero UTF-16 intermediate Vec.
+    let ascii_start = pos;
+    let mut scan = pos;
+    let mut pure_ascii = true;
+    while scan < bytes.len() {
+        let b = bytes[scan];
+        if b == 0 {
+            break;
+        }
+        if b >= 0x80 {
+            pure_ascii = false;
+            break;
+        }
+        scan += 1;
+    }
+    if pure_ascii {
+        return Ok(std::str::from_utf8(&bytes[ascii_start..scan])
+            .unwrap_or("")
+            .to_owned());
+    }
+
+    let mut units = Vec::with_capacity(utf16_len.min(65_536));
     while pos < bytes.len() {
         let a = bytes[pos];
         if a == 0 {
@@ -1148,11 +1696,17 @@ fn decode_mutf8_string_data(bytes: &[u8], start: usize) -> ApkResult<String> {
 
 fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65_521;
+    // Largest n such that 255*n*(n+1)/2 + (n+1)*(MOD_ADLER-1) <= u32::MAX (standard zlib NMAX).
+    const NMAX: usize = 5_552;
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
+    for chunk in data.chunks(NMAX) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD_ADLER;
+        b %= MOD_ADLER;
     }
     (b << 16) | a
 }

@@ -11,7 +11,7 @@
 //! `max_rows_per_table` caps so huge mobile forensic databases never OOM.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -29,15 +29,30 @@ use crate::{SqliteError, SqliteResult};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Default upper bound on identical unchanged [`RowDiff`] entries retained per table in
+/// `TableDataDiff.rows` when `include_unchanged_rows == true` (exact uncapped count is always
+/// reported in `TableDataDiff.unchanged_rows`).
+pub const MAX_RETAINED_UNCHANGED_ROWS: usize = 2_000;
+
+fn default_max_retained_unchanged_rows() -> usize {
+    MAX_RETAINED_UNCHANGED_ROWS
+}
+
 /// Configurable safety & presentation options for SQLite database comparisons.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompareOptions {
     /// Maximum number of rows loaded per table per side (default `50_000`) to avoid OOM on
     /// multi-hundred-megabyte forensic databases.
     pub max_rows_per_table: usize,
-    /// When `true` (default), unchanged rows are included in `TableDataDiff.rows`; when `false`,
-    /// only Added/Removed/Modified rows are stored while `unchanged_rows` still reflects exact counts.
+    /// When `true` (default), unchanged rows are included in `TableDataDiff.rows` (up to
+    /// `max_retained_unchanged_rows`); when `false`, only Added/Removed/Modified rows are stored
+    /// while `unchanged_rows` still reflects exact counts.
     pub include_unchanged_rows: bool,
+    /// Maximum number of unchanged [`RowDiff`] entries retained per table in `TableDataDiff.rows`
+    /// when `include_unchanged_rows` is `true` (default `2_000`). Prevents OOM on large identical
+    /// tables while keeping the "Unchanged only" UI filter functional.
+    #[serde(default = "default_max_retained_unchanged_rows")]
+    pub max_retained_unchanged_rows: usize,
     /// Number of leading bytes rendered into `SqlCellValue::Blob.hex_preview` (default `32`).
     pub blob_preview_bytes: usize,
     /// Maximum raw BLOB byte size cached in `SqliteCompareReport.blob_store` so SQL migration
@@ -50,6 +65,7 @@ impl Default for CompareOptions {
         Self {
             max_rows_per_table: 50_000,
             include_unchanged_rows: true,
+            max_retained_unchanged_rows: MAX_RETAINED_UNCHANGED_ROWS,
             blob_preview_bytes: 32,
             max_inline_blob_bytes: 256 * 1024,
         }
@@ -128,24 +144,45 @@ impl SqlCellValue {
         max_inline_blob_bytes: usize,
         blob_store: &mut BTreeMap<String, String>,
     ) -> Self {
+        let (cell, pending) = Self::from_value_ref_deferred(value, preview_bytes, max_inline_blob_bytes);
+        if let Some((hash, raw)) = pending {
+            blob_store
+                .entry(hash)
+                .or_insert_with(|| encode_hex_upper(&raw));
+        }
+        cell
+    }
+
+    /// Convert a `rusqlite` `ValueRef` into a typed [`SqlCellValue`] while deferring hex encoding
+    /// and `blob_store` insertion until we know whether the row actually changed.
+    fn from_value_ref_deferred(
+        value: ValueRef<'_>,
+        preview_bytes: usize,
+        max_inline_blob_bytes: usize,
+    ) -> (Self, Option<(String, Vec<u8>)>) {
         match value {
-            ValueRef::Null => Self::Null,
-            ValueRef::Integer(i) => Self::Integer(i),
-            ValueRef::Real(f) => Self::Real(f),
-            ValueRef::Text(bytes) => Self::Text(String::from_utf8_lossy(bytes).into_owned()),
+            ValueRef::Null => (Self::Null, None),
+            ValueRef::Integer(i) => (Self::Integer(i), None),
+            ValueRef::Real(f) => (Self::Real(f), None),
+            ValueRef::Text(bytes) => (Self::Text(String::from_utf8_lossy(bytes).into_owned()), None),
             ValueRef::Blob(bytes) => {
                 let len = bytes.len();
                 let preview_len = len.min(preview_bytes);
                 let hex_preview = encode_hex_lower(&bytes[..preview_len]);
                 let blake3 = blake3::hash(bytes).to_hex().to_string();
-                if len <= max_inline_blob_bytes && !blob_store.contains_key(&blake3) {
-                    blob_store.insert(blake3.clone(), encode_hex_upper(bytes));
-                }
-                Self::Blob {
-                    len,
-                    hex_preview,
-                    blake3,
-                }
+                let pending = if len <= max_inline_blob_bytes {
+                    Some((blake3.clone(), bytes.to_vec()))
+                } else {
+                    None
+                };
+                (
+                    Self::Blob {
+                        len,
+                        hex_preview,
+                        blake3,
+                    },
+                    pending,
+                )
             }
         }
     }
@@ -351,6 +388,46 @@ struct FetchedRow {
     pk_key: String,
     pk_values: Vec<(String, SqlCellValue)>,
     values: Vec<SqlCellValue>,
+    /// Deferred inlineable BLOBs (`(blake3, raw_bytes)`) from this row, only hex-encoded and
+    /// committed to `blob_store` if this row is Added/Modified (or PK/rebuilt-table referenced).
+    pending_blobs: Vec<(String, Vec<u8>)>,
+}
+
+fn commit_pending_blobs(
+    pending: Vec<(String, Vec<u8>)>,
+    blob_store: &mut BTreeMap<String, String>,
+) {
+    for (hash, raw) in pending {
+        blob_store
+            .entry(hash)
+            .or_insert_with(|| encode_hex_upper(&raw));
+    }
+}
+
+fn commit_pk_blobs(
+    pk_values: &[(String, SqlCellValue)],
+    pending: Vec<(String, Vec<u8>)>,
+    blob_store: &mut BTreeMap<String, String>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let has_pk_blob = pk_values
+        .iter()
+        .any(|(_, v)| matches!(v, SqlCellValue::Blob { .. }));
+    if !has_pk_blob {
+        return;
+    }
+    for (hash, raw) in pending {
+        let needed = pk_values.iter().any(|(_, v)| {
+            matches!(v, SqlCellValue::Blob { blake3, .. } if blake3 == &hash)
+        });
+        if needed {
+            blob_store
+                .entry(hash)
+                .or_insert_with(|| encode_hex_upper(&raw));
+        }
+    }
 }
 
 /// Compare two SQLite database files on disk (opened strictly read-only).
@@ -359,11 +436,20 @@ pub fn compare_sqlite_files(
     right_path: &Path,
     options: &CompareOptions,
 ) -> SqliteResult<SqliteCompareReport> {
-    let (left_size, left_sha256, left_blake3) = compute_file_digests(left_path)?;
-    let (right_size, right_sha256, right_blake3) = compute_file_digests(right_path)?;
-
-    let left_conn = open_readonly(left_path)?;
-    let right_conn = open_readonly(right_path)?;
+    let (left_res, right_res) = rayon::join(
+        || -> SqliteResult<_> {
+            let (size, sha256, blake3) = compute_file_digests(left_path)?;
+            let conn = open_readonly(left_path)?;
+            Ok((conn, size, sha256, blake3))
+        },
+        || -> SqliteResult<_> {
+            let (size, sha256, blake3) = compute_file_digests(right_path)?;
+            let conn = open_readonly(right_path)?;
+            Ok((conn, size, sha256, blake3))
+        },
+    );
+    let (mut left_conn, left_size, left_sha256, left_blake3) = left_res?;
+    let (mut right_conn, right_size, right_sha256, right_blake3) = right_res?;
 
     let left_label = left_path
         .file_name()
@@ -374,17 +460,17 @@ pub fn compare_sqlite_files(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| right_path.display().to_string());
 
-    compare_connections_internal(
-        ConnectionSource {
-            conn: &left_conn,
+    compare_connections_parallel(
+        ConnectionSourceMut {
+            conn: &mut left_conn,
             label: left_label,
             path: Some(left_path.display().to_string()),
             file_size: left_size,
             sha256: left_sha256,
             blake3: left_blake3,
         },
-        ConnectionSource {
-            conn: &right_conn,
+        ConnectionSourceMut {
+            conn: &mut right_conn,
             label: right_label,
             path: Some(right_path.display().to_string()),
             file_size: right_size,
@@ -406,29 +492,36 @@ pub fn compare_sqlite_bytes(
     right_bytes: &[u8],
     options: &CompareOptions,
 ) -> SqliteResult<SqliteCompareReport> {
-    validate_sqlite_bytes(left_bytes)?;
-    validate_sqlite_bytes(right_bytes)?;
+    let (left_res, right_res) = rayon::join(
+        || -> SqliteResult<_> {
+            validate_sqlite_bytes(left_bytes)?;
+            let (sha256, blake3) = compute_digests(left_bytes);
+            let tmp = TempSqliteFile::from_bytes("left", left_bytes)?;
+            let conn = open_readonly(tmp.path())?;
+            Ok((tmp, conn, sha256, blake3))
+        },
+        || -> SqliteResult<_> {
+            validate_sqlite_bytes(right_bytes)?;
+            let (sha256, blake3) = compute_digests(right_bytes);
+            let tmp = TempSqliteFile::from_bytes("right", right_bytes)?;
+            let conn = open_readonly(tmp.path())?;
+            Ok((tmp, conn, sha256, blake3))
+        },
+    );
+    let (_left_tmp, mut left_conn, left_sha256, left_blake3) = left_res?;
+    let (_right_tmp, mut right_conn, right_sha256, right_blake3) = right_res?;
 
-    let (left_sha256, left_blake3) = compute_digests(left_bytes);
-    let (right_sha256, right_blake3) = compute_digests(right_bytes);
-
-    let left_tmp = TempSqliteFile::from_bytes("left", left_bytes)?;
-    let right_tmp = TempSqliteFile::from_bytes("right", right_bytes)?;
-
-    let left_conn = open_readonly(left_tmp.path())?;
-    let right_conn = open_readonly(right_tmp.path())?;
-
-    compare_connections_internal(
-        ConnectionSource {
-            conn: &left_conn,
+    compare_connections_parallel(
+        ConnectionSourceMut {
+            conn: &mut left_conn,
             label: left_label.into(),
             path: None,
             file_size: left_bytes.len() as u64,
             sha256: left_sha256,
             blake3: left_blake3,
         },
-        ConnectionSource {
-            conn: &right_conn,
+        ConnectionSourceMut {
+            conn: &mut right_conn,
             label: right_label.into(),
             path: None,
             file_size: right_bytes.len() as u64,
@@ -481,6 +574,146 @@ pub fn serialize_connection_bytes(conn: &Connection) -> SqliteResult<Vec<u8>> {
     conn.execute("VACUUM INTO ?1", [&target])?;
     let bytes = std::fs::read(tmp.path())?;
     Ok(bytes)
+}
+
+struct ConnectionSourceMut<'a> {
+    conn: &'a mut Connection,
+    label: String,
+    path: Option<String>,
+    file_size: u64,
+    sha256: String,
+    blake3: String,
+}
+
+fn compare_connections_parallel(
+    left_src: ConnectionSourceMut<'_>,
+    right_src: ConnectionSourceMut<'_>,
+    options: &CompareOptions,
+) -> SqliteResult<SqliteCompareReport> {
+    let ConnectionSourceMut {
+        conn: left_conn,
+        label: left_label,
+        path: left_path,
+        file_size: left_size,
+        sha256: left_sha256,
+        blake3: left_blake3,
+    } = left_src;
+    let ConnectionSourceMut {
+        conn: right_conn,
+        label: right_label,
+        path: right_path,
+        file_size: right_size,
+        sha256: right_sha256,
+        blake3: right_blake3,
+    } = right_src;
+
+    let left_conn_ref = &mut *left_conn;
+    let right_conn_ref = &mut *right_conn;
+    let (left_insp, right_insp) = rayon::join(
+        move || -> SqliteResult<_> {
+            let conn = left_conn_ref;
+            let schema = inspect_schema(conn)?;
+            let meta = inspect_metadata(
+                conn,
+                left_label,
+                left_path,
+                left_size,
+                left_sha256,
+                left_blake3,
+                &schema,
+            )?;
+            Ok((schema, meta))
+        },
+        move || -> SqliteResult<_> {
+            let conn = right_conn_ref;
+            let schema = inspect_schema(conn)?;
+            let meta = inspect_metadata(
+                conn,
+                right_label,
+                right_path,
+                right_size,
+                right_sha256,
+                right_blake3,
+                &schema,
+            )?;
+            Ok((schema, meta))
+        },
+    );
+    let (left_schema, left_meta) = left_insp?;
+    let (right_schema, right_meta) = right_insp?;
+
+    let schema_diff = diff_schemas(&left_schema, &right_schema);
+    let mut blob_store = BTreeMap::new();
+    let mut table_diffs = Vec::with_capacity(schema_diff.tables.len());
+    let mut data_summary = DataDiffSummary::default();
+
+    for td_schema in &schema_diff.tables {
+        let lt = left_schema.table(&td_schema.name);
+        let rt = right_schema.table(&td_schema.name);
+
+        let table_diff = match (lt, rt) {
+            (Some(lt), Some(rt)) => diff_both_sides_table_parallel(
+                &td_schema.name,
+                td_schema.status,
+                left_conn,
+                lt,
+                right_conn,
+                rt,
+                options,
+                &mut blob_store,
+            )?,
+            (Some(lt), None) => diff_single_side_table(
+                &td_schema.name,
+                SchemaObjectStatus::Removed,
+                left_conn,
+                lt,
+                false,
+                options,
+                &mut blob_store,
+            )?,
+            (None, Some(rt)) => diff_single_side_table(
+                &td_schema.name,
+                SchemaObjectStatus::Added,
+                right_conn,
+                rt,
+                true,
+                options,
+                &mut blob_store,
+            )?,
+            (None, None) => {
+                return Err(SqliteError::Query(format!(
+                    "table '{}' missing from both schemas",
+                    td_schema.name
+                )));
+            }
+        };
+
+        data_summary.total_tables_compared += 1;
+        if table_diff.has_data_changes() {
+            data_summary.tables_with_data_diffs += 1;
+        }
+        data_summary.total_added_rows += table_diff.added_rows;
+        data_summary.total_removed_rows += table_diff.removed_rows;
+        data_summary.total_modified_rows += table_diff.modified_rows;
+        data_summary.total_unchanged_rows += table_diff.unchanged_rows;
+        if table_diff.truncated {
+            data_summary.any_truncated = true;
+        }
+
+        table_diffs.push(table_diff);
+    }
+
+    Ok(SqliteCompareReport {
+        generated_at: Utc::now(),
+        left: left_meta,
+        right: right_meta,
+        left_schema,
+        right_schema,
+        schema_diff,
+        table_diffs,
+        data_summary,
+        blob_store,
+    })
 }
 
 struct ConnectionSource<'a> {
@@ -616,7 +849,6 @@ fn diff_single_side_table(
         &pk_columns,
         rowid_alias.as_deref(),
         options,
-        blob_store,
     )?;
 
     let row_status = if is_right_side {
@@ -627,6 +859,9 @@ fn diff_single_side_table(
 
     let mut rows = Vec::with_capacity(fetched.len());
     for fr in fetched {
+        if is_right_side {
+            commit_pending_blobs(fr.pending_blobs, blob_store);
+        }
         let cells = columns
             .iter()
             .zip(fr.values)
@@ -680,6 +915,664 @@ fn diff_single_side_table(
     })
 }
 
+/// Shared column alignment metadata for comparing a table present on both sides.
+struct TableAlignLayout {
+    left_col_names: Vec<String>,
+    right_col_names: Vec<String>,
+    union_columns: Vec<String>,
+    /// For each union column index, the corresponding column index in Left (if present).
+    union_to_left: Vec<Option<usize>>,
+    /// For each union column index, the corresponding column index in Right (if present).
+    union_to_right: Vec<Option<usize>>,
+}
+
+impl TableAlignLayout {
+    fn build(lt: &TableSchema, rt: &TableSchema) -> Self {
+        let left_col_names: Vec<String> = lt.columns.iter().map(|c| c.name.clone()).collect();
+        let right_col_names: Vec<String> = rt.columns.iter().map(|c| c.name.clone()).collect();
+        let left_col_index: HashMap<&str, usize> = left_col_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), i))
+            .collect();
+        let right_col_index: HashMap<&str, usize> = right_col_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), i))
+            .collect();
+
+        let mut union_columns: Vec<String> = left_col_names.clone();
+        for c in &right_col_names {
+            if !left_col_index.contains_key(c.as_str()) {
+                union_columns.push(c.clone());
+            }
+        }
+        let union_to_left = union_columns
+            .iter()
+            .map(|c| left_col_index.get(c.as_str()).copied())
+            .collect();
+        let union_to_right = union_columns
+            .iter()
+            .map(|c| right_col_index.get(c.as_str()).copied())
+            .collect();
+
+        Self {
+            left_col_names,
+            right_col_names,
+            union_columns,
+            union_to_left,
+            union_to_right,
+        }
+    }
+}
+
+struct MergeCounters {
+    added_rows: usize,
+    removed_rows: usize,
+    modified_rows: usize,
+    unchanged_rows: usize,
+    retained_unchanged: usize,
+    rows: Vec<RowDiff>,
+}
+
+impl MergeCounters {
+    fn new() -> Self {
+        Self {
+            added_rows: 0,
+            removed_rows: 0,
+            modified_rows: 0,
+            unchanged_rows: 0,
+            retained_unchanged: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    fn push_added(
+        &mut self,
+        rr: FetchedRow,
+        layout: &TableAlignLayout,
+        blob_store: &mut BTreeMap<String, String>,
+    ) {
+        self.added_rows += 1;
+        commit_pending_blobs(rr.pending_blobs, blob_store);
+        let mut r_vals: Vec<Option<SqlCellValue>> = rr.values.into_iter().map(Some).collect();
+        let cells = layout
+            .union_columns
+            .iter()
+            .zip(&layout.union_to_right)
+            .map(|(col, &r_idx)| CellDiff {
+                column: col.clone(),
+                left: None,
+                right: r_idx.and_then(|idx| r_vals.get_mut(idx).and_then(Option::take)),
+                changed: true,
+            })
+            .collect();
+        self.rows.push(RowDiff {
+            status: RowDiffStatus::Added,
+            pk_key: rr.pk_key,
+            pk_values: rr.pk_values,
+            cells,
+        });
+    }
+
+    fn push_removed(
+        &mut self,
+        lr: FetchedRow,
+        layout: &TableAlignLayout,
+        blob_store: &mut BTreeMap<String, String>,
+    ) {
+        self.removed_rows += 1;
+        commit_pk_blobs(&lr.pk_values, lr.pending_blobs, blob_store);
+        let mut l_vals: Vec<Option<SqlCellValue>> = lr.values.into_iter().map(Some).collect();
+        let cells = layout
+            .union_columns
+            .iter()
+            .zip(&layout.union_to_left)
+            .map(|(col, &l_idx)| CellDiff {
+                column: col.clone(),
+                left: l_idx.and_then(|idx| l_vals.get_mut(idx).and_then(Option::take)),
+                right: None,
+                changed: true,
+            })
+            .collect();
+        self.rows.push(RowDiff {
+            status: RowDiffStatus::Removed,
+            pk_key: lr.pk_key,
+            pk_values: lr.pk_values,
+            cells,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_matched(
+        &mut self,
+        lr: FetchedRow,
+        rr: FetchedRow,
+        layout: &TableAlignLayout,
+        status: SchemaObjectStatus,
+        strategy: KeyStrategy,
+        options: &CompareOptions,
+        blob_store: &mut BTreeMap<String, String>,
+    ) {
+        let mut any_changed = false;
+        for (l_idx, r_idx) in layout.union_to_left.iter().zip(&layout.union_to_right) {
+            let lv = l_idx.and_then(|idx| lr.values.get(idx));
+            let rv = r_idx.and_then(|idx| rr.values.get(idx));
+            let changed = match (lv, rv) {
+                (Some(l), Some(r)) => !l.sql_eq(r),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                any_changed = true;
+                break;
+            }
+        }
+
+        if any_changed {
+            self.modified_rows += 1;
+            commit_pending_blobs(rr.pending_blobs, blob_store);
+            commit_pk_blobs(&lr.pk_values, lr.pending_blobs, blob_store);
+            let mut l_vals: Vec<Option<SqlCellValue>> = lr.values.into_iter().map(Some).collect();
+            let mut r_vals: Vec<Option<SqlCellValue>> = rr.values.into_iter().map(Some).collect();
+            let cells = layout
+                .union_columns
+                .iter()
+                .zip(layout.union_to_left.iter().zip(&layout.union_to_right))
+                .map(|(col, (&l_idx, &r_idx))| {
+                    let lv = l_idx.and_then(|idx| l_vals.get_mut(idx).and_then(Option::take));
+                    let rv = r_idx.and_then(|idx| r_vals.get_mut(idx).and_then(Option::take));
+                    let changed = match (&lv, &rv) {
+                        (Some(l), Some(r)) => !l.sql_eq(r),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    CellDiff {
+                        column: col.clone(),
+                        left: lv,
+                        right: rv,
+                        changed,
+                    }
+                })
+                .collect();
+            self.rows.push(RowDiff {
+                status: RowDiffStatus::Modified,
+                pk_key: rr.pk_key,
+                pk_values: rr.pk_values,
+                cells,
+            });
+        } else {
+            self.unchanged_rows += 1;
+            if options.include_unchanged_rows
+                && self.retained_unchanged < options.max_retained_unchanged_rows
+            {
+                self.retained_unchanged += 1;
+                // Only record unchanged-row BLOBs when a schema/RowHash table rebuild may re-insert them.
+                if status != SchemaObjectStatus::Unchanged || strategy == KeyStrategy::RowHash {
+                    commit_pending_blobs(rr.pending_blobs, blob_store);
+                }
+                let mut l_vals: Vec<Option<SqlCellValue>> =
+                    lr.values.into_iter().map(Some).collect();
+                let mut r_vals: Vec<Option<SqlCellValue>> =
+                    rr.values.into_iter().map(Some).collect();
+                let cells = layout
+                    .union_columns
+                    .iter()
+                    .zip(layout.union_to_left.iter().zip(&layout.union_to_right))
+                    .map(|(col, (&l_idx, &r_idx))| CellDiff {
+                        column: col.clone(),
+                        left: l_idx.and_then(|idx| l_vals.get_mut(idx).and_then(Option::take)),
+                        right: r_idx.and_then(|idx| r_vals.get_mut(idx).and_then(Option::take)),
+                        changed: false,
+                    })
+                    .collect();
+                self.rows.push(RowDiff {
+                    status: RowDiffStatus::Unchanged,
+                    pk_key: rr.pk_key,
+                    pk_values: rr.pk_values,
+                    cells,
+                });
+            }
+        }
+    }
+}
+
+fn build_select_sql(
+    table: &TableSchema,
+    columns: &[String],
+    strategy: KeyStrategy,
+    pk_columns: &[String],
+    rowid_alias: Option<&str>,
+    fetch_limit: usize,
+) -> (String, bool) {
+    let select_cols: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+    let table_ident = quote_ident(&table.name);
+    match strategy {
+        KeyStrategy::PrimaryKey => {
+            let order_cols: Vec<String> = pk_columns.iter().map(|c| quote_ident(c)).collect();
+            (
+                format!(
+                    "SELECT {} FROM {} ORDER BY {} LIMIT {}",
+                    select_cols.join(", "),
+                    table_ident,
+                    order_cols.join(", "),
+                    fetch_limit
+                ),
+                false,
+            )
+        }
+        KeyStrategy::RowId => {
+            let alias = rowid_alias.unwrap_or("_rowid_");
+            (
+                format!(
+                    "SELECT {alias}, {} FROM {} ORDER BY {alias} ASC LIMIT {}",
+                    select_cols.join(", "),
+                    table_ident,
+                    fetch_limit
+                ),
+                true,
+            )
+        }
+        // Drop SQL ORDER BY for RowHash so SQLite avoids external disk-sorting large tables;
+        // rows are aligned and sorted deterministically in Rust by canonical BLAKE3 hash.
+        KeyStrategy::RowHash => (
+            format!(
+                "SELECT {} FROM {} LIMIT {}",
+                select_cols.join(", "),
+                table_ident,
+                fetch_limit
+            ),
+            false,
+        ),
+    }
+}
+
+fn table_has_custom_collation(lt: &TableSchema, rt: &TableSchema) -> bool {
+    let check = |sql: &str| {
+        sql.as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"COLLATE"))
+    };
+    check(&lt.sql) || check(&rt.sql)
+}
+
+struct StreamCursorState {
+    has_leading_rowid: bool,
+    pk_indices: Vec<usize>,
+    strategy: KeyStrategy,
+    pk_columns: Vec<String>,
+    rowid_alias: Option<String>,
+    count: usize,
+    truncated: bool,
+    prev_base_key: Option<RowKey>,
+    dup_occ: i64,
+    out_of_order: bool,
+}
+
+impl StreamCursorState {
+    fn new(
+        columns: &[String],
+        strategy: KeyStrategy,
+        pk_columns: &[String],
+        rowid_alias: Option<&str>,
+        has_leading_rowid: bool,
+    ) -> Self {
+        let col_pos: HashMap<&str, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.as_str(), i))
+            .collect();
+        let pk_indices = pk_columns
+            .iter()
+            .map(|c| col_pos.get(c.as_str()).copied().unwrap_or(usize::MAX))
+            .collect();
+        Self {
+            has_leading_rowid,
+            pk_indices,
+            strategy,
+            pk_columns: pk_columns.to_vec(),
+            rowid_alias: rowid_alias.map(ToString::to_string),
+            count: 0,
+            truncated: false,
+            prev_base_key: None,
+            dup_occ: 0,
+            out_of_order: false,
+        }
+    }
+
+    fn next_row(
+        &mut self,
+        rows: &mut rusqlite::Rows<'_>,
+        col_count: usize,
+        options: &CompareOptions,
+    ) -> SqliteResult<Option<FetchedRow>> {
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        if self.count >= options.max_rows_per_table {
+            self.truncated = true;
+            return Ok(None);
+        }
+        self.count += 1;
+
+        let offset = usize::from(self.has_leading_rowid);
+        let rowid_val = if self.has_leading_rowid {
+            Some(row.get::<_, i64>(0)?)
+        } else {
+            None
+        };
+
+        let mut values = Vec::with_capacity(col_count);
+        let mut pending_blobs = Vec::new();
+        for col_idx in 0..col_count {
+            let val_ref = row.get_ref(offset + col_idx)?;
+            let (cell, pending) = SqlCellValue::from_value_ref_deferred(
+                val_ref,
+                options.blob_preview_bytes,
+                options.max_inline_blob_bytes,
+            );
+            if let Some(p) = pending {
+                pending_blobs.push(p);
+            }
+            values.push(cell);
+        }
+
+        let (base_key, mut pk_key, pk_values) = match self.strategy {
+            KeyStrategy::PrimaryKey => {
+                let mut atoms = Vec::with_capacity(self.pk_columns.len());
+                let mut labels = Vec::with_capacity(self.pk_columns.len());
+                let mut pairs = Vec::with_capacity(self.pk_columns.len());
+                for (pk_col, &idx) in self.pk_columns.iter().zip(&self.pk_indices) {
+                    let val = values.get(idx).cloned().unwrap_or(SqlCellValue::Null);
+                    atoms.push(KeyAtom::from_cell(&val));
+                    labels.push(val.display_compact());
+                    pairs.push((pk_col.clone(), val));
+                }
+                (RowKey(atoms), labels.join(" | "), pairs)
+            }
+            KeyStrategy::RowId => {
+                let id = rowid_val.unwrap_or(0);
+                let alias = self
+                    .rowid_alias
+                    .clone()
+                    .unwrap_or_else(|| "rowid".to_string());
+                (
+                    RowKey(vec![KeyAtom::Integer(id)]),
+                    id.to_string(),
+                    vec![(alias, SqlCellValue::Integer(id))],
+                )
+            }
+            KeyStrategy::RowHash => unreachable!("streaming cursor only used for PrimaryKey/RowId"),
+        };
+
+        let mut final_key = base_key.clone();
+        if let Some(ref prev) = self.prev_base_key {
+            match base_key.cmp(prev) {
+                Ordering::Less => {
+                    // SQLite ordering diverged from Rust `KeyAtom` ordering (e.g. mixed Int/Real PK).
+                    self.out_of_order = true;
+                    return Ok(None);
+                }
+                Ordering::Equal => {
+                    self.dup_occ += 1;
+                    final_key.0.push(KeyAtom::Integer(self.dup_occ));
+                    pk_key = format!("{pk_key}#{}", self.dup_occ);
+                }
+                Ordering::Greater => {
+                    self.dup_occ = 0;
+                    self.prev_base_key = Some(base_key);
+                }
+            }
+        } else {
+            self.prev_base_key = Some(base_key);
+        }
+
+        Ok(Some(FetchedRow {
+            key: final_key,
+            pk_key,
+            pk_values,
+            values,
+            pending_blobs,
+        }))
+    }
+}
+
+/// Attempt an O(1)-memory streaming two-cursor merge over SQLite's `ORDER BY pk / rowid` cursors.
+/// Returns `Ok(None)` if SQLite's dynamic-typing sort order ever diverges from Rust `RowKey` order,
+/// letting the caller transparently fall back to the exact Rust-sorted two-pointer merge.
+#[allow(clippy::too_many_arguments)]
+fn try_stream_diff_both_sides(
+    table_name: &str,
+    status: SchemaObjectStatus,
+    left_conn: &Connection,
+    lt: &TableSchema,
+    right_conn: &Connection,
+    rt: &TableSchema,
+    layout: &TableAlignLayout,
+    strategy: KeyStrategy,
+    pk_columns: &[String],
+    rowid_alias: Option<&str>,
+    options: &CompareOptions,
+    blob_store: &mut BTreeMap<String, String>,
+) -> SqliteResult<Option<TableDataDiff>> {
+    if layout.left_col_names.is_empty() || layout.right_col_names.is_empty() {
+        return Ok(None);
+    }
+
+    let fetch_limit = options.max_rows_per_table.saturating_add(1);
+    let (l_sql, l_has_rowid) = build_select_sql(
+        lt,
+        &layout.left_col_names,
+        strategy,
+        pk_columns,
+        rowid_alias,
+        fetch_limit,
+    );
+    let (r_sql, r_has_rowid) = build_select_sql(
+        rt,
+        &layout.right_col_names,
+        strategy,
+        pk_columns,
+        rowid_alias,
+        fetch_limit,
+    );
+
+    let mut l_stmt = left_conn.prepare(&l_sql)?;
+    let mut r_stmt = right_conn.prepare(&r_sql)?;
+    let mut l_rows = l_stmt.query([])?;
+    let mut r_rows = r_stmt.query([])?;
+
+    let mut l_cur = StreamCursorState::new(
+        &layout.left_col_names,
+        strategy,
+        pk_columns,
+        rowid_alias,
+        l_has_rowid,
+    );
+    let mut r_cur = StreamCursorState::new(
+        &layout.right_col_names,
+        strategy,
+        pk_columns,
+        rowid_alias,
+        r_has_rowid,
+    );
+
+    let mut l_next = l_cur.next_row(&mut l_rows, layout.left_col_names.len(), options)?;
+    let mut r_next = r_cur.next_row(&mut r_rows, layout.right_col_names.len(), options)?;
+    if l_cur.out_of_order || r_cur.out_of_order {
+        return Ok(None);
+    }
+
+    // Use a local blob staging map so if we ever bail out on out-of-order, `blob_store` is untouched.
+    let mut local_blobs = BTreeMap::new();
+    let mut counters = MergeCounters::new();
+
+    loop {
+        match (l_next.take(), r_next.take()) {
+            (Some(lr), Some(rr)) => match lr.key.cmp(&rr.key) {
+                Ordering::Less => {
+                    counters.push_removed(lr, layout, &mut local_blobs);
+                    r_next = Some(rr);
+                    l_next = l_cur.next_row(&mut l_rows, layout.left_col_names.len(), options)?;
+                }
+                Ordering::Greater => {
+                    counters.push_added(rr, layout, &mut local_blobs);
+                    l_next = Some(lr);
+                    r_next = r_cur.next_row(&mut r_rows, layout.right_col_names.len(), options)?;
+                }
+                Ordering::Equal => {
+                    counters.push_matched(
+                        lr,
+                        rr,
+                        layout,
+                        status,
+                        strategy,
+                        options,
+                        &mut local_blobs,
+                    );
+                    l_next = l_cur.next_row(&mut l_rows, layout.left_col_names.len(), options)?;
+                    r_next = r_cur.next_row(&mut r_rows, layout.right_col_names.len(), options)?;
+                }
+            },
+            (Some(lr), None) => {
+                counters.push_removed(lr, layout, &mut local_blobs);
+                l_next = l_cur.next_row(&mut l_rows, layout.left_col_names.len(), options)?;
+            }
+            (None, Some(rr)) => {
+                counters.push_added(rr, layout, &mut local_blobs);
+                r_next = r_cur.next_row(&mut r_rows, layout.right_col_names.len(), options)?;
+            }
+            (None, None) => break,
+        }
+        if l_cur.out_of_order || r_cur.out_of_order {
+            return Ok(None);
+        }
+    }
+
+    for (k, v) in local_blobs {
+        blob_store.entry(k).or_insert(v);
+    }
+
+    Ok(Some(TableDataDiff {
+        table_name: table_name.to_string(),
+        status,
+        columns: layout.union_columns.clone(),
+        pk_columns: pk_columns.to_vec(),
+        key_strategy: strategy,
+        rowid_alias: rowid_alias.map(ToString::to_string),
+        left_rows: lt.row_count,
+        right_rows: rt.row_count,
+        added_rows: counters.added_rows,
+        removed_rows: counters.removed_rows,
+        modified_rows: counters.modified_rows,
+        unchanged_rows: counters.unchanged_rows,
+        truncated: l_cur.truncated || r_cur.truncated,
+        rows: counters.rows,
+    }))
+}
+
+/// Consume two `Vec<FetchedRow>`s by value: sort in Rust, disambiguate any duplicate keys in place,
+/// and two-pointer merge with zero `BTreeMap`/`BTreeSet` overhead.
+#[allow(clippy::too_many_arguments)]
+fn merge_fetched_vecs(
+    table_name: &str,
+    status: SchemaObjectStatus,
+    lt: &TableSchema,
+    rt: &TableSchema,
+    layout: TableAlignLayout,
+    strategy: KeyStrategy,
+    pk_columns: Vec<String>,
+    rowid_alias: Option<String>,
+    mut left_fetched: Vec<FetchedRow>,
+    left_trunc: bool,
+    mut right_fetched: Vec<FetchedRow>,
+    right_trunc: bool,
+    options: &CompareOptions,
+    blob_store: &mut BTreeMap<String, String>,
+) -> TableDataDiff {
+    sort_and_disambiguate(&mut left_fetched);
+    sort_and_disambiguate(&mut right_fetched);
+
+    let mut l_iter = left_fetched.into_iter().peekable();
+    let mut r_iter = right_fetched.into_iter().peekable();
+    let mut counters = MergeCounters::new();
+
+    loop {
+        match (l_iter.peek(), r_iter.peek()) {
+            (Some(l), Some(r)) => match l.key.cmp(&r.key) {
+                Ordering::Less => {
+                    if let Some(lr) = l_iter.next() {
+                        counters.push_removed(lr, &layout, blob_store);
+                    }
+                }
+                Ordering::Greater => {
+                    if let Some(rr) = r_iter.next() {
+                        counters.push_added(rr, &layout, blob_store);
+                    }
+                }
+                Ordering::Equal => {
+                    if let (Some(lr), Some(rr)) = (l_iter.next(), r_iter.next()) {
+                        counters.push_matched(
+                            lr, rr, &layout, status, strategy, options, blob_store,
+                        );
+                    }
+                }
+            },
+            (Some(_), None) => {
+                if let Some(lr) = l_iter.next() {
+                    counters.push_removed(lr, &layout, blob_store);
+                }
+            }
+            (None, Some(_)) => {
+                if let Some(rr) = r_iter.next() {
+                    counters.push_added(rr, &layout, blob_store);
+                }
+            }
+            (None, None) => break,
+        }
+    }
+
+    TableDataDiff {
+        table_name: table_name.to_string(),
+        status,
+        columns: layout.union_columns,
+        pk_columns,
+        key_strategy: strategy,
+        rowid_alias,
+        left_rows: lt.row_count,
+        right_rows: rt.row_count,
+        added_rows: counters.added_rows,
+        removed_rows: counters.removed_rows,
+        modified_rows: counters.modified_rows,
+        unchanged_rows: counters.unchanged_rows,
+        truncated: left_trunc || right_trunc,
+        rows: counters.rows,
+    }
+}
+
+fn sort_and_disambiguate(rows: &mut [FetchedRow]) {
+    rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    let mut prev_base: Option<RowKey> = None;
+    let mut dup_occ = 0i64;
+    let mut any_dup = false;
+    for row in rows.iter_mut() {
+        if let Some(ref prev) = prev_base
+            && &row.key == prev
+        {
+            dup_occ += 1;
+            row.key.0.push(KeyAtom::Integer(dup_occ));
+            row.pk_key = format!("{}#{dup_occ}", row.pk_key);
+            any_dup = true;
+            continue;
+        }
+        dup_occ = 0;
+        prev_base = Some(row.key.clone());
+    }
+    if any_dup {
+        rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn diff_both_sides_table(
     table_name: &str,
@@ -691,187 +1584,140 @@ fn diff_both_sides_table(
     options: &CompareOptions,
     blob_store: &mut BTreeMap<String, String>,
 ) -> SqliteResult<TableDataDiff> {
-    // Unified column order: Left columns first, then any newly added Right columns.
-    let left_col_names: Vec<String> = lt.columns.iter().map(|c| c.name.clone()).collect();
-    let right_col_names: Vec<String> = rt.columns.iter().map(|c| c.name.clone()).collect();
-    let left_col_index: BTreeMap<&str, usize> = left_col_names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
-        .collect();
-    let right_col_index: BTreeMap<&str, usize> = right_col_names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
-        .collect();
-
-    let mut union_columns: Vec<String> = left_col_names.clone();
-    for c in &right_col_names {
-        if !left_col_index.contains_key(c.as_str()) {
-            union_columns.push(c.clone());
-        }
-    }
-
+    let layout = TableAlignLayout::build(lt, rt);
     let (strategy, pk_columns, rowid_alias) = choose_pair_strategy(lt, rt);
+
+    // Fast path: O(1)-RAM streaming cursor merge for RowId and standard PrimaryKey tables.
+    let can_stream = matches!(strategy, KeyStrategy::RowId)
+        || (strategy == KeyStrategy::PrimaryKey && !table_has_custom_collation(lt, rt));
+    if can_stream
+        && let Some(diff) = try_stream_diff_both_sides(
+            table_name,
+            status,
+            left_conn,
+            lt,
+            right_conn,
+            rt,
+            &layout,
+            strategy,
+            &pk_columns,
+            rowid_alias.as_deref(),
+            options,
+            blob_store,
+        )?
+    {
+        return Ok(diff);
+    }
 
     let (left_fetched, left_trunc) = fetch_table_rows(
         left_conn,
         lt,
-        &left_col_names,
+        &layout.left_col_names,
         strategy,
         &pk_columns,
         rowid_alias.as_deref(),
         options,
-        blob_store,
     )?;
     let (right_fetched, right_trunc) = fetch_table_rows(
         right_conn,
         rt,
-        &right_col_names,
+        &layout.right_col_names,
         strategy,
         &pk_columns,
         rowid_alias.as_deref(),
         options,
-        blob_store,
     )?;
 
-    let left_map = index_fetched_rows(left_fetched);
-    let right_map = index_fetched_rows(right_fetched);
-
-    let mut all_keys: BTreeSet<&RowKey> = BTreeSet::new();
-    for k in left_map.keys() {
-        all_keys.insert(k);
-    }
-    for k in right_map.keys() {
-        all_keys.insert(k);
-    }
-
-    let mut added_rows = 0usize;
-    let mut removed_rows = 0usize;
-    let mut modified_rows = 0usize;
-    let mut unchanged_rows = 0usize;
-    let mut rows = Vec::new();
-
-    for key in all_keys {
-        match (left_map.get(key), right_map.get(key)) {
-            (None, Some(rr)) => {
-                added_rows += 1;
-                let cells = union_columns
-                    .iter()
-                    .map(|col| {
-                        let rv = right_col_index
-                            .get(col.as_str())
-                            .and_then(|&idx| rr.values.get(idx))
-                            .cloned();
-                        CellDiff {
-                            column: col.clone(),
-                            left: None,
-                            right: rv,
-                            changed: true,
-                        }
-                    })
-                    .collect();
-                rows.push(RowDiff {
-                    status: RowDiffStatus::Added,
-                    pk_key: rr.pk_key.clone(),
-                    pk_values: rr.pk_values.clone(),
-                    cells,
-                });
-            }
-            (Some(lr), None) => {
-                removed_rows += 1;
-                let cells = union_columns
-                    .iter()
-                    .map(|col| {
-                        let lv = left_col_index
-                            .get(col.as_str())
-                            .and_then(|&idx| lr.values.get(idx))
-                            .cloned();
-                        CellDiff {
-                            column: col.clone(),
-                            left: lv,
-                            right: None,
-                            changed: true,
-                        }
-                    })
-                    .collect();
-                rows.push(RowDiff {
-                    status: RowDiffStatus::Removed,
-                    pk_key: lr.pk_key.clone(),
-                    pk_values: lr.pk_values.clone(),
-                    cells,
-                });
-            }
-            (Some(lr), Some(rr)) => {
-                let mut any_changed = false;
-                let cells: Vec<CellDiff> = union_columns
-                    .iter()
-                    .map(|col| {
-                        let lv = left_col_index
-                            .get(col.as_str())
-                            .and_then(|&idx| lr.values.get(idx))
-                            .cloned();
-                        let rv = right_col_index
-                            .get(col.as_str())
-                            .and_then(|&idx| rr.values.get(idx))
-                            .cloned();
-                        let changed = match (&lv, &rv) {
-                            (Some(l), Some(r)) => !l.sql_eq(r),
-                            (None, None) => false,
-                            _ => true,
-                        };
-                        if changed {
-                            any_changed = true;
-                        }
-                        CellDiff {
-                            column: col.clone(),
-                            left: lv,
-                            right: rv,
-                            changed,
-                        }
-                    })
-                    .collect();
-
-                if any_changed {
-                    modified_rows += 1;
-                    rows.push(RowDiff {
-                        status: RowDiffStatus::Modified,
-                        pk_key: rr.pk_key.clone(),
-                        pk_values: rr.pk_values.clone(),
-                        cells,
-                    });
-                } else {
-                    unchanged_rows += 1;
-                    if options.include_unchanged_rows {
-                        rows.push(RowDiff {
-                            status: RowDiffStatus::Unchanged,
-                            pk_key: rr.pk_key.clone(),
-                            pk_values: rr.pk_values.clone(),
-                            cells,
-                        });
-                    }
-                }
-            }
-            (None, None) => {}
-        }
-    }
-
-    Ok(TableDataDiff {
-        table_name: table_name.to_string(),
+    Ok(merge_fetched_vecs(
+        table_name,
         status,
-        columns: union_columns,
+        lt,
+        rt,
+        layout,
+        strategy,
         pk_columns,
-        key_strategy: strategy,
         rowid_alias,
-        left_rows: lt.row_count,
-        right_rows: rt.row_count,
-        added_rows,
-        removed_rows,
-        modified_rows,
-        unchanged_rows,
-        truncated: left_trunc || right_trunc,
-        rows,
-    })
+        left_fetched,
+        left_trunc,
+        right_fetched,
+        right_trunc,
+        options,
+        blob_store,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_both_sides_table_parallel(
+    table_name: &str,
+    status: SchemaObjectStatus,
+    left_conn: &mut Connection,
+    lt: &TableSchema,
+    right_conn: &mut Connection,
+    rt: &TableSchema,
+    options: &CompareOptions,
+    blob_store: &mut BTreeMap<String, String>,
+) -> SqliteResult<TableDataDiff> {
+    let layout = TableAlignLayout::build(lt, rt);
+    let (strategy, pk_columns, rowid_alias) = choose_pair_strategy(lt, rt);
+
+    // Fast path: O(1)-RAM streaming cursor merge for RowId and standard PrimaryKey tables.
+    let can_stream = matches!(strategy, KeyStrategy::RowId)
+        || (strategy == KeyStrategy::PrimaryKey && !table_has_custom_collation(lt, rt));
+    if can_stream
+        && let Some(diff) = try_stream_diff_both_sides(
+            table_name,
+            status,
+            left_conn,
+            lt,
+            right_conn,
+            rt,
+            &layout,
+            strategy,
+            &pk_columns,
+            rowid_alias.as_deref(),
+            options,
+            blob_store,
+        )?
+    {
+        return Ok(diff);
+    }
+
+    // Parallel L/R table fetches on owned connections for RowHash / custom-collation PK fallback.
+    let left_c = &mut *left_conn;
+    let right_c = &mut *right_conn;
+    let left_cols = &layout.left_col_names;
+    let right_cols = &layout.right_col_names;
+    let pk_cols = &pk_columns;
+    let rowid_ref = rowid_alias.as_deref();
+    let (left_res, right_res) = rayon::join(
+        move || {
+            let conn = left_c;
+            fetch_table_rows(conn, lt, left_cols, strategy, pk_cols, rowid_ref, options)
+        },
+        move || {
+            let conn = right_c;
+            fetch_table_rows(conn, rt, right_cols, strategy, pk_cols, rowid_ref, options)
+        },
+    );
+    let (left_fetched, left_trunc) = left_res?;
+    let (right_fetched, right_trunc) = right_res?;
+
+    Ok(merge_fetched_vecs(
+        table_name,
+        status,
+        lt,
+        rt,
+        layout,
+        strategy,
+        pk_columns,
+        rowid_alias,
+        left_fetched,
+        left_trunc,
+        right_fetched,
+        right_trunc,
+        options,
+        blob_store,
+    ))
 }
 
 fn choose_single_side_strategy(table: &TableSchema) -> (KeyStrategy, Vec<String>, Option<String>) {
@@ -933,65 +1779,30 @@ fn fetch_table_rows(
     pk_columns: &[String],
     rowid_alias: Option<&str>,
     options: &CompareOptions,
-    blob_store: &mut BTreeMap<String, String>,
 ) -> SqliteResult<(Vec<FetchedRow>, bool)> {
     if columns.is_empty() {
         return Ok((Vec::new(), false));
     }
 
-    let select_cols: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-    let table_ident = quote_ident(&table.name);
     let fetch_limit = options.max_rows_per_table.saturating_add(1);
+    let (sql, has_leading_rowid) =
+        build_select_sql(table, columns, strategy, pk_columns, rowid_alias, fetch_limit);
 
-    let (sql, has_leading_rowid) = match strategy {
-        KeyStrategy::PrimaryKey => {
-            let order_cols: Vec<String> = pk_columns.iter().map(|c| quote_ident(c)).collect();
-            (
-                format!(
-                    "SELECT {} FROM {} ORDER BY {} LIMIT {}",
-                    select_cols.join(", "),
-                    table_ident,
-                    order_cols.join(", "),
-                    fetch_limit
-                ),
-                false,
-            )
-        }
-        KeyStrategy::RowId => {
-            let alias = rowid_alias.unwrap_or("_rowid_");
-            (
-                format!(
-                    "SELECT {alias}, {} FROM {} ORDER BY {alias} ASC LIMIT {}",
-                    select_cols.join(", "),
-                    table_ident,
-                    fetch_limit
-                ),
-                true,
-            )
-        }
-        KeyStrategy::RowHash => (
-            format!(
-                "SELECT {} FROM {} ORDER BY {} LIMIT {}",
-                select_cols.join(", "),
-                table_ident,
-                select_cols.join(", "),
-                fetch_limit
-            ),
-            false,
-        ),
-    };
-
-    let col_positions: BTreeMap<&str, usize> = columns
+    let col_positions: HashMap<&str, usize> = columns
         .iter()
         .enumerate()
         .map(|(i, c)| (c.as_str(), i))
+        .collect();
+    let pk_indices: Vec<usize> = pk_columns
+        .iter()
+        .map(|c| col_positions.get(c.as_str()).copied().unwrap_or(usize::MAX))
         .collect();
 
     let mut stmt = conn.prepare(&sql)?;
     let mut query_rows = stmt.query([])?;
     let mut fetched = Vec::new();
     let mut truncated = false;
-    let mut hash_occurrences: BTreeMap<String, usize> = BTreeMap::new();
+    let mut hash_occurrences: HashMap<String, usize> = HashMap::new();
 
     while let Some(row) = query_rows.next()? {
         if fetched.len() >= options.max_rows_per_table {
@@ -1007,14 +1818,18 @@ fn fetch_table_rows(
         };
 
         let mut values = Vec::with_capacity(columns.len());
+        let mut pending_blobs = Vec::new();
         for col_idx in 0..columns.len() {
             let val_ref = row.get_ref(offset + col_idx)?;
-            values.push(SqlCellValue::from_value_ref(
+            let (cell, pending) = SqlCellValue::from_value_ref_deferred(
                 val_ref,
                 options.blob_preview_bytes,
                 options.max_inline_blob_bytes,
-                blob_store,
-            ));
+            );
+            if let Some(p) = pending {
+                pending_blobs.push(p);
+            }
+            values.push(cell);
         }
 
         let (key, pk_key, pk_values) = match strategy {
@@ -1022,12 +1837,8 @@ fn fetch_table_rows(
                 let mut atoms = Vec::with_capacity(pk_columns.len());
                 let mut labels = Vec::with_capacity(pk_columns.len());
                 let mut pairs = Vec::with_capacity(pk_columns.len());
-                for pk_col in pk_columns {
-                    let val = col_positions
-                        .get(pk_col.as_str())
-                        .and_then(|&idx| values.get(idx))
-                        .cloned()
-                        .unwrap_or(SqlCellValue::Null);
+                for (pk_col, &idx) in pk_columns.iter().zip(&pk_indices) {
+                    let val = values.get(idx).cloned().unwrap_or(SqlCellValue::Null);
                     atoms.push(KeyAtom::from_cell(&val));
                     labels.push(val.display_compact());
                     pairs.push((pk_col.clone(), val));
@@ -1071,27 +1882,11 @@ fn fetch_table_rows(
             pk_key,
             pk_values,
             values,
+            pending_blobs,
         });
     }
 
     Ok((fetched, truncated))
-}
-
-fn index_fetched_rows(fetched: Vec<FetchedRow>) -> BTreeMap<RowKey, FetchedRow> {
-    let mut map = BTreeMap::new();
-    let mut dup_counts: BTreeMap<RowKey, i64> = BTreeMap::new();
-    for mut row in fetched {
-        if map.contains_key(&row.key) {
-            // SQLite permits multiple NULLs inside non-INTEGER PRIMARY KEY columns; disambiguate
-            // deterministically by occurrence ordinal so no row is ever silently dropped.
-            let next_occ = dup_counts.entry(row.key.clone()).or_insert(0);
-            *next_occ += 1;
-            row.key.0.push(KeyAtom::Integer(*next_occ));
-            row.pk_key = format!("{}#{}", row.pk_key, *next_occ);
-        }
-        map.insert(row.key.clone(), row);
-    }
-    map
 }
 
 fn hash_canonical_row(columns: &[String], values: &[SqlCellValue]) -> String {

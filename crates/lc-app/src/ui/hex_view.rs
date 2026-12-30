@@ -2,8 +2,10 @@
 //! comparison, byte-by-byte & windowed insert/delete resync diff, hex/UTF-8 search, sparse
 //! patch inline editing with Undo/Redo & atomic save, and live Multi-Endian Data Inspector.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,7 +16,7 @@ use gpui_kit::*;
 use lc_core::{SessionProfile, VfsUri};
 use lc_data::{
     BytesPerRow, DataInspectorValues, HexByteStatus, HexCompareSession, HexDiffMode, HexDocument,
-    HexOverviewBucket, HexRow, HexSearchQuery, HexSide,
+    HexOverviewBucket, HexRow, HexSearchQuery, HexSide, search_document,
 };
 use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
@@ -34,11 +36,55 @@ use crate::ui::{
 const HEX_ROW_HEIGHT_PX: f32 = 24.0;
 const HEX_OVERVIEW_BUCKETS: usize = 512;
 const HEX_ASYNC_OVERVIEW_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const HEX_EXHAUSTIVE_OVERVIEW_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchInputMode {
     HexPattern,
     Utf8Text,
+}
+
+/// Lightweight, `Send + Sync` backing descriptor allowing background diff-navigation and search
+/// tasks to re-open local files via O(1)-RAM `mmap` or reuse in-memory buffers without cloning
+/// or blocking the UI thread.
+#[derive(Clone)]
+enum HexBackingRef {
+    Empty,
+    File(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
+
+struct HexDocSnapshot {
+    backing: HexBackingRef,
+    patches: BTreeMap<u64, u8>,
+    logical_len: u64,
+}
+
+impl HexDocSnapshot {
+    fn from_doc(doc: &HexDocument, backing: &HexBackingRef) -> Self {
+        Self {
+            backing: backing.clone(),
+            patches: doc.patches().clone(),
+            logical_len: doc.len(),
+        }
+    }
+
+    fn materialize(&self) -> Result<HexDocument, String> {
+        let mut doc = match &self.backing {
+            HexBackingRef::Empty => HexDocument::from_bytes(Vec::new()),
+            HexBackingRef::File(path) => {
+                HexDocument::open_file(path).map_err(|e| format!("{}: {e}", path.display()))?
+            }
+            HexBackingRef::Memory(bytes) => HexDocument::from_bytes((**bytes).clone()),
+        };
+        for (&off, &val) in &self.patches {
+            let _ = doc.set_byte(off, val);
+        }
+        if self.logical_len > doc.len() {
+            let _ = doc.set_byte(self.logical_len - 1, 0);
+        }
+        Ok(doc)
+    }
 }
 
 pub struct HexView {
@@ -54,14 +100,24 @@ pub struct HexView {
     byte_edit_input: Entity<InputState>,
 
     session: HexCompareSession,
+    left_backing: HexBackingRef,
+    right_backing: HexBackingRef,
     cursor_offset: u64,
     cursor_side: HexSide,
     inspector_left: DataInspectorValues,
     inspector_right: DataInspectorValues,
     search_mode: SearchInputMode,
     last_search_hit: Option<u64>,
+    has_any_diff: bool,
     overview_buckets: Vec<HexOverviewBucket>,
+    cached_scrollbar_segments: Arc<[DiffTrackSegment]>,
     overview_generation: u64,
+    load_generation: u64,
+    nav_generation: u64,
+    search_generation: u64,
+    save_generation: u64,
+    is_loading: bool,
+    saving_side: Option<HexSide>,
     scroll_handle: UniformListScrollHandle,
     scrollbar_state: DiffScrollbarState,
     inspector_scroll: ScrollHandle,
@@ -160,15 +216,30 @@ impl HexView {
             },
         );
 
-        let (sample_l, sample_r) = build_elf_sample_pair();
-        let session = HexCompareSession::new(
-            HexDocument::from_bytes(sample_l),
-            HexDocument::from_bytes(sample_r),
-        );
-        let initial_cursor = if profile.left.is_none() && profile.right.is_none() {
-            0x18
+        let has_real_paths = profile.left.is_some() || profile.right.is_some();
+        let (session, left_backing, right_backing, initial_cursor) = if has_real_paths {
+            (
+                HexCompareSession::new(
+                    HexDocument::from_bytes(Vec::new()),
+                    HexDocument::from_bytes(Vec::new()),
+                ),
+                HexBackingRef::Empty,
+                HexBackingRef::Empty,
+                0u64,
+            )
         } else {
-            0
+            let (sample_l, sample_r) = build_elf_sample_pair();
+            let l_arc = Arc::new(sample_l);
+            let r_arc = Arc::new(sample_r);
+            (
+                HexCompareSession::new(
+                    HexDocument::from_bytes((*l_arc).clone()),
+                    HexDocument::from_bytes((*r_arc).clone()),
+                ),
+                HexBackingRef::Memory(l_arc),
+                HexBackingRef::Memory(r_arc),
+                0x18u64,
+            )
         };
         let inspector_left = session.inspect_at(HexSide::Left, initial_cursor);
         let inspector_right = session.inspect_at(HexSide::Right, initial_cursor);
@@ -184,14 +255,24 @@ impl HexView {
             search_input,
             byte_edit_input,
             session,
+            left_backing,
+            right_backing,
             cursor_offset: initial_cursor,
             cursor_side: HexSide::Left,
             inspector_left,
             inspector_right,
             search_mode: SearchInputMode::HexPattern,
             last_search_hit: None,
+            has_any_diff: false,
             overview_buckets: Vec::new(),
+            cached_scrollbar_segments: Arc::from([]),
             overview_generation: 0,
+            load_generation: 0,
+            nav_generation: 0,
+            search_generation: 0,
+            save_generation: 0,
+            is_loading: false,
+            saving_side: None,
             scroll_handle: UniformListScrollHandle::new(),
             scrollbar_state: DiffScrollbarState::new(),
             inspector_scroll: ScrollHandle::new(),
@@ -200,7 +281,7 @@ impl HexView {
             _subscriptions: vec![sub_left, sub_right, sub_off, sub_search, sub_byte],
         };
 
-        if view.profile.left.is_some() || view.profile.right.is_some() {
+        if has_real_paths {
             view.load_from_inputs(window, cx);
         } else {
             view.refresh_overview_buckets(cx);
@@ -286,6 +367,23 @@ impl HexView {
         self.load_from_inputs(window, cx);
     }
 
+    fn rebuild_cached_scrollbar_segments(&mut self) {
+        let mut segs = segments_from_hex_buckets(&self.overview_buckets);
+        let max_len = self.session.left.len().max(self.session.right.len());
+        if let Some(hit) = self.last_search_hit
+            && max_len > 0
+        {
+            let ratio = (hit as f64 / max_len as f64).clamp(0.0, 1.0) as f32;
+            segs.push(DiffTrackSegment::new(
+                ratio,
+                ratio,
+                DiffTrackKind::Warning,
+                false,
+            ));
+        }
+        self.cached_scrollbar_segments = Arc::from(segs);
+    }
+
     fn refresh_overview_buckets(&mut self, cx: &mut Context<Self>) {
         self.overview_generation = self.overview_generation.wrapping_add(1);
         let generation = self.overview_generation;
@@ -293,6 +391,8 @@ impl HexView {
 
         if max_len <= HEX_ASYNC_OVERVIEW_THRESHOLD_BYTES {
             self.overview_buckets = self.session.compute_overview_buckets(HEX_OVERVIEW_BUCKETS);
+            self.has_any_diff = self.overview_buckets.iter().any(|b| b.has_diff());
+            self.rebuild_cached_scrollbar_segments();
             return;
         }
 
@@ -305,7 +405,19 @@ impl HexView {
             let buckets = bg.await;
             let _ = this.update(cx, |view, cx| {
                 if view.overview_generation == generation {
+                    let any_diff = buckets.iter().any(|b| b.has_diff());
+                    let prev_diff = view.has_any_diff;
+                    let cur_max_len = view.session.left.len().max(view.session.right.len());
+                    if cur_max_len <= HEX_EXHAUSTIVE_OVERVIEW_LIMIT_BYTES {
+                        view.has_any_diff = any_diff;
+                    } else if any_diff {
+                        view.has_any_diff = true;
+                    }
                     view.overview_buckets = buckets;
+                    view.rebuild_cached_scrollbar_segments();
+                    if view.has_any_diff != prev_diff {
+                        view.emit_status(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -314,16 +426,27 @@ impl HexView {
     }
 
     fn load_sample(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.is_loading = false;
+        self.saving_side = None;
+
         let (l, r) = build_elf_sample_pair();
+        let l_arc = Arc::new(l);
+        let r_arc = Arc::new(r);
         self.session = HexCompareSession::new(
-            HexDocument::from_bytes(l),
-            HexDocument::from_bytes(r),
+            HexDocument::from_bytes((*l_arc).clone()),
+            HexDocument::from_bytes((*r_arc).clone()),
         );
+        self.left_backing = HexBackingRef::Memory(l_arc);
+        self.right_backing = HexBackingRef::Memory(r_arc);
         self.left_path_input
             .update(cx, |s, cx| s.set_value("build_v1.elf (sample)", window, cx));
         self.right_path_input
             .update(cx, |s, cx| s.set_value("build_v2.elf (sample)", window, cx));
         self.cursor_offset = 0x18; // ELF entry point diff
+        self.last_search_hit = None;
         self.status_error = None;
         self.refresh_overview_buckets(cx);
         self.refresh_cursor_inspector(window, cx);
@@ -332,6 +455,11 @@ impl HexView {
     }
 
     fn swap_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving_side.is_some() {
+            return;
+        }
+        self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
         let l = self.left_path_input.read(cx).value().to_string();
         let r = self.right_path_input.read(cx).value().to_string();
         self.left_path_input
@@ -339,6 +467,7 @@ impl HexView {
         self.right_path_input
             .update(cx, |s, cx| s.set_value(l, window, cx));
         std::mem::swap(&mut self.session.left, &mut self.session.right);
+        std::mem::swap(&mut self.left_backing, &mut self.right_backing);
         self.refresh_overview_buckets(cx);
         self.refresh_cursor_inspector(window, cx);
         self.emit_status(cx);
@@ -356,39 +485,81 @@ impl HexView {
             return;
         }
 
-        let router = VfsRouter::new();
-        let l_doc = load_hex_doc(&router, &left_str);
-        let r_doc = load_hex_doc(&router, &right_str);
-
-        match (l_doc, r_doc) {
-            (Ok(ld), Ok(rd)) => {
-                let bpr = self.session.bytes_per_row;
-                let mode = self.session.mode;
-                self.session = HexCompareSession::new(ld, rd);
-                self.session.set_bytes_per_row(bpr);
-                self.session.set_mode(mode);
-                self.cursor_offset = self.session.first_diff_offset().unwrap_or(0);
-                self.status_error = None;
-                self.overview_buckets.clear();
-                self.refresh_overview_buckets(cx);
-                self.scroll_to_offset(self.cursor_offset);
-                self.refresh_cursor_inspector(window, cx);
-                self.emit_status(cx);
-                cx.emit(ViewEvent::LogOperation(format!(
-                    "Opened hex compare ({} B vs {} B)",
-                    self.session.left.len(),
-                    self.session.right.len()
-                )));
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                self.status_error = Some(e.clone());
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: e,
-                });
-            }
-        }
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.overview_generation = self.overview_generation.wrapping_add(1);
+        let load_gen = self.load_generation;
+        self.is_loading = true;
+        self.saving_side = None;
+        self.status_error = None;
         cx.notify();
+
+        let router = self.rt.vfs_router.clone();
+        let bpr = self.session.bytes_per_row;
+        let mode = self.session.mode;
+
+        let bg = cx.background_executor().spawn(async move {
+            let (ld, lb) = load_hex_doc_with_backing(&router, &left_str)?;
+            let (rd, rb) = load_hex_doc_with_backing(&router, &right_str)?;
+            let mut session = HexCompareSession::new(ld, rd);
+            session.set_bytes_per_row(bpr);
+            session.set_mode(mode);
+            let first_diff = session.first_diff_offset();
+            let max_len = session.left.len().max(session.right.len());
+            let initial_buckets = if max_len <= HEX_ASYNC_OVERVIEW_THRESHOLD_BYTES {
+                Some(session.compute_overview_buckets(HEX_OVERVIEW_BUCKETS))
+            } else {
+                None
+            };
+            Ok::<_, String>((session, lb, rb, first_diff, initial_buckets))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.load_generation != load_gen {
+                    return;
+                }
+                view.is_loading = false;
+                match result {
+                    Ok((session, lb, rb, first_diff, initial_buckets)) => {
+                        view.session = session;
+                        view.left_backing = lb;
+                        view.right_backing = rb;
+                        view.has_any_diff = first_diff.is_some();
+                        view.cursor_offset = first_diff.unwrap_or(0);
+                        view.last_search_hit = None;
+                        view.status_error = None;
+                        if let Some(buckets) = initial_buckets {
+                            view.overview_buckets = buckets;
+                            view.rebuild_cached_scrollbar_segments();
+                        } else {
+                            view.overview_buckets.clear();
+                            view.rebuild_cached_scrollbar_segments();
+                            view.refresh_overview_buckets(cx);
+                        }
+                        view.scroll_to_offset(view.cursor_offset);
+                        view.refresh_cursor_inspector(window, cx);
+                        view.emit_status(cx);
+                        cx.emit(ViewEvent::LogOperation(format!(
+                            "Opened hex compare ({} B vs {} B)",
+                            view.session.left.len(),
+                            view.session.right.len()
+                        )));
+                    }
+                    Err(e) => {
+                        view.status_error = Some(e.clone());
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: e,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn select_byte(
@@ -428,43 +599,131 @@ impl HexView {
     }
 
     fn jump_next_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self
-            .session
-            .next_diff_offset(self.cursor_offset)
-            .or_else(|| self.session.first_diff_offset());
-        if let Some(off) = target {
-            self.cursor_offset = off;
-            self.scroll_to_offset(off);
-            self.refresh_cursor_inspector(window, cx);
-            cx.notify();
-        } else {
-            cx.emit(ViewEvent::Toast {
-                is_error: false,
-                message: self
-                    .rt
-                    .i18n()
-                    .pick("两个二进制文件完全一致", "Binary files are identical")
-                    .into(),
-            });
+        if self.is_loading || self.saving_side.is_some() {
+            return;
         }
+        self.nav_generation = self.nav_generation.wrapping_add(1);
+        let nav_gen = self.nav_generation;
+        let load_gen = self.load_generation;
+        let cursor = self.cursor_offset;
+        let left_snap = HexDocSnapshot::from_doc(&self.session.left, &self.left_backing);
+        let right_snap = HexDocSnapshot::from_doc(&self.session.right, &self.right_backing);
+        let bpr = self.session.bytes_per_row;
+        let mode = self.session.mode;
+
+        let bg = cx.background_executor().spawn(async move {
+            let ld = left_snap.materialize()?;
+            let rd = right_snap.materialize()?;
+            let mut session = HexCompareSession::new(ld, rd);
+            session.set_bytes_per_row(bpr);
+            session.set_mode(mode);
+            let target = session
+                .next_diff_offset(cursor)
+                .or_else(|| session.first_diff_offset());
+            Ok::<_, String>(target)
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.nav_generation != nav_gen || view.load_generation != load_gen {
+                    return;
+                }
+                match result {
+                    Ok(Some(off)) => {
+                        let prev_diff = view.has_any_diff;
+                        view.has_any_diff = true;
+                        view.cursor_offset = off;
+                        view.scroll_to_offset(off);
+                        view.refresh_cursor_inspector(window, cx);
+                        if !prev_diff {
+                            view.emit_status(cx);
+                        }
+                        cx.notify();
+                    }
+                    Ok(None) => {
+                        let prev_diff = view.has_any_diff;
+                        view.has_any_diff = false;
+                        if prev_diff {
+                            view.emit_status(cx);
+                        }
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: view
+                                .rt
+                                .i18n()
+                                .pick("两个二进制文件完全一致", "Binary files are identical")
+                                .into(),
+                        });
+                    }
+                    Err(e) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: e,
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn jump_prev_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(off) = self.session.prev_diff_offset(self.cursor_offset) {
-            self.cursor_offset = off;
-            self.scroll_to_offset(off);
-            self.refresh_cursor_inspector(window, cx);
-            cx.notify();
-        } else {
-            cx.emit(ViewEvent::Toast {
-                is_error: false,
-                message: self
-                    .rt
-                    .i18n()
-                    .pick("已到达首个差异字节", "Already at first difference")
-                    .into(),
-            });
+        if self.is_loading || self.saving_side.is_some() {
+            return;
         }
+        self.nav_generation = self.nav_generation.wrapping_add(1);
+        let nav_gen = self.nav_generation;
+        let load_gen = self.load_generation;
+        let cursor = self.cursor_offset;
+        let left_snap = HexDocSnapshot::from_doc(&self.session.left, &self.left_backing);
+        let right_snap = HexDocSnapshot::from_doc(&self.session.right, &self.right_backing);
+        let bpr = self.session.bytes_per_row;
+        let mode = self.session.mode;
+
+        let bg = cx.background_executor().spawn(async move {
+            let ld = left_snap.materialize()?;
+            let rd = right_snap.materialize()?;
+            let mut session = HexCompareSession::new(ld, rd);
+            session.set_bytes_per_row(bpr);
+            session.set_mode(mode);
+            Ok::<_, String>(session.prev_diff_offset(cursor))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.nav_generation != nav_gen || view.load_generation != load_gen {
+                    return;
+                }
+                match result {
+                    Ok(Some(off)) => {
+                        view.has_any_diff = true;
+                        view.cursor_offset = off;
+                        view.scroll_to_offset(off);
+                        view.refresh_cursor_inspector(window, cx);
+                        cx.notify();
+                    }
+                    Ok(None) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: view
+                                .rt
+                                .i18n()
+                                .pick("已到达首个差异字节", "Already at first difference")
+                                .into(),
+                        });
+                    }
+                    Err(e) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: e,
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn jump_to_input_offset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,6 +758,9 @@ impl HexView {
     }
 
     fn run_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_loading || self.saving_side.is_some() {
+            return;
+        }
         let raw = self.search_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
             return;
@@ -515,53 +777,72 @@ impl HexView {
             .map(|h| h.saturating_add(1))
             .unwrap_or(self.cursor_offset);
 
-        match self.session.search(self.cursor_side, &query, start) {
-            Ok(Some(found)) => {
-                self.last_search_hit = Some(found);
-                self.cursor_offset = found;
-                self.scroll_to_offset(found);
-                self.refresh_cursor_inspector(window, cx);
-                cx.notify();
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let search_gen = self.search_generation;
+        let load_gen = self.load_generation;
+        let side = self.cursor_side;
+        let backing = match side {
+            HexSide::Left => &self.left_backing,
+            HexSide::Right => &self.right_backing,
+        };
+        let snap = HexDocSnapshot::from_doc(self.session.document(side), backing);
+
+        let bg = cx.background_executor().spawn(async move {
+            let doc = snap.materialize()?;
+            match search_document(&doc, &query, start) {
+                Ok(Some(found)) => Ok(Some(found)),
+                Ok(None) if start > 0 => {
+                    search_document(&doc, &query, 0).map_err(|e| e.to_string())
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e.to_string()),
             }
-            Ok(None) => {
-                // Wrap around once from offset 0
-                match self.session.search(self.cursor_side, &query, 0) {
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.search_generation != search_gen || view.load_generation != load_gen {
+                    return;
+                }
+                match result {
                     Ok(Some(found)) => {
-                        self.last_search_hit = Some(found);
-                        self.cursor_offset = found;
-                        self.scroll_to_offset(found);
-                        self.refresh_cursor_inspector(window, cx);
+                        view.last_search_hit = Some(found);
+                        view.cursor_offset = found;
+                        view.rebuild_cached_scrollbar_segments();
+                        view.scroll_to_offset(found);
+                        view.refresh_cursor_inspector(window, cx);
                         cx.notify();
                     }
                     Ok(None) => {
-                        self.last_search_hit = None;
+                        view.last_search_hit = None;
+                        view.rebuild_cached_scrollbar_segments();
                         cx.emit(ViewEvent::Toast {
                             is_error: false,
-                            message: self
+                            message: view
                                 .rt
                                 .i18n()
                                 .pick("未找到匹配的字节序列", "Pattern not found")
                                 .into(),
                         });
+                        cx.notify();
                     }
                     Err(e) => {
                         cx.emit(ViewEvent::Toast {
                             is_error: true,
-                            message: e.to_string(),
+                            message: e,
                         });
                     }
                 }
-            }
-            Err(e) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: e.to_string(),
-                });
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     fn apply_byte_patch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving_side.is_some() || self.is_loading {
+            return;
+        }
         let raw = self.byte_edit_input.read(cx).value().trim().to_string();
         let hex_clean = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(&raw);
         let Ok(byte_val) = u8::from_str_radix(hex_clean, 16) else {
@@ -596,6 +877,9 @@ impl HexView {
     }
 
     fn copy_row_range(&mut self, from: HexSide, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving_side.is_some() || self.is_loading {
+            return;
+        }
         let bpr = self.session.bytes_per_row.as_usize();
         let row_start = (self.cursor_offset / bpr as u64) * bpr as u64;
         if let Err(e) = self.session.copy_range(from, row_start, bpr) {
@@ -617,9 +901,13 @@ impl HexView {
     }
 
     fn save_active_side(&mut self, cx: &mut Context<Self>) {
+        if self.saving_side.is_some() || self.is_loading {
+            return;
+        }
         let side = self.cursor_side;
-        let doc = self.session.document_mut(side);
-        let dest: PathBuf = doc
+        let dest: PathBuf = self
+            .session
+            .document(side)
             .file_path()
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -629,24 +917,67 @@ impl HexView {
                 })
             });
 
-        match doc.save_to(&dest) {
-            Ok(()) => {
-                let msg = format!("Saved binary: {}", dest.display());
-                cx.emit(ViewEvent::LogOperation(msg.clone()));
-                cx.emit(ViewEvent::Toast {
-                    is_error: false,
-                    message: msg,
-                });
-                self.emit_status(cx);
-            }
-            Err(e) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: e.to_string(),
-                });
-            }
-        }
+        self.save_generation = self.save_generation.wrapping_add(1);
+        let save_gen = self.save_generation;
+        let load_gen = self.load_generation;
+        self.saving_side = Some(side);
+
+        // Move the owned HexDocument onto the background worker so `save_to` can stream,
+        // drop its Windows Mmap handle cleanly before atomic swap, and re-map off the UI thread.
+        let mut doc = std::mem::replace(
+            self.session.document_mut(side),
+            HexDocument::from_bytes(Vec::new()),
+        );
         cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let res = doc.save_to(&dest).map_err(|e| e.to_string());
+            (doc, dest, res)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (doc, dest, res) = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.save_generation == save_gen {
+                    view.saving_side = None;
+                }
+                if view.load_generation != load_gen {
+                    if let Err(e) = res {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: e,
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+
+                *view.session.document_mut(side) = doc;
+                match res {
+                    Ok(()) => {
+                        match side {
+                            HexSide::Left => view.left_backing = HexBackingRef::File(dest.clone()),
+                            HexSide::Right => view.right_backing = HexBackingRef::File(dest.clone()),
+                        }
+                        let msg = format!("Saved binary: {}", dest.display());
+                        cx.emit(ViewEvent::LogOperation(msg.clone()));
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: msg,
+                        });
+                        view.emit_status(cx);
+                    }
+                    Err(e) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: e,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn emit_status(&self, cx: &mut Context<Self>) {
@@ -674,7 +1005,7 @@ impl HexView {
 
         cx.emit(ViewEvent::UpdateStatus {
             tab_id: self.tab_id,
-            badge: self.session.first_diff_offset().map(|_| "DIFF".into()),
+            badge: self.has_any_diff.then(|| "DIFF".into()),
             summary,
             encoding_eol: Some(format!("mmap {}B", self.session.bytes_per_row.as_usize())),
             dirty,
@@ -907,6 +1238,7 @@ impl HexView {
                                     SearchInputMode::Utf8Text => SearchInputMode::HexPattern,
                                 };
                                 this.last_search_hit = None;
+                                this.rebuild_cached_scrollbar_segments();
                                 cx.notify();
                             })),
                     )
@@ -1003,8 +1335,11 @@ impl HexView {
                             .ghost()
                             .icon(IconName::Undo2)
                             .tooltip(i18n.pick("撤销", "Undo"))
-                            .disabled(!can_undo)
+                            .disabled(!can_undo || self.saving_side.is_some() || self.is_loading)
                             .on_click(cx.listener(|this, _, window, cx| {
+                                if this.saving_side.is_some() || this.is_loading {
+                                    return;
+                                }
                                 if this.session.document_mut(this.cursor_side).undo() {
                                     this.refresh_overview_buckets(cx);
                                     this.refresh_cursor_inspector(window, cx);
@@ -1019,8 +1354,11 @@ impl HexView {
                             .ghost()
                             .icon(IconName::Redo2)
                             .tooltip(i18n.pick("重做", "Redo"))
-                            .disabled(!can_redo)
+                            .disabled(!can_redo || self.saving_side.is_some() || self.is_loading)
                             .on_click(cx.listener(|this, _, window, cx| {
+                                if this.saving_side.is_some() || this.is_loading {
+                                    return;
+                                }
                                 if this.session.document_mut(this.cursor_side).redo() {
                                     this.refresh_overview_buckets(cx);
                                     this.refresh_cursor_inspector(window, cx);
@@ -1034,8 +1372,11 @@ impl HexView {
                             .lc_action()
                             .when(dirty, |b| b.primary())
                             .when(!dirty, |b| b.secondary())
+                            .disabled(self.saving_side.is_some() || self.is_loading)
                             .icon(IconName::Save)
-                            .label(if dirty {
+                            .label(if self.saving_side.is_some() {
+                                i18n.pick("保存中...", "Saving...")
+                            } else if dirty {
                                 i18n.pick("保存*", "Save*")
                             } else {
                                 i18n.pick("保存", "Save")
@@ -1425,18 +1766,7 @@ impl Render for HexView {
         let bpr = self.session.bytes_per_row.as_usize();
         let max_len = self.session.left.len().max(self.session.right.len());
 
-        let mut scrollbar_segments = segments_from_hex_buckets(&self.overview_buckets);
-        if let Some(hit) = self.last_search_hit {
-            if max_len > 0 {
-                let ratio = (hit as f64 / max_len as f64).clamp(0.0, 1.0) as f32;
-                scrollbar_segments.push(DiffTrackSegment::new(
-                    ratio,
-                    ratio,
-                    DiffTrackKind::Warning,
-                    false,
-                ));
-            }
-        }
+        let scrollbar_segments = Arc::clone(&self.cached_scrollbar_segments);
         let cursor_ratio = (max_len > 0)
             .then(|| (self.cursor_offset as f64 / max_len as f64).clamp(0.0, 1.0) as f32);
 
@@ -1610,18 +1940,25 @@ fn opt_float64(v: Option<f64>) -> String {
     }
 }
 
-fn load_hex_doc(router: &VfsRouter, raw: &str) -> Result<HexDocument, String> {
+fn load_hex_doc_with_backing(
+    router: &VfsRouter,
+    raw: &str,
+) -> Result<(HexDocument, HexBackingRef), String> {
     if raw.is_empty() {
-        return Ok(HexDocument::from_bytes(Vec::new()));
+        return Ok((HexDocument::from_bytes(Vec::new()), HexBackingRef::Empty));
     }
     let uri = VfsUri::parse(raw).map_err(|e| format!("{raw}: {e}"))?;
     if let Some(local) = uri.local_path() {
-        return HexDocument::open_file(local).map_err(|e| format!("{}: {e}", local.display()));
+        let path = local.to_path_buf();
+        let doc = HexDocument::open_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok((doc, HexBackingRef::File(path)));
     }
     let bytes = router
         .read_bytes(&uri)
         .map_err(|e| format!("{}: {e}", uri.display_short()))?;
-    Ok(HexDocument::from_bytes(bytes))
+    let arc_bytes = Arc::new(bytes);
+    let doc = HexDocument::from_bytes((*arc_bytes).clone());
+    Ok((doc, HexBackingRef::Memory(arc_bytes)))
 }
 
 /// Build a realistic 512-byte ELF64 binary sample pair with header differences,

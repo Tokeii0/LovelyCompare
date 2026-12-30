@@ -2,6 +2,7 @@
 //! `INSERT INTO ... VALUES (...), (...);` statements into a multi-sheet [`TableWorkbook`]
 //! (one sheet per SQL table) for table-by-table primary-key comparison in `TableView`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -9,6 +10,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DataError, DataResult};
 use crate::table::{TableFormat, TableSheet, TableWorkbook};
+
+/// Default upper bound on loaded SQL dump rows across all tables to prevent OOM on huge dumps.
+pub const DEFAULT_SQL_MAX_ROWS: usize = 100_000;
+
+/// Configuration for bounded SQL dump loading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SqlLoadOptions {
+    /// Maximum total number of data rows to load across all tables (`0` disables the cap).
+    pub max_rows: usize,
+}
+
+impl Default for SqlLoadOptions {
+    fn default() -> Self {
+        Self {
+            max_rows: DEFAULT_SQL_MAX_ROWS,
+        }
+    }
+}
 
 /// Returns `true` if `path_or_ext` represents a SQL dump file (`.sql`).
 pub fn is_sql_extension(path_or_ext: &str) -> bool {
@@ -45,156 +65,244 @@ pub struct SqlDumpParseResult {
     pub statements_parsed: usize,
 }
 
-/// Load a `.sql` dump file from disk into a multi-sheet [`TableWorkbook`].
+/// Load a `.sql` dump file from disk into a multi-sheet [`TableWorkbook`] using default options.
 pub fn load_sql_dump_file(path: impl AsRef<Path>) -> DataResult<TableWorkbook> {
+    load_sql_dump_file_with_options(path, &SqlLoadOptions::default())
+}
+
+/// Load a `.sql` dump file from disk with custom [`SqlLoadOptions`].
+pub fn load_sql_dump_file_with_options(
+    path: impl AsRef<Path>,
+    options: &SqlLoadOptions,
+) -> DataResult<TableWorkbook> {
     let path = path.as_ref();
     let bytes = std::fs::read(path).map_err(|e| DataError::io_path(path, e))?;
-    let mut wb = load_sql_dump_bytes(&bytes)?;
+    let mut wb = load_sql_dump_bytes_with_options(&bytes, options)?;
     wb.source_path = Some(path.to_path_buf());
     Ok(wb)
 }
 
-/// Parse `.sql` dump bytes into a multi-sheet [`TableWorkbook`].
+/// Parse `.sql` dump bytes into a multi-sheet [`TableWorkbook`] using default options.
 pub fn load_sql_dump_bytes(bytes: &[u8]) -> DataResult<TableWorkbook> {
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let content = String::from_utf8_lossy(bytes);
-    Ok(parse_sql_dump(&content)?.workbook)
+    load_sql_dump_bytes_with_options(bytes, &SqlLoadOptions::default())
 }
 
-/// Parse a `.sql` dump string into a multi-sheet [`TableWorkbook`].
+/// Parse `.sql` dump bytes with custom [`SqlLoadOptions`].
+pub fn load_sql_dump_bytes_with_options(
+    bytes: &[u8],
+    options: &SqlLoadOptions,
+) -> DataResult<TableWorkbook> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let content = String::from_utf8_lossy(bytes);
+    Ok(parse_sql_dump_with_options(&content, options)?.workbook)
+}
+
+/// Parse a `.sql` dump string into a multi-sheet [`TableWorkbook`] using default options.
 pub fn load_sql_dump_str(content: &str) -> DataResult<TableWorkbook> {
-    Ok(parse_sql_dump(content)?.workbook)
+    load_sql_dump_str_with_options(content, &SqlLoadOptions::default())
+}
+
+/// Parse a `.sql` dump string with custom [`SqlLoadOptions`].
+pub fn load_sql_dump_str_with_options(
+    content: &str,
+    options: &SqlLoadOptions,
+) -> DataResult<TableWorkbook> {
+    Ok(parse_sql_dump_with_options(content, options)?.workbook)
 }
 
 /// Parse a `.sql` dump string into both a multi-sheet [`TableWorkbook`] and structured
-/// [`SqlTableSchema`] metadata.
+/// [`SqlTableSchema`] metadata using default [`SqlLoadOptions`].
 pub fn parse_sql_dump(content: &str) -> DataResult<SqlDumpParseResult> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let statements = split_sql_statements(content);
+    parse_sql_dump_with_options(content, &SqlLoadOptions::default())
+}
 
-    let mut table_order: Vec<String> = Vec::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlStmtKind {
+    CreateTable,
+    Insert,
+    Other,
+}
+
+fn classify_sql_statement(stmt: &str) -> SqlStmtKind {
+    let mut words = stmt.split_whitespace();
+    let Some(w0) = words.next() else {
+        return SqlStmtKind::Other;
+    };
+    if w0.eq_ignore_ascii_case("CREATE") {
+        if let Some(w1) = words.next() {
+            if w1.eq_ignore_ascii_case("TABLE") {
+                return SqlStmtKind::CreateTable;
+            }
+            if (w1.eq_ignore_ascii_case("TEMPORARY") || w1.eq_ignore_ascii_case("TEMP"))
+                && words.next().is_some_and(|w2| w2.eq_ignore_ascii_case("TABLE"))
+            {
+                return SqlStmtKind::CreateTable;
+            }
+        }
+        return SqlStmtKind::Other;
+    }
+    if w0.eq_ignore_ascii_case("INSERT") {
+        return SqlStmtKind::Insert;
+    }
+    if w0.eq_ignore_ascii_case("REPLACE")
+        && words.next().is_some_and(|w1| w1.eq_ignore_ascii_case("INTO"))
+    {
+        return SqlStmtKind::Insert;
+    }
+    SqlStmtKind::Other
+}
+
+/// Parse a `.sql` dump string with custom [`SqlLoadOptions`] into both a multi-sheet
+/// [`TableWorkbook`] and structured [`SqlTableSchema`] metadata.
+pub fn parse_sql_dump_with_options(
+    content: &str,
+    options: &SqlLoadOptions,
+) -> DataResult<SqlDumpParseResult> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+
     let mut table_index: HashMap<String, usize> = HashMap::new();
     let mut sheets: Vec<TableSheet> = Vec::new();
+    let mut header_maps: Vec<HashMap<String, usize>> = Vec::new();
     let mut schemas: Vec<SqlTableSchema> = Vec::new();
     let mut statements_parsed = 0usize;
+    let mut total_rows_loaded = 0usize;
 
-    for raw_stmt in statements {
-        let stmt = strip_leading_comments(&raw_stmt).trim();
+    for raw_stmt in SqlStatementIter::new(content) {
+        let stmt = raw_stmt.trim();
         if stmt.is_empty() {
             continue;
         }
         statements_parsed += 1;
 
-        let upper_prefix: String = stmt
-            .split_whitespace()
-            .take(4)
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_uppercase();
-
-        if upper_prefix.starts_with("CREATE TABLE")
-            || upper_prefix.starts_with("CREATE TEMPORARY TABLE")
-            || upper_prefix.starts_with("CREATE TEMP TABLE")
-        {
-            if let Some(schema) = parse_create_table(stmt)? {
-                let key = schema.table_name.to_ascii_lowercase();
-                let headers: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-                if let Some(&idx) = table_index.get(&key) {
-                    if sheets[idx].headers.is_empty() {
-                        sheets[idx].headers = headers;
-                    }
-                    schemas[idx] = schema;
-                } else {
-                    let idx = sheets.len();
-                    table_order.push(schema.table_name.clone());
-                    table_index.insert(key, idx);
-                    sheets.push(TableSheet::new(schema.table_name.clone(), headers, Vec::new()));
-                    schemas.push(schema);
-                }
-            }
-        } else if (upper_prefix.starts_with("INSERT") || upper_prefix.starts_with("REPLACE INTO"))
-            && let Some(parsed_insert) = parse_insert_statement(stmt)?
-        {
-            let key = parsed_insert.table_name.to_ascii_lowercase();
-            let idx = if let Some(&existing) = table_index.get(&key) {
-                existing
-            } else {
-                let idx = sheets.len();
-                let inferred_headers = if let Some(cols) = &parsed_insert.columns {
-                    cols.clone()
-                } else {
-                    let max_cols = parsed_insert
-                        .rows
-                        .iter()
-                        .map(Vec::len)
-                        .max()
-                        .unwrap_or(0);
-                    (0..max_cols).map(|i| format!("col_{}", i + 1)).collect()
-                };
-                let col_defs = inferred_headers
-                    .iter()
-                    .map(|name| SqlColumnDef {
-                        name: name.clone(),
-                        data_type: "UNKNOWN".to_string(),
-                        not_null: false,
-                    })
-                    .collect();
-                table_order.push(parsed_insert.table_name.clone());
-                table_index.insert(key, idx);
-                sheets.push(TableSheet::new(
-                    parsed_insert.table_name.clone(),
-                    inferred_headers,
-                    Vec::new(),
-                ));
-                schemas.push(SqlTableSchema {
-                    table_name: parsed_insert.table_name.clone(),
-                    columns: col_defs,
-                    primary_keys: Vec::new(),
-                });
-                idx
-            };
-
-            let sheet = &mut sheets[idx];
-            if let Some(insert_cols) = &parsed_insert.columns {
-                // Ensure all referenced insert columns exist in sheet headers.
-                let mut col_positions = Vec::with_capacity(insert_cols.len());
-                for col_name in insert_cols {
-                    if let Some(pos) = sheet
-                        .headers
-                        .iter()
-                        .position(|h| h.eq_ignore_ascii_case(col_name))
-                    {
-                        col_positions.push(pos);
+        match classify_sql_statement(stmt) {
+            SqlStmtKind::CreateTable => {
+                if let Some(schema) = parse_create_table(stmt)? {
+                    let key = schema.table_name.to_ascii_lowercase();
+                    let headers: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+                    if let Some(&idx) = table_index.get(&key) {
+                        if sheets[idx].headers.is_empty() {
+                            header_maps[idx] = build_header_map(&headers);
+                            sheets[idx].headers = headers;
+                        }
+                        schemas[idx] = schema;
                     } else {
-                        let pos = sheet.headers.len();
-                        sheet.headers.push(col_name.clone());
-                        col_positions.push(pos);
+                        let idx = sheets.len();
+                        let hmap = build_header_map(&headers);
+                        table_index.insert(key, idx);
+                        sheets.push(TableSheet::new(schema.table_name.clone(), headers, Vec::new()));
+                        header_maps.push(hmap);
+                        schemas.push(schema);
                     }
-                }
-
-                let width = sheet.headers.len();
-                for raw_row in parsed_insert.rows {
-                    let mut aligned = vec![String::new(); width];
-                    for (val_idx, val) in raw_row.into_iter().enumerate() {
-                        if let Some(&target_col) = col_positions.get(val_idx) {
-                            aligned[target_col] = val;
-                        }
-                    }
-                    sheet.rows.push(aligned);
-                }
-            } else {
-                let width = sheet.headers.len();
-                for mut raw_row in parsed_insert.rows {
-                    if raw_row.len() < width {
-                        raw_row.resize(width, String::new());
-                    } else if raw_row.len() > width {
-                        for i in width..raw_row.len() {
-                            sheet.headers.push(format!("col_{}", i + 1));
-                        }
-                    }
-                    sheet.rows.push(raw_row);
                 }
             }
+            SqlStmtKind::Insert => {
+                let row_limit = if options.max_rows > 0 {
+                    let remaining = options.max_rows.saturating_sub(total_rows_loaded);
+                    if remaining == 0 {
+                        continue;
+                    }
+                    Some(remaining)
+                } else {
+                    None
+                };
+
+                if let Some(parsed_insert) = parse_insert_statement(stmt, row_limit)? {
+                    let key = parsed_insert.table_name.to_ascii_lowercase();
+                    let idx = if let Some(&existing) = table_index.get(&key) {
+                        existing
+                    } else {
+                        let idx = sheets.len();
+                        let inferred_headers = if let Some(cols) = &parsed_insert.columns {
+                            cols.clone()
+                        } else {
+                            let max_cols = parsed_insert
+                                .rows
+                                .iter()
+                                .map(Vec::len)
+                                .max()
+                                .unwrap_or(0);
+                            (0..max_cols).map(|i| format!("col_{}", i + 1)).collect()
+                        };
+                        let col_defs = inferred_headers
+                            .iter()
+                            .map(|name| SqlColumnDef {
+                                name: name.clone(),
+                                data_type: "UNKNOWN".to_string(),
+                                not_null: false,
+                            })
+                            .collect();
+                        let hmap = build_header_map(&inferred_headers);
+                        table_index.insert(key, idx);
+                        sheets.push(TableSheet::new(
+                            parsed_insert.table_name.clone(),
+                            inferred_headers,
+                            Vec::new(),
+                        ));
+                        header_maps.push(hmap);
+                        schemas.push(SqlTableSchema {
+                            table_name: parsed_insert.table_name.clone(),
+                            columns: col_defs,
+                            primary_keys: Vec::new(),
+                        });
+                        idx
+                    };
+
+                    let sheet = &mut sheets[idx];
+                    let hmap = &mut header_maps[idx];
+                    let added_rows = parsed_insert.rows.len();
+
+                    if let Some(insert_cols) = &parsed_insert.columns {
+                        // O(1) cached header lookup per column.
+                        let mut col_positions = Vec::with_capacity(insert_cols.len());
+                        for col_name in insert_cols {
+                            let pos = if col_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                                hmap.get(col_name.as_str()).copied()
+                            } else {
+                                let lower = col_name.to_ascii_lowercase();
+                                hmap.get(lower.as_str()).copied()
+                            };
+                            if let Some(pos) = pos {
+                                col_positions.push(pos);
+                            } else {
+                                let pos = sheet.headers.len();
+                                hmap.insert(col_name.to_ascii_lowercase(), pos);
+                                sheet.headers.push(col_name.clone());
+                                col_positions.push(pos);
+                            }
+                        }
+
+                        let width = sheet.headers.len();
+                        sheet.rows.reserve(added_rows);
+                        for raw_row in parsed_insert.rows {
+                            let mut aligned = vec![String::new(); width];
+                            for (val_idx, val) in raw_row.into_iter().enumerate() {
+                                if let Some(&target_col) = col_positions.get(val_idx) {
+                                    aligned[target_col] = val;
+                                }
+                            }
+                            sheet.rows.push(aligned);
+                        }
+                    } else {
+                        sheet.rows.reserve(added_rows);
+                        for mut raw_row in parsed_insert.rows {
+                            let width = sheet.headers.len();
+                            if raw_row.len() < width {
+                                raw_row.resize(width, String::new());
+                            } else if raw_row.len() > width {
+                                for i in width..raw_row.len() {
+                                    let hdr = format!("col_{}", i + 1);
+                                    hmap.insert(hdr.to_ascii_lowercase(), i);
+                                    sheet.headers.push(hdr);
+                                }
+                            }
+                            sheet.rows.push(raw_row);
+                        }
+                    }
+
+                    total_rows_loaded += added_rows;
+                }
+            }
+            SqlStmtKind::Other => {}
         }
     }
 
@@ -223,164 +331,217 @@ pub fn parse_sql_dump(content: &str) -> DataResult<SqlDumpParseResult> {
     })
 }
 
-/// Split SQL script text into top-level semicolon-terminated statements while properly honoring
-/// quoted strings (`''` / `\'`), quoted identifiers, line comments (`--`, `#`), and `/* ... */`.
-fn split_sql_statements(input: &str) -> Vec<String> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut i = 0usize;
+fn build_header_map(headers: &[String]) -> HashMap<String, usize> {
+    let mut map = HashMap::with_capacity(headers.len());
+    for (idx, h) in headers.iter().enumerate() {
+        map.entry(h.to_ascii_lowercase()).or_insert(idx);
+    }
+    map
+}
 
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_backtick = false;
+/// Zero-copy streaming iterator yielding top-level semicolon-terminated SQL statements as
+/// `Cow::Borrowed(&str)` slices when free of internal comments, and falling back to bulk-sliced
+/// `Cow::Owned(String)` only when comments appear mid-statement.
+struct SqlStatementIter<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
 
-    while i < len {
-        let b = bytes[i];
+impl<'a> SqlStatementIter<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
 
-        if in_single {
-            if b == b'\\' && i + 1 < len {
-                push_char_at(input, &mut i, &mut cur);
-                push_char_at(input, &mut i, &mut cur);
-                continue;
-            }
-            if b == b'\'' {
-                cur.push('\'');
-                i += 1;
-                if i < len && bytes[i] == b'\'' {
-                    cur.push('\'');
-                    i += 1;
+    fn skip_leading_ws_and_comments(&mut self) {
+        let len = self.bytes.len();
+        while self.pos < len {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_whitespace() || b == b';' {
+                self.pos += 1;
+            } else if (b == b'-' && self.pos + 1 < len && self.bytes[self.pos + 1] == b'-')
+                || b == b'#'
+            {
+                if let Some(rel) = memchr::memchr(b'\n', &self.bytes[self.pos..]) {
+                    self.pos += rel + 1;
                 } else {
-                    in_single = false;
+                    self.pos = len;
                 }
-                continue;
-            }
-            push_char_at(input, &mut i, &mut cur);
-            continue;
-        }
-
-        if in_double {
-            if b == b'\\' && i + 1 < len {
-                push_char_at(input, &mut i, &mut cur);
-                push_char_at(input, &mut i, &mut cur);
-                continue;
-            }
-            if b == b'"' {
-                cur.push('"');
-                if i + 1 < len && bytes[i + 1] == b'"' {
-                    cur.push('"');
-                    i += 2;
-                    continue;
+            } else if b == b'/' && self.pos + 1 < len && self.bytes[self.pos + 1] == b'*' {
+                self.pos += 2;
+                while self.pos + 1 < len {
+                    if let Some(rel) = memchr::memchr(b'*', &self.bytes[self.pos..len - 1]) {
+                        self.pos += rel;
+                        if self.bytes[self.pos + 1] == b'/' {
+                            self.pos += 2;
+                            break;
+                        }
+                        self.pos += 1;
+                    } else {
+                        self.pos = len;
+                        break;
+                    }
                 }
-                in_double = false;
-                i += 1;
+                if self.pos + 1 == len {
+                    self.pos = len;
+                }
             } else {
-                push_char_at(input, &mut i, &mut cur);
+                break;
             }
-            continue;
         }
-
-        if in_backtick {
-            if b == b'`' {
-                cur.push('`');
-                if i + 1 < len && bytes[i + 1] == b'`' {
-                    cur.push('`');
-                    i += 2;
-                    continue;
-                }
-                in_backtick = false;
-                i += 1;
-            } else {
-                push_char_at(input, &mut i, &mut cur);
-            }
-            continue;
-        }
-
-        // Line comments: -- ... or # ...
-        if (b == b'-' && i + 1 < len && bytes[i + 1] == b'-') || b == b'#' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            cur.push('\n');
-            continue;
-        }
-
-        // Block comments: /* ... */
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            cur.push(' ');
-            continue;
-        }
-
-        match b {
-            b'\'' => {
-                in_single = true;
-                cur.push('\'');
-                i += 1;
-            }
-            b'"' => {
-                in_double = true;
-                cur.push('"');
-                i += 1;
-            }
-            b'`' => {
-                in_backtick = true;
-                cur.push('`');
-                i += 1;
-            }
-            b';' => {
-                let trimmed = cur.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_string());
-                }
-                cur.clear();
-                i += 1;
-            }
-            _ => push_char_at(input, &mut i, &mut cur),
-        }
-    }
-
-    let tail = cur.trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
-}
-
-fn push_char_at(input: &str, byte_idx: &mut usize, dst: &mut String) {
-    if let Some(ch) = input[*byte_idx..].chars().next() {
-        dst.push(ch);
-        *byte_idx += ch.len_utf8();
-    } else {
-        *byte_idx = input.len();
     }
 }
 
-fn strip_leading_comments(s: &str) -> &str {
-    let mut rest = s.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after
-                .find('\n')
-                .map(|nl| &after[nl + 1..])
-                .unwrap_or("")
-                .trim_start();
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after
-                .find("*/")
-                .map(|end| &after[end + 2..])
-                .unwrap_or("")
-                .trim_start();
-        } else {
-            break;
+impl<'a> Iterator for SqlStatementIter<'a> {
+    type Item = Cow<'a, str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let len = self.bytes.len();
+        loop {
+            self.skip_leading_ws_and_comments();
+            if self.pos >= len {
+                return None;
+            }
+
+            let stmt_start = self.pos;
+            let mut seg_start = stmt_start;
+            let mut owned: Option<String> = None;
+
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut in_backtick = false;
+            let mut i = stmt_start;
+
+            while i < len {
+                let b = self.bytes[i];
+
+                if in_single {
+                    if b == b'\\' && i + 1 < len {
+                        i += if self.bytes[i + 1] < 0x80 { 2 } else { 1 };
+                        continue;
+                    }
+                    if b == b'\'' {
+                        if i + 1 < len && self.bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        in_single = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+
+                if in_double {
+                    if b == b'\\' && i + 1 < len {
+                        i += if self.bytes[i + 1] < 0x80 { 2 } else { 1 };
+                        continue;
+                    }
+                    if b == b'"' {
+                        if i + 1 < len && self.bytes[i + 1] == b'"' {
+                            i += 2;
+                            continue;
+                        }
+                        in_double = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+
+                if in_backtick {
+                    if b == b'`' {
+                        if i + 1 < len && self.bytes[i + 1] == b'`' {
+                            i += 2;
+                            continue;
+                        }
+                        in_backtick = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+
+                // Inline line comments: -- ... or # ...
+                if (b == b'-' && i + 1 < len && self.bytes[i + 1] == b'-') || b == b'#' {
+                    let buf = owned.get_or_insert_with(String::new);
+                    buf.push_str(&self.input[seg_start..i]);
+                    buf.push('\n');
+                    if let Some(rel) = memchr::memchr(b'\n', &self.bytes[i..]) {
+                        i += rel;
+                    } else {
+                        i = len;
+                    }
+                    seg_start = i;
+                    continue;
+                }
+
+                // Inline block comments: /* ... */
+                if b == b'/' && i + 1 < len && self.bytes[i + 1] == b'*' {
+                    let buf = owned.get_or_insert_with(String::new);
+                    buf.push_str(&self.input[seg_start..i]);
+                    buf.push(' ');
+                    i += 2;
+                    while i + 1 < len && !(self.bytes[i] == b'*' && self.bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(len);
+                    seg_start = i;
+                    continue;
+                }
+
+                match b {
+                    b'\'' => {
+                        in_single = true;
+                        i += 1;
+                    }
+                    b'"' => {
+                        in_double = true;
+                        i += 1;
+                    }
+                    b'`' => {
+                        in_backtick = true;
+                        i += 1;
+                    }
+                    b';' => {
+                        self.pos = i + 1;
+                        if let Some(mut buf) = owned.take() {
+                            buf.push_str(&self.input[seg_start..i]);
+                            let trimmed = buf.trim();
+                            if !trimmed.is_empty() {
+                                return Some(Cow::Owned(trimmed.to_string()));
+                            }
+                        } else {
+                            let slice = self.input[stmt_start..i].trim();
+                            if !slice.is_empty() {
+                                return Some(Cow::Borrowed(slice));
+                            }
+                        }
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+
+            if i >= len {
+                self.pos = len;
+                if let Some(mut buf) = owned.take() {
+                    buf.push_str(&self.input[seg_start..len]);
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        return Some(Cow::Owned(trimmed.to_string()));
+                    }
+                } else {
+                    let slice = self.input[stmt_start..len].trim();
+                    if !slice.is_empty() {
+                        return Some(Cow::Borrowed(slice));
+                    }
+                }
+                return None;
+            }
         }
     }
-    rest
 }
 
 fn parse_create_table(stmt: &str) -> DataResult<Option<SqlTableSchema>> {
@@ -477,7 +638,10 @@ struct ParsedInsert {
     rows: Vec<Vec<String>>,
 }
 
-fn parse_insert_statement(stmt: &str) -> DataResult<Option<ParsedInsert>> {
+fn parse_insert_statement(
+    stmt: &str,
+    row_limit: Option<usize>,
+) -> DataResult<Option<ParsedInsert>> {
     let values_pos = match find_keyword_outside_quotes(stmt, "VALUES") {
         Some(pos) => pos,
         None => return Ok(None), // e.g., INSERT INTO ... SELECT ... (skip cleanly)
@@ -511,8 +675,9 @@ fn parse_insert_statement(stmt: &str) -> DataResult<Option<ParsedInsert>> {
         ));
     }
 
+    let expected_cols = columns.as_ref().map_or(0, Vec::len);
     let values_part = stmt[values_pos + 6..].trim();
-    let rows = parse_values_tuples(values_part)?;
+    let rows = parse_values_tuples(values_part, expected_cols, row_limit)?;
 
     Ok(Some(ParsedInsert {
         table_name,
@@ -521,13 +686,24 @@ fn parse_insert_statement(stmt: &str) -> DataResult<Option<ParsedInsert>> {
     }))
 }
 
-fn parse_values_tuples(values_str: &str) -> DataResult<Vec<Vec<String>>> {
+/// Single-pass tuple and cell parser scanning `VALUES (...), (...), ...` once without
+/// pre-scanning each tuple for its closing parenthesis.
+fn parse_values_tuples(
+    values_str: &str,
+    expected_cols: usize,
+    row_limit: Option<usize>,
+) -> DataResult<Vec<Vec<String>>> {
     let bytes = values_str.as_bytes();
     let len = bytes.len();
     let mut rows = Vec::new();
     let mut i = 0usize;
 
     while i < len {
+        if let Some(limit) = row_limit
+            && rows.len() >= limit
+        {
+            break;
+        }
         // Skip whitespace and commas between tuples.
         while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
@@ -539,17 +715,78 @@ fn parse_values_tuples(values_str: &str) -> DataResult<Vec<Vec<String>>> {
             // Trailing clauses like `ON DUPLICATE KEY UPDATE ...` or `ON CONFLICT ...` stop tuple scanning.
             break;
         }
-        let close = find_matching_paren(values_str, i).ok_or_else(|| {
-            DataError::SqlDump("unterminated tuple '(' in INSERT VALUES clause".into())
-        })?;
-        let tuple_body = &values_str[i + 1..close];
-        let raw_vals = split_top_level_commas(tuple_body);
-        let parsed_row = raw_vals
-            .into_iter()
-            .map(|v| parse_sql_literal(v.trim()))
-            .collect();
-        rows.push(parsed_row);
-        i = close + 1;
+
+        i += 1; // skip '('
+        let mut depth = 1usize;
+        let mut field_start = i;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut in_backtick = false;
+        let mut row = Vec::with_capacity(expected_cols);
+
+        while i < len {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\\' && i + 1 < len {
+                    i += if bytes[i + 1] < 0x80 { 2 } else { 1 };
+                    continue;
+                }
+                if b == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_backtick {
+                if b == b'`' {
+                    in_backtick = false;
+                }
+                i += 1;
+                continue;
+            }
+
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'`' => in_backtick = true,
+                b'(' => depth += 1,
+                b',' if depth == 1 => {
+                    row.push(parse_sql_literal(values_str[field_start..i].trim()));
+                    field_start = i + 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let tail = values_str[field_start..i].trim();
+                        if !tail.is_empty() {
+                            row.push(parse_sql_literal(tail));
+                        }
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
+        if depth != 0 {
+            return Err(DataError::SqlDump(
+                "unterminated tuple '(' in INSERT VALUES clause".into(),
+            ));
+        }
+        rows.push(row);
     }
 
     Ok(rows)
@@ -635,6 +872,9 @@ fn has_keyword_pair_outside_quotes(s: &str, first: &str, second: &str) -> bool {
 }
 
 fn unescape_sql_string(inner: &str) -> String {
+    if memchr::memchr2(b'\'', b'\\', inner.as_bytes()).is_none() {
+        return inner.to_string();
+    }
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars().peekable();
     while let Some(ch) = chars.next() {

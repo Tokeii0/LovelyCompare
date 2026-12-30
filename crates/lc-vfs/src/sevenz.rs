@@ -2,36 +2,33 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use lc_core::{VfsScheme, VfsUri};
-use sevenz_rust2::{ArchiveReader, Password};
+use sevenz_rust2::{ArchiveReader, EntryDecision, Password};
 
-use crate::archive::{ArchiveEntryInfo, VirtualTreeIndex, normalize_archive_path};
+use crate::archive::{ArchiveEntryInfo, ArchiveIndexCache, VirtualTreeIndex, normalize_archive_path};
 use crate::error::{VfsError, VfsResult};
 use crate::provider::{DeletePolicy, VfsCapabilities, VfsDirEntry, VfsMetadata, VfsProvider};
 
-const MAX_SEVENZ_CACHE_ENTRIES: usize = 32;
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CachedSevenZIndex {
-    archive_mtime: Option<SystemTime>,
-    archive_len: u64,
     tree: VirtualTreeIndex,
 }
 
 /// Pure-Rust read-only `.7z` archive filesystem (`7z://`).
 ///
-/// Caches the archive table-of-contents keyed by `(path, mtime, size)` and decompresses
-/// requested entries on demand via `sevenz-rust2` (supporting COPY, LZMA, LZMA2, Deflate,
-/// PPMd, and solid blocks).
+/// Caches the archive table-of-contents in a byte-weighted LRU cache with single-flight dedup
+/// keyed by `(path, mtime, size)`, and supports single-pass streaming BLAKE3 batch hashing over
+/// solid blocks via `sevenz-rust2`.
 #[derive(Debug, Clone)]
 pub struct SevenZFs {
     password: Option<String>,
-    cache: Arc<Mutex<HashMap<PathBuf, Arc<CachedSevenZIndex>>>>,
+    cache: ArchiveIndexCache<CachedSevenZIndex>,
 }
 
 impl Default for SevenZFs {
@@ -44,7 +41,15 @@ impl SevenZFs {
     pub fn new() -> Self {
         Self {
             password: None,
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: ArchiveIndexCache::new(),
+        }
+    }
+
+    /// Construct a `SevenZFs` with explicit LRU cache limits.
+    pub fn with_cache_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            password: None,
+            cache: ArchiveIndexCache::with_limits(max_entries, max_bytes),
         }
     }
 
@@ -77,54 +82,38 @@ impl SevenZFs {
         let mtime = meta.modified().ok();
         let len = meta.len();
 
-        if let Ok(guard) = self.cache.lock()
-            && let Some(cached) = guard.get(archive_path)
-            && cached.archive_mtime == mtime
-            && cached.archive_len == len
-        {
-            return Ok(Arc::clone(cached));
-        }
+        self.cache.get_or_load(archive_path, mtime, len, || {
+            let reader =
+                ArchiveReader::open(archive_path, self.effective_password()).map_err(|e| {
+                    VfsError::Archive(format!(
+                        "failed to open 7z archive '{}': {e}",
+                        archive_path.display()
+                    ))
+                })?;
 
-        let reader = ArchiveReader::open(archive_path, self.effective_password()).map_err(|e| {
-            VfsError::Archive(format!(
-                "failed to open 7z archive '{}': {e}",
-                archive_path.display()
-            ))
-        })?;
-
-        let mut entries = Vec::with_capacity(reader.archive().files.len());
-        for (idx, entry) in reader.archive().files.iter().enumerate() {
-            let norm = normalize_archive_path(entry.name())?;
-            if norm.is_empty() {
-                continue;
+            let mut entries = Vec::with_capacity(reader.archive().files.len());
+            for (idx, entry) in reader.archive().files.iter().enumerate() {
+                let norm = normalize_archive_path(entry.name())?;
+                if norm.is_empty() {
+                    continue;
+                }
+                let modified = nt_time_to_utc(entry.last_modified_date());
+                entries.push((
+                    ArchiveEntryInfo {
+                        path: norm,
+                        is_dir: entry.is_directory(),
+                        size: entry.size(),
+                        modified,
+                        permissions: None,
+                    },
+                    idx,
+                ));
             }
-            let modified = nt_time_to_utc(entry.last_modified_date());
-            entries.push((
-                ArchiveEntryInfo {
-                    path: norm,
-                    is_dir: entry.is_directory(),
-                    size: entry.size(),
-                    modified,
-                    permissions: None,
-                },
-                idx,
-            ));
-        }
 
-        let cached = Arc::new(CachedSevenZIndex {
-            archive_mtime: mtime,
-            archive_len: len,
-            tree: VirtualTreeIndex::from_entries(entries),
-        });
-
-        if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() >= MAX_SEVENZ_CACHE_ENTRIES && !guard.contains_key(archive_path) {
-                guard.clear();
-            }
-            guard.insert(archive_path.to_path_buf(), Arc::clone(&cached));
-        }
-
-        Ok(cached)
+            let tree = VirtualTreeIndex::from_entries(entries);
+            let weight = tree.estimated_bytes() + 128;
+            Ok((CachedSevenZIndex { tree }, weight))
+        })
     }
 }
 
@@ -154,6 +143,123 @@ impl VfsProvider for SevenZFs {
             .list_dir(inner, |rel| VfsUri::seven_z(archive_path, rel), true)
     }
 
+    fn walk_flat(&self, root: &VfsUri) -> Option<VfsResult<Vec<(String, VfsDirEntry)>>> {
+        let (archive_path, inner) = match Self::extract(root) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let index = match self.load_index(archive_path) {
+            Ok(idx) => idx,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(
+            index
+                .tree
+                .walk_flat(inner, |rel| VfsUri::seven_z(archive_path, rel), true),
+        )
+    }
+
+    fn batch_hash_blake3(
+        &self,
+        root: &VfsUri,
+        rel_paths: &[String],
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<VfsResult<HashMap<String, [u8; 32]>>> {
+        let (archive_path, root_inner) = match Self::extract(root) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if rel_paths.is_empty() {
+            return Some(Ok(HashMap::new()));
+        }
+
+        let res = (|| -> VfsResult<HashMap<String, [u8; 32]>> {
+            let root_prefix = normalize_archive_path(root_inner)?;
+            let mut wanted: HashMap<String, String> = HashMap::with_capacity(rel_paths.len());
+            for rel in rel_paths {
+                let rel_norm = normalize_archive_path(rel)?;
+                if rel_norm.is_empty() {
+                    continue;
+                }
+                let full_path = if root_prefix.is_empty() {
+                    rel_norm
+                } else {
+                    format!("{root_prefix}/{rel_norm}")
+                };
+                wanted.insert(full_path, rel.clone());
+            }
+            if wanted.is_empty() {
+                return Ok(HashMap::new());
+            }
+
+            let mut reader =
+                ArchiveReader::open(archive_path, self.effective_password()).map_err(|e| {
+                    VfsError::Archive(format!(
+                        "failed to open 7z archive '{}': {e}",
+                        archive_path.display()
+                    ))
+                })?;
+
+            let mut results: HashMap<String, [u8; 32]> = HashMap::with_capacity(wanted.len());
+            let mut scratch = vec![0u8; 64 * 1024];
+            let mut cancelled = false;
+            let mut path_error: Option<VfsError> = None;
+
+            reader
+                .for_each_entries_with_decision(|entry, data_reader| {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        return Ok(EntryDecision::Stop);
+                    }
+                    if entry.is_directory() {
+                        return Ok(EntryDecision::Continue);
+                    }
+                    let norm = match normalize_archive_path(entry.name()) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            path_error = Some(err);
+                            return Ok(EntryDecision::Stop);
+                        }
+                    };
+                    if let Some(rel_path) = wanted.remove(&norm) {
+                        let mut hasher = blake3::Hasher::new();
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                cancelled = true;
+                                return Ok(EntryDecision::Stop);
+                            }
+                            let n = data_reader.read(&mut scratch)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&scratch[..n]);
+                        }
+                        results.insert(rel_path, *hasher.finalize().as_bytes());
+                        if wanted.is_empty() {
+                            return Ok(EntryDecision::Stop);
+                        }
+                    }
+                    Ok(EntryDecision::Continue)
+                })
+                .map_err(|e| {
+                    VfsError::Archive(format!(
+                        "failed batch-hashing 7z archive '{}': {e}",
+                        archive_path.display()
+                    ))
+                })?;
+
+            if cancelled {
+                return Err(VfsError::Cancelled);
+            }
+            if let Some(err) = path_error {
+                return Err(err);
+            }
+            Ok(results)
+        })();
+
+        Some(res)
+    }
+
     fn stat(&self, uri: &VfsUri) -> VfsResult<VfsMetadata> {
         let (archive_path, inner) = Self::extract(uri)?;
         let index = self.load_index(archive_path)?;
@@ -180,25 +286,25 @@ impl VfsProvider for SevenZFs {
         let mut path_error: Option<VfsError> = None;
 
         reader
-            .for_each_entries(|entry, data_reader| {
+            .for_each_entries_with_decision(|entry, data_reader| {
                 let norm = match normalize_archive_path(entry.name()) {
                     Ok(p) => p,
                     Err(err) => {
                         path_error = Some(err);
-                        return Ok(false);
+                        return Ok(EntryDecision::Stop);
                     }
                 };
                 if norm == target {
                     if entry.is_directory() {
                         matched_dir = true;
-                        return Ok(false);
+                        return Ok(EntryDecision::Stop);
                     }
                     let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
                     data_reader.read_to_end(&mut buf)?;
                     found_bytes = Some(buf);
-                    return Ok(false);
+                    return Ok(EntryDecision::Stop);
                 }
-                Ok(true)
+                Ok(EntryDecision::Continue)
             })
             .map_err(|e| {
                 VfsError::Archive(format!(

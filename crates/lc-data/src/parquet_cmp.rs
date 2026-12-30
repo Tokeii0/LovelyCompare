@@ -15,6 +15,7 @@ use std::path::Path;
 
 use bytes::Bytes;
 use parquet::basic::{ConvertedType, Repetition};
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, FileReader, SerializedFileReader};
 use parquet::record::{Field, List, Map, Row};
 use serde::{Deserialize, Serialize};
@@ -148,19 +149,38 @@ pub fn inspect_parquet_file(path: impl AsRef<Path>) -> DataResult<ParquetFileSum
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_string);
-    let reader = SerializedFileReader::new(file)
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
         .map_err(|e| DataError::Parquet(format!("failed to read '{}': {e}", path.display())))?;
-    Ok(extract_summary(&reader, name))
+    Ok(extract_summary_from_metadata(&meta, name))
 }
 
-/// Inspect Parquet footer metadata directly from in-memory bytes.
+/// Inspect Parquet footer metadata directly from in-memory bytes without copying row groups.
 pub fn inspect_parquet_bytes(
     bytes: &[u8],
     file_name: Option<String>,
 ) -> DataResult<ParquetFileSummary> {
-    let reader = SerializedFileReader::new(Bytes::copy_from_slice(bytes))
-        .map_err(|e| DataError::Parquet(format!("failed to parse parquet bytes: {e}")))?;
-    Ok(extract_summary(&reader, file_name))
+    if bytes.len() < 12 || !bytes.starts_with(b"PAR1") || !bytes.ends_with(b"PAR1") {
+        return Err(DataError::Parquet(
+            "invalid parquet buffer: missing PAR1 header/footer magic".into(),
+        ));
+    }
+    let n = bytes.len();
+    let footer_len = u32::from_le_bytes([
+        bytes[n - 8],
+        bytes[n - 7],
+        bytes[n - 6],
+        bytes[n - 5],
+    ]) as usize;
+    if footer_len > n - 12 {
+        return Err(DataError::Parquet(format!(
+            "invalid parquet footer length {footer_len} for {n}-byte buffer"
+        )));
+    }
+    let footer_slice = &bytes[n - 8 - footer_len..n - 8];
+    let meta = ParquetMetaDataReader::decode_metadata(footer_slice)
+        .map_err(|e| DataError::Parquet(format!("failed to parse parquet footer metadata: {e}")))?;
+    Ok(extract_summary_from_metadata(&meta, file_name))
 }
 
 /// Compute a [`ParquetSchemaDiff`] between two inspected [`ParquetFileSummary`] headers.
@@ -253,7 +273,8 @@ pub fn diff_parquet_schemas(
     }
 }
 
-/// Compare schemas and row-group metadata of two `.parquet` files on disk.
+/// Compare schemas and row-group metadata of two `.parquet` files on disk (footer-only,
+/// without decoding row groups).
 pub fn compare_parquet_schemas_files(
     left_path: impl AsRef<Path>,
     right_path: impl AsRef<Path>,
@@ -261,6 +282,15 @@ pub fn compare_parquet_schemas_files(
     let left = inspect_parquet_file(left_path)?;
     let right = inspect_parquet_file(right_path)?;
     Ok(diff_parquet_schemas(&left, &right))
+}
+
+/// Footer-only schema evolution diff between two `.parquet` files on disk, avoiding row
+/// decoding when the caller already loaded tabular rows separately.
+pub fn compare_parquet_schemas_only(
+    left_path: impl AsRef<Path>,
+    right_path: impl AsRef<Path>,
+) -> DataResult<ParquetSchemaDiff> {
+    compare_parquet_schemas_files(left_path, right_path)
 }
 
 /// Compare schemas and row-group metadata of two in-memory `.parquet` buffers.
@@ -360,11 +390,10 @@ pub fn compare_parquet_files(
     })
 }
 
-fn extract_summary<R: ChunkReader + 'static>(
-    reader: &SerializedFileReader<R>,
+fn extract_summary_from_metadata(
+    meta: &ParquetMetaData,
     file_name: Option<String>,
 ) -> ParquetFileSummary {
-    let meta = reader.metadata();
     let file_meta = meta.file_metadata();
     let schema_descr = file_meta.schema_descr();
 
@@ -413,42 +442,82 @@ fn load_parquet_from_reader<R: ChunkReader + 'static>(
     file_name: Option<String>,
     options: &ParquetLoadOptions,
 ) -> DataResult<ParquetLoadResult> {
-    let summary = extract_summary(reader, file_name);
-    let schema_fields = reader.metadata().file_metadata().schema().get_fields();
+    let meta = reader.metadata();
+    let summary = extract_summary_from_metadata(meta, file_name);
+    let schema_fields = meta.file_metadata().schema().get_fields();
     let headers: Vec<String> = schema_fields
         .iter()
         .map(|f| f.name().to_string())
         .collect();
 
     let stride = options.stride.max(1);
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut truncated = false;
+    let total_rows = summary.total_rows.max(0) as usize;
+    let total_sampled = if total_rows == 0 {
+        0
+    } else {
+        (total_rows - 1) / stride + 1
+    };
+    let target_rows = if options.max_rows > 0 {
+        total_sampled.min(options.max_rows)
+    } else {
+        total_sampled
+    };
+    let truncated = options.max_rows > 0 && total_sampled > options.max_rows;
 
-    let row_iter = reader
-        .get_row_iter(None)
-        .map_err(|e| DataError::Parquet(format!("failed to create parquet row iterator: {e}")))?;
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(target_rows.min(65_536));
+    let mut global_row_idx = 0usize;
 
-    for (row_idx, row_res) in row_iter.enumerate() {
-        let row = row_res.map_err(|e| {
-            DataError::Parquet(format!("failed to decode parquet row {row_idx}: {e}"))
-        })?;
-
-        if row_idx % stride != 0 {
-            continue;
-        }
-        if options.max_rows > 0 && rows.len() >= options.max_rows {
-            truncated = true;
+    for rg_idx in 0..reader.num_row_groups() {
+        if rows.len() >= target_rows {
             break;
         }
+        let rg_rows = meta.row_group(rg_idx).num_rows().max(0) as usize;
+        let rg_start = global_row_idx;
+        let rg_end = rg_start.saturating_add(rg_rows);
 
-        let mut cells = Vec::with_capacity(headers.len());
-        for (_, field) in row.get_column_iter() {
-            cells.push(format_parquet_field(field));
+        // Skip entire row groups that contain no sampled rows when stride > 1.
+        let rem = rg_start % stride;
+        let first_sampled = if rem == 0 {
+            rg_start
+        } else {
+            rg_start.saturating_add(stride - rem)
+        };
+        if first_sampled >= rg_end {
+            global_row_idx = rg_end;
+            continue;
         }
-        if cells.len() < headers.len() {
-            cells.resize(headers.len(), String::new());
+
+        let rg_reader = reader.get_row_group(rg_idx).map_err(|e| {
+            DataError::Parquet(format!("failed to read parquet row group {rg_idx}: {e}"))
+        })?;
+        let row_iter = rg_reader.get_row_iter(None).map_err(|e| {
+            DataError::Parquet(format!(
+                "failed to create parquet row iterator for row group {rg_idx}: {e}"
+            ))
+        })?;
+
+        for (local_idx, row_res) in row_iter.enumerate() {
+            let row_idx = rg_start + local_idx;
+            let row = row_res.map_err(|e| {
+                DataError::Parquet(format!("failed to decode parquet row {row_idx}: {e}"))
+            })?;
+            if !row_idx.is_multiple_of(stride) {
+                continue;
+            }
+            let mut cells = Vec::with_capacity(headers.len());
+            for (_, field) in row.get_column_iter() {
+                cells.push(format_parquet_field(field));
+            }
+            if cells.len() < headers.len() {
+                cells.resize(headers.len(), String::new());
+            }
+            rows.push(cells);
+            if rows.len() >= target_rows {
+                break;
+            }
         }
-        rows.push(cells);
+
+        global_row_idx = rg_end;
     }
 
     let loaded_rows = rows.len();

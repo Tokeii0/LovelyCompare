@@ -800,3 +800,166 @@ UNLOCK TABLES;
     assert_eq!(sheet.cell(1, 1), Some("it's ok"));
     assert_eq!(sheet.cell(1, 2), Some(""));
 }
+
+#[test]
+fn sql_dump_load_options_row_cap_and_single_pass_parser_parity() {
+    use lc_data::{
+        DEFAULT_SQL_MAX_ROWS, SqlLoadOptions, load_sql_dump_bytes_with_options,
+        load_sql_dump_file_with_options, load_sql_dump_str_with_options,
+        parse_sql_dump_with_options,
+    };
+
+    assert_eq!(DEFAULT_SQL_MAX_ROWS, 100_000);
+    assert_eq!(SqlLoadOptions::default().max_rows, 100_000);
+
+    let sql = r#"
+-- Leading line comment
+/* Leading block ; comment */
+CREATE TABLE `items` (
+    `id` INT PRIMARY KEY,
+    `label` TEXT,
+    `note` TEXT
+);
+# Hash comment before insert
+INSERT INTO `items` (`ID`, `Label`, `Note`) VALUES
+    (1, 'first', COALESCE(NULL, 'a,b')),
+    (2, /* inline comment */ 'second''s', 'c(d,e)'),
+    (3, 'third', 'plain')
+    ON DUPLICATE KEY UPDATE label = VALUES(label);
+INSERT INTO `items` (`id`, `label`) VALUES (4, 'fourth');
+INSERT INTO `items` (`id`, `label`, `extra_col`) VALUES (5, 'fifth', 'bonus');
+INSERT INTO `items` (`id`, `label`) VALUES (6, 'sixth');
+CREATE TABLE `second_tbl` (`k` INT);
+INSERT INTO `second_tbl` VALUES (10), (20);
+"#;
+
+    // 1. Unbounded (`max_rows: 0`) parses all 8 rows across both tables with exact unescaping/comments.
+    let full = parse_sql_dump_with_options(sql, &SqlLoadOptions { max_rows: 0 }).unwrap();
+    assert_eq!(full.workbook.sheet_names(), vec!["items", "second_tbl"]);
+    let items = full.workbook.sheet(0).unwrap();
+    assert_eq!(items.headers, vec!["id", "label", "note", "extra_col"]);
+    assert_eq!(items.row_count(), 6);
+    assert_eq!(items.cell(0, 2), Some("COALESCE(NULL, 'a,b')"));
+    assert_eq!(items.cell(1, 1), Some("second's"));
+    assert_eq!(items.cell(1, 2), Some("c(d,e)"));
+    assert_eq!(items.cell(4, 3), Some("bonus"));
+    assert_eq!(full.workbook.sheet(1).unwrap().row_count(), 2);
+
+    // 2. Bounded cap (`max_rows: 4`) stops cleanly at 4 total rows across all tables.
+    let cap_opts = SqlLoadOptions { max_rows: 4 };
+    let capped = parse_sql_dump_with_options(sql, &cap_opts).unwrap();
+    let total_rows: usize = capped.workbook.sheets.iter().map(|s| s.row_count()).sum();
+    assert_eq!(total_rows, 4);
+    assert_eq!(capped.workbook.sheet(0).unwrap().row_count(), 4);
+    // Schema of later CREATE TABLE is still discovered even after row cap is reached.
+    assert_eq!(capped.workbook.sheet(1).unwrap().name, "second_tbl");
+    assert_eq!(capped.workbook.sheet(1).unwrap().row_count(), 0);
+
+    // 3. Verify _with_options file / bytes / str wrappers match.
+    let wb_str = load_sql_dump_str_with_options(sql, &cap_opts).unwrap();
+    let wb_bytes = load_sql_dump_bytes_with_options(sql.as_bytes(), &cap_opts).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sql_path = dir.path().join("capped.sql");
+    std::fs::write(&sql_path, sql).unwrap();
+    let wb_file = load_sql_dump_file_with_options(&sql_path, &cap_opts).unwrap();
+
+    assert_eq!(wb_str.sheet(0).unwrap().row_count(), 4);
+    assert_eq!(wb_bytes.sheet(0).unwrap().row_count(), 4);
+    assert_eq!(wb_file.sheet(0).unwrap().row_count(), 4);
+    assert_eq!(wb_file.source_path.as_deref(), Some(sql_path.as_path()));
+}
+
+#[test]
+fn parquet_metadata_only_schema_compare_and_strided_row_group_skip() {
+    use lc_data::{
+        compare_parquet_schemas_only, inspect_parquet_bytes, load_parquet_file_with_options,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let multi_rg_path = dir.path().join("multi_rg.parquet");
+    let v2_path = dir.path().join("v2.parquet");
+    write_parquet_v2_evolved(&v2_path);
+
+    // Write 5 row groups of 10 rows each = 50 rows total.
+    let schema = Arc::new(
+        parse_message_type("message schema { REQUIRED INT32 id; REQUIRED INT32 val; }").unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build(),
+    );
+    {
+        let file = File::create(&multi_rg_path).unwrap();
+        let mut writer = SerializedFileWriter::new(file, schema, props).unwrap();
+        for rg_idx in 0..5i32 {
+            let mut rg = writer.next_row_group().unwrap();
+            let ids: Vec<i32> = (0..10).map(|i| rg_idx * 10 + i).collect();
+            let vals: Vec<i32> = ids.iter().map(|&id| id * 100).collect();
+
+            let mut col = rg.next_column().unwrap().unwrap();
+            if let ColumnWriter::Int32ColumnWriter(w) = col.untyped() {
+                w.write_batch(&ids, None, None).unwrap();
+            }
+            col.close().unwrap();
+
+            let mut col = rg.next_column().unwrap().unwrap();
+            if let ColumnWriter::Int32ColumnWriter(w) = col.untyped() {
+                w.write_batch(&vals, None, None).unwrap();
+            }
+            col.close().unwrap();
+            rg.close().unwrap();
+        }
+        writer.close().unwrap();
+    }
+
+    // Footer-only schema compare API parity (file vs only vs zero-copy bytes).
+    let schema_only = compare_parquet_schemas_only(&multi_rg_path, &v2_path).unwrap();
+    let schema_files = compare_parquet_schemas_files(&multi_rg_path, &v2_path).unwrap();
+    assert_eq!(schema_only, schema_files);
+    assert_eq!(schema_only.left_summary.num_row_groups, 5);
+    assert_eq!(schema_only.left_summary.total_rows, 50);
+
+    let raw_bytes = std::fs::read(&multi_rg_path).unwrap();
+    let from_bytes = inspect_parquet_bytes(&raw_bytes, Some("multi_rg.parquet".into())).unwrap();
+    assert_eq!(from_bytes, schema_only.left_summary);
+    assert!(inspect_parquet_bytes(b"PAR1badPAR1", None).is_err());
+
+    // Stride 15 across 5 row groups of 10 rows skips row groups that have no multiple of 15
+    // (row group 2 covers [20..30) and has NO multiple of 15!) and samples [0, 15, 30, 45].
+    let strided = load_parquet_file_with_options(
+        &multi_rg_path,
+        &ParquetLoadOptions {
+            max_rows: 100,
+            stride: 15,
+            sheet_name: "Strided".into(),
+        },
+    )
+    .unwrap();
+    assert!(!strided.truncated);
+    assert_eq!(strided.loaded_rows, 4);
+    let ids: Vec<&str> = strided
+        .workbook
+        .active_sheet()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r[0].as_str())
+        .collect();
+    assert_eq!(ids, vec!["0", "15", "30", "45"]);
+
+    // Stride 15 with max_rows 2 truncates cleanly at [0, 15].
+    let capped = load_parquet_file_with_options(
+        &multi_rg_path,
+        &ParquetLoadOptions {
+            max_rows: 2,
+            stride: 15,
+            sheet_name: "Capped".into(),
+        },
+    )
+    .unwrap();
+    assert!(capped.truncated);
+    assert_eq!(capped.loaded_rows, 2);
+    assert_eq!(capped.workbook.active_sheet().unwrap().cell(0, 0), Some("0"));
+    assert_eq!(capped.workbook.active_sheet().unwrap().cell(1, 0), Some("15"));
+}

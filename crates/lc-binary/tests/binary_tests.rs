@@ -837,3 +837,49 @@ fn jar_gbk_entry_filename_decodes_cleanly() {
         analysis.archive_entries.keys().collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn strings_accumulator_zero_alloc_iocs_and_unrolled_entropy_parity() {
+    use lc_binary::{IocKind, StringsAccumulator, StringsConfig, classify_ioc, shannon_entropy};
+
+    // 1. Zero-alloc classify_ioc handles mixed-case URLs, Registry keys, IPv4, Win & Unix paths
+    assert_eq!(classify_ioc("HTTPS://Example.COM/v1/api"), Some(IocKind::Url));
+    assert_eq!(
+        classify_ioc("HKEY_LOCAL_MACHINE\\Software\\Demo\\Run"),
+        Some(IocKind::RegistryKey)
+    );
+    assert_eq!(classify_ioc("beacon 192.168.10.42:8443"), Some(IocKind::IpAddress));
+    assert_eq!(
+        classify_ioc("C:\\Windows\\System32\\cmd.exe"),
+        Some(IocKind::FilePath)
+    );
+    assert_eq!(classify_ioc("/etc/shadow"), Some(IocKind::FilePath));
+    assert_eq!(classify_ioc("ordinary_identifier_12345"), None);
+
+    // 2. StringsAccumulator accumulates incrementally & halts cleanly at max_strings
+    let cfg = StringsConfig {
+        min_length: 6,
+        max_string_length: 128,
+        max_strings: 25,
+        extract_utf16le: true,
+    };
+    let mut acc = StringsAccumulator::new(&cfg);
+    for chunk_idx in 0..10 {
+        let mut buf = Vec::new();
+        for item in 0..10 {
+            buf.extend_from_slice(format!("token_{chunk_idx:02}_{item:02}\0").as_bytes());
+        }
+        buf.extend_from_slice(format!("https://c2-{chunk_idx}.invalid/p\0").as_bytes());
+        acc.push_bytes(&buf);
+    }
+    let summary = acc.finalize();
+    assert_eq!(summary.total_unique, 25);
+    assert!(summary.truncated);
+    assert!(summary.ioc_count() >= 1);
+
+    // 3. 4-way unrolled shannon_entropy matches analytical bounds for aligned and non-aligned lengths
+    assert_eq!(shannon_entropy(&[]), 0.0);
+    assert_eq!(shannon_entropy(&[0xAA; 1027]), 0.0);
+    let uniform: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    assert!((shannon_entropy(&uniform) - 8.0).abs() < 1e-9);
+}

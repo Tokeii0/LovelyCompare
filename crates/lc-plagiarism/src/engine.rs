@@ -7,7 +7,8 @@ use crate::ast_sim::{AstProfile, build_ast_profile_with_parser, compare_ast_prof
 use crate::hash::{EvidenceDigest, compute_digest_str};
 use crate::passages::{
     LineSignatureProfile, MatchKind, MatchedPassage, build_line_signature_profile,
-    compare_line_profiles, extract_excerpt, extract_matched_passages,
+    compare_line_profiles, extract_matched_passage_spans, extract_span_excerpt,
+    materialize_passages,
 };
 use crate::tokenizer::{SourceLanguage, SourceToken, TokenizerOptions, tokenize};
 use crate::winnow::{WinnowProfile, compare_winnow_profiles, winnow_tokens};
@@ -256,6 +257,14 @@ impl PreparedDocument {
             line_profile,
         }
     }
+
+    /// Release redundant batch-unused buffers (`winnow.fingerprints` is superseded by
+    /// `winnow.sorted_hash_positions` during batch scans) to trim `PreparedDocument` RAM.
+    pub(crate) fn compact_for_batch(&mut self) {
+        if !self.winnow.sorted_hash_positions.is_empty() {
+            self.winnow.fingerprints = Vec::new();
+        }
+    }
 }
 
 /// Compare two [`PreparedDocument`]s under `mode` and `config`, producing full breakdown, risk, and passages.
@@ -270,7 +279,8 @@ pub fn compare_prepared(
 }
 
 /// Internal batch comparison path with an optional `min_threshold` early-exit that skips expensive
-/// seed-and-extend passage extraction on pairs that provably fall below `min_threshold`.
+/// seed-and-extend passage extraction on pairs that provably fall below `min_threshold`, and defers
+/// excerpt string building strictly until after `overall >= min_threshold`.
 pub(crate) fn compare_prepared_with_threshold(
     left: &PreparedDocument,
     right: &PreparedDocument,
@@ -292,15 +302,29 @@ pub(crate) fn compare_prepared_with_threshold(
             return None;
         }
         let used_tree_sitter_ast = match (&left.ast, &right.ast) {
-            (Some(l), Some(r)) => l.used_tree_sitter && r.used_tree_sitter && l.ast_language == r.ast_language,
+            (Some(l), Some(r)) => {
+                l.used_tree_sitter && r.used_tree_sitter && l.ast_language == r.ast_language
+            }
             _ => false,
         };
-        let left_lines: Vec<&str> = left.content.lines().collect();
-        let right_lines: Vec<&str> = right.content.lines().collect();
-        let l_start = left.tokens.first().map_or(1, |t| t.line);
-        let l_end = left.tokens.last().map_or(left_lines.len().max(1), |t| t.end_line.max(l_start));
-        let r_start = right.tokens.first().map_or(1, |t| t.line);
-        let r_end = right.tokens.last().map_or(right_lines.len().max(1), |t| t.end_line.max(r_start));
+        let l_first = left.tokens.first();
+        let l_last = left.tokens.last();
+        let r_first = right.tokens.first();
+        let r_last = right.tokens.last();
+
+        let l_start = l_first.map_or(1, |t| t.line as usize);
+        let l_end = l_last
+            .map_or(left.digest.line_count.max(1), |t| t.end_line as usize)
+            .max(l_start);
+        let r_start = r_first.map_or(1, |t| t.line as usize);
+        let r_end = r_last
+            .map_or(right.digest.line_count.max(1), |t| t.end_line as usize)
+            .max(r_start);
+        let l_bstart = l_first.map_or(0, |t| t.byte_start as usize);
+        let l_bend = l_last.map_or(left.content.len(), |t| t.byte_end as usize);
+        let r_bstart = r_first.map_or(0, |t| t.byte_start as usize);
+        let r_bend = r_last.map_or(right.content.len(), |t| t.byte_end as usize);
+
         let passage = MatchedPassage {
             left_start_line: l_start,
             left_end_line: l_end,
@@ -309,8 +333,8 @@ pub(crate) fn compare_prepared_with_threshold(
             matched_tokens: left.tokens.len(),
             similarity: 1.0,
             match_kind: MatchKind::Exact,
-            left_excerpt: extract_excerpt(&left_lines, l_start, l_end),
-            right_excerpt: extract_excerpt(&right_lines, r_start, r_end),
+            left_excerpt: extract_span_excerpt(&left.content, l_start, l_end, l_bstart, l_bend),
+            right_excerpt: extract_span_excerpt(&right.content, r_start, r_end, r_bstart, r_bend),
         };
         let breakdown = SimilarityBreakdown {
             overall: 1.0,
@@ -350,7 +374,7 @@ pub(crate) fn compare_prepared_with_threshold(
     let ast_r_in_l = ast_sim.map_or(0.0, |a| a.containment_right_in_left);
     let used_tree_sitter_ast = ast_sim.is_some_and(|a| a.used_tree_sitter);
 
-    // Sound fast pre-filter in batch mode before running expensive seed-and-extend passage extraction.
+    // Sound fast pre-filter in batch mode before running seed-and-extend passage extraction.
     if let Some(threshold) = min_threshold {
         if (left.tokens.is_empty() || right.tokens.is_empty()) && threshold > 0.0 {
             return None;
@@ -371,15 +395,34 @@ pub(crate) fn compare_prepared_with_threshold(
                         .containment_left_in_right
                         .max(winnow_sim.containment_right_in_left);
                     let min_toks = left.tokens.len().min(right.tokens.len());
-                    let boost_possible = (!cfg.enable_ast || max_ast_cont >= 0.55)
-                        && (min_toks < 32 || max_winnow_cont >= 0.20)
+                    let min_substantial = cfg.min_matched_tokens.max(15);
+
+                    // Containment boost requires `matched_tokens >= min_substantial` and `max_tok_cont >= 0.70`.
+                    let boost_possible = min_toks >= min_substantial
+                        && (!cfg.enable_ast || max_ast_cont >= 0.55)
                         && {
-                            let upper = if cfg.enable_ast && ast_sim.is_some() {
-                                0.55 + 0.30 * max_ast_cont + 0.15 * max_line_cont
+                            // Bound token containment tightly from Winnowing containment (+ boundary slack).
+                            let tok_cont_upper = if min_toks < 32 {
+                                if winnow_sim.shared_hashes > 0 || line_sim.shared_lines > 0 {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
                             } else {
-                                0.80 + 0.20 * max_line_cont
+                                (max_winnow_cont + 0.30).min(1.0)
                             };
-                            upper >= threshold
+                            if tok_cont_upper < 0.70 {
+                                false
+                            } else {
+                                let upper = if cfg.enable_ast && ast_sim.is_some() {
+                                    0.55 * tok_cont_upper
+                                        + 0.30 * max_ast_cont
+                                        + 0.15 * max_line_cont
+                                } else {
+                                    0.80 * tok_cont_upper + 0.20 * max_line_cont
+                                };
+                                upper >= threshold
+                            }
                         };
                     if !boost_possible {
                         return None;
@@ -387,33 +430,27 @@ pub(crate) fn compare_prepared_with_threshold(
                 }
             }
             ScoringMode::SnippetContainment => {
-                let upper = if cfg.enable_ast && ast_sim.is_some() {
-                    0.55 + 0.30 * ast_l_in_r + 0.15 * line_sim.containment_left_in_right
+                let tok_cont_upper = if left.tokens.len() < 48 {
+                    1.0
                 } else {
-                    0.80 + 0.20 * line_sim.containment_left_in_right
+                    (winnow_sim.containment_left_in_right + 0.35).min(1.0)
+                };
+                let upper = if cfg.enable_ast && ast_sim.is_some() {
+                    0.55 * tok_cont_upper
+                        + 0.30 * ast_l_in_r
+                        + 0.15 * line_sim.containment_left_in_right
+                } else {
+                    0.80 * tok_cont_upper + 0.20 * line_sim.containment_left_in_right
                 };
                 if upper < threshold {
                     return None;
-                }
-                if left.tokens.len() >= 64
-                    && winnow_sim.containment_left_in_right < 0.08
-                    && ast_l_in_r < 0.15
-                    && line_sim.containment_left_in_right < 0.15
-                {
-                    let conservative = if cfg.enable_ast && ast_sim.is_some() {
-                        0.55 * 0.25 + 0.30 * ast_l_in_r + 0.15 * line_sim.containment_left_in_right
-                    } else {
-                        0.80 * 0.25 + 0.20 * line_sim.containment_left_in_right
-                    };
-                    if conservative < threshold {
-                        return None;
-                    }
                 }
             }
         }
     }
 
-    let extraction = extract_matched_passages(
+    // Extract deduplicated, Top-20-capped spans WITHOUT allocating string excerpts yet.
+    let extraction = extract_matched_passage_spans(
         &left.content,
         &right.content,
         &left.tokens,
@@ -428,7 +465,7 @@ pub(crate) fn compare_prepared_with_threshold(
 
     // Combine Winnowing fingerprint containment with seed-and-extend exact token coverage
     // (only when at least one matched passage exists, eliminating boundary-window dilution on snippets).
-    let has_valid_passages = !extraction.passages.is_empty();
+    let has_valid_passages = !extraction.spans.is_empty();
     let containment_left_in_right = if has_valid_passages {
         winnow_sim
             .containment_left_in_right
@@ -471,9 +508,7 @@ pub(crate) fn compare_prepared_with_threshold(
             }
             ScoringMode::Pairwise => {
                 let symmetric = if cfg.enable_ast && ast_sim.is_some() {
-                    0.50 * winnow_sim.jaccard
-                        + 0.35 * ast_jaccard
-                        + 0.15 * line_sim.jaccard
+                    0.50 * winnow_sim.jaccard + 0.35 * ast_jaccard + 0.15 * line_sim.jaccard
                 } else {
                     0.75 * winnow_sim.jaccard + 0.25 * line_sim.jaccard
                 };
@@ -505,11 +540,15 @@ pub(crate) fn compare_prepared_with_threshold(
     };
 
     overall = overall.clamp(0.0, 1.0);
+    // Reject BEFORE building any passage excerpt strings!
     if let Some(th) = min_threshold
         && overall < th
     {
         return None;
     }
+
+    // Materialize bounded excerpts strictly for pairs surviving the threshold check.
+    let passages = materialize_passages(&left.content, &right.content, extraction.spans);
 
     // Report ast_structural using the mode-appropriate view so snippet containment reports reflect AST containment cleanly.
     let reported_ast = match mode {
@@ -546,7 +585,7 @@ pub(crate) fn compare_prepared_with_threshold(
         breakdown,
         risk,
         used_tree_sitter_ast,
-        passages: extraction.passages,
+        passages,
     })
 }
 

@@ -5,28 +5,29 @@
 //! extract cleanly), and `/Info` dictionary forensic metadata (`Title`, `Author`, `Subject`,
 //! `Keywords`, `Creator`, `Producer`, `CreationDate`, `ModDate`, PDF version, encryption flag).
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use lopdf::content::Content;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
+use rayon::prelude::*;
 
 use crate::model::{
     DocBlock, DocBlockKind, DocFormat, DocMetadata, DocOutlineEntry, DocPage, ExtractedDocument,
     count_words,
 };
-use crate::ooxml::compute_hashes;
+use crate::ooxml::{compute_hashes, with_mapped_file};
 use crate::{DocsError, DocsResult};
 
 /// Read and extract a PDF file from disk.
 pub fn extract_pdf_file(path: impl AsRef<Path>) -> DocsResult<ExtractedDocument> {
     let path_ref = path.as_ref();
-    let bytes = std::fs::read(path_ref)?;
     let file_name = path_ref
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("document.pdf")
         .to_string();
-    let mut doc = extract_pdf_bytes(&file_name, &bytes)?;
+    let mut doc = with_mapped_file(path_ref, |bytes| extract_pdf_bytes(&file_name, bytes))?;
     doc.file_path = Some(path_ref.to_string_lossy().into_owned());
     Ok(doc)
 }
@@ -50,27 +51,34 @@ pub fn extract_pdf_bytes(file_name: &str, bytes: &[u8]) -> DocsResult<ExtractedD
     let page_map = pdf.get_pages();
     let mut metadata = extract_pdf_metadata(&pdf, page_map.len() as u32, encrypted);
 
-    let mut pages = Vec::with_capacity(page_map.len());
-    let mut blocks = Vec::with_capacity(page_map.len());
-    let mut outline = Vec::with_capacity(page_map.len());
+    let page_entries: Vec<(u32, ObjectId)> = page_map.into_iter().collect();
 
-    for (page_num, page_id) in page_map {
-        let primary = pdf
-            .extract_text(&[page_num])
-            .ok()
-            .map(|s| normalize_pdf_text(&s))
-            .filter(|s| !s.is_empty());
+    // Extract pages directly from the already-resolved `ObjectId`s (eliminating `lopdf::extract_text`'s
+    // O(P^2) repeated `get_pages()` tree traversal) with per-thread font-encoding caching and
+    // parallel execution on multi-page PDFs.
+    let extracted_pages: Vec<(u32, String, Option<String>)> = if page_entries.len() >= 4 {
+        page_entries
+            .par_iter()
+            .map_init(HashMap::new, |font_cache, &(page_num, page_id)| {
+                extract_single_page(&pdf, page_num, page_id, font_cache)
+            })
+            .collect()
+    } else {
+        let mut font_cache = HashMap::new();
+        page_entries
+            .iter()
+            .map(|&(page_num, page_id)| extract_single_page(&pdf, page_num, page_id, &mut font_cache))
+            .collect()
+    };
 
-        let text = match primary {
-            Some(txt) => txt,
-            None => match extract_page_text_fallback(&pdf, page_id) {
-                Ok(txt) => normalize_pdf_text(&txt),
-                Err(err) => {
-                    warnings.push(format!("page {page_num} text extraction fallback failed: {err}"));
-                    String::new()
-                }
-            },
-        };
+    let mut pages = Vec::with_capacity(extracted_pages.len());
+    let mut blocks = Vec::with_capacity(extracted_pages.len());
+    let mut outline = Vec::with_capacity(extracted_pages.len());
+
+    for (page_num, text, warning) in extracted_pages {
+        if let Some(w) = warning {
+            warnings.push(w);
+        }
 
         let label = format!("Page {page_num}");
         let block_index = blocks.len();
@@ -515,15 +523,115 @@ fn skip_ws(stream: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn normalize_pdf_text(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
+/// Direct page text extraction using the pre-resolved `page_id` and a per-thread cache of
+/// decoded font encodings (avoiding `lopdf::Document::extract_text`'s $O(P^2)$ `get_pages()` calls).
+fn extract_single_page<'a>(
+    pdf: &'a Document,
+    page_num: u32,
+    page_id: ObjectId,
+    font_cache: &mut HashMap<usize, Option<Encoding<'a>>>,
+) -> (u32, String, Option<String>) {
+    let primary = extract_page_text_direct(pdf, page_id, font_cache)
+        .ok()
+        .map(|s| normalize_pdf_text(&s))
+        .filter(|s| !s.is_empty());
+
+    match primary {
+        Some(txt) => (page_num, txt, None),
+        None => match extract_page_text_fallback(pdf, page_id) {
+            Ok(txt) => (page_num, normalize_pdf_text(&txt), None),
+            Err(err) => (
+                page_num,
+                String::new(),
+                Some(format!("page {page_num} text extraction fallback failed: {err}")),
+            ),
+        },
+    }
+}
+
+fn collect_encoded_text(
+    text: &mut String,
+    encoding: &Encoding<'_>,
+    operands: &[Object],
+) -> lopdf::Result<()> {
+    for operand in operands {
+        match operand {
+            Object::String(bytes, _) => {
+                text.push_str(&Document::decode_text(encoding, bytes)?);
+            }
+            Object::Array(arr) => {
+                collect_encoded_text(text, encoding, arr)?;
+                text.push(' ');
+            }
+            Object::Integer(i) if *i < -100 => {
+                text.push(' ');
+            }
+            _ => {}
         }
     }
-    lines.join("\n")
+    Ok(())
+}
+
+fn extract_page_text_direct<'a>(
+    pdf: &'a Document,
+    page_id: ObjectId,
+    font_cache: &mut HashMap<usize, Option<Encoding<'a>>>,
+) -> lopdf::Result<String> {
+    let fonts = pdf.get_page_fonts(page_id)?;
+    let mut page_font_ptrs: HashMap<Vec<u8>, usize> = HashMap::with_capacity(fonts.len());
+    for (name, font_dict) in fonts {
+        let ptr = (font_dict as *const Dictionary) as usize;
+        font_cache
+            .entry(ptr)
+            .or_insert_with(|| font_dict.get_font_encoding(pdf).ok());
+        page_font_ptrs.insert(name, ptr);
+    }
+
+    let content_data = pdf.get_page_content(page_id)?;
+    let content = Content::decode(&content_data)?;
+
+    let mut out = String::new();
+    let mut current_font_ptr: Option<usize> = None;
+
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "Tf" => {
+                current_font_ptr = op
+                    .operands
+                    .first()
+                    .and_then(|o| o.as_name().ok())
+                    .and_then(|name| page_font_ptrs.get(name).copied());
+            }
+            "Tj" | "TJ" => {
+                if let Some(enc) = current_font_ptr
+                    .and_then(|ptr| font_cache.get(&ptr))
+                    .and_then(|opt| opt.as_ref())
+                {
+                    collect_encoded_text(&mut out, enc, &op.operands)?;
+                }
+            }
+            "ET" if !out.ends_with('\n') => {
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
+fn normalize_pdf_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split(['\n', '\r']) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+    }
+    out
 }
 
 fn first_non_empty_line(text: &str) -> Option<&str> {

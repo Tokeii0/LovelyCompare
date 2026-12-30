@@ -3,10 +3,14 @@ use std::f32::consts::PI;
 use lc_core::{DiffKind, Locale, ThemeId};
 use lc_media::{
     AudioCompareOptions, AudioCompareReport, AudioDiffKind, AudioFormat, AudioTags,
-    build_demo_wav_pair, compare_audio_bytes, compare_audio_bytes_with_options,
-    compare_audio_files, decode_audio_bytes, encode_pcm16_flac, encode_pcm16_ogg_flac,
-    encode_pcm16_wav, export_audio_html, export_audio_json, export_audio_markdown,
-    is_audio_extension, render_spectrogram_rgba,
+    analyze_pcm_pair_fused, build_demo_wav_pair, build_waveform_track, compare_audio_bytes,
+    compare_audio_bytes_with_options, compare_audio_files, compute_loudness_stats,
+    compute_spectral_cosine_similarity, compute_spectral_cosine_similarity_linear,
+    compute_stft_spectrogram, compute_stft_spectrogram_with_linear, compute_waveform_correlation,
+    decode_audio_bytes, decode_audio_file, decode_audio_vec, detect_diff_segments,
+    detect_diff_segments_from_frame_rms, detect_diff_segments_with_global_rms, encode_pcm16_flac,
+    encode_pcm16_ogg_flac, encode_pcm16_wav, export_audio_html, export_audio_json,
+    export_audio_markdown, is_audio_extension, render_spectrogram_rgba,
 };
 
 fn sine_wave(freq_hz: f32, sample_rate: u32, duration_secs: f64, amplitude: f32) -> Vec<f32> {
@@ -301,6 +305,283 @@ fn file_compare_and_html_markdown_json_report_exports_with_xss_escaping() {
 #[test]
 fn empty_and_corrupt_audio_inputs_fail_gracefully_without_panicking() {
     assert!(decode_audio_bytes("empty.wav", &[]).is_err());
+    assert!(decode_audio_vec("empty.wav", Vec::new()).is_err());
     assert!(decode_audio_bytes("garbage.wav", b"not an audio file at all").is_err());
     assert!(compare_audio_bytes("a.mp3", b"corrupt", "b.mp3", b"corrupt").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty_path = dir.path().join("empty.wav");
+    std::fs::write(&empty_path, b"").unwrap();
+    assert!(decode_audio_file(&empty_path).is_err());
+}
+
+#[test]
+fn streaming_decode_audio_file_matches_decode_audio_bytes_and_vec() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample_rate = 16_000u32;
+    // Generate > 128 KiB payload so streaming 64 KiB hash/read spans multiple chunks
+    let samples = sine_wave(523.25, sample_rate, 3.0, 0.7);
+    let tags = AudioTags {
+        title: Some("Streaming Parity Check".to_string()),
+        artist: Some("LovelyCompare Lab".to_string()),
+        album: Some("Performance Suite".to_string()),
+        date: Some("2026".to_string()),
+        encoder: Some("Pure-Rust Encoder".to_string()),
+        comment: Some("Trailing RIFF INFO and Vorbis Comment parity".to_string()),
+        ..Default::default()
+    };
+
+    let wav_bytes = encode_pcm16_wav(&samples, sample_rate, 1, &tags);
+    let flac_bytes = encode_pcm16_flac(&samples, sample_rate, &tags);
+    let ogg_bytes = encode_pcm16_ogg_flac(&samples, sample_rate, &tags);
+
+    for (name, bytes) in [
+        ("parity.wav", wav_bytes),
+        ("parity.flac", flac_bytes),
+        ("parity.ogg", ogg_bytes),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let from_file = decode_audio_file(&path).expect("streaming file decode");
+        let from_bytes = decode_audio_bytes(name, &bytes).expect("bytes decode");
+        let from_vec = decode_audio_vec(name, bytes).expect("owned vec decode");
+
+        assert_eq!(from_file.metadata, from_bytes.metadata, "metadata mismatch for {name}");
+        assert_eq!(from_file.samples, from_bytes.samples, "PCM mismatch for {name}");
+        assert_eq!(from_vec.metadata, from_bytes.metadata, "vec metadata mismatch for {name}");
+        assert_eq!(from_vec.samples, from_bytes.samples, "vec PCM mismatch for {name}");
+    }
+}
+
+#[test]
+fn fused_pcm_analysis_matches_standalone_functions_across_lengths_and_edge_cases() {
+    let sample_rate = 16_000u32;
+    let (left_wav, right_wav) = build_demo_wav_pair();
+    let left_dec = decode_audio_bytes("left.wav", &left_wav).unwrap();
+    let right_dec = decode_audio_bytes("right.wav", &right_wav).unwrap();
+
+    // Case 1: Unequal lengths (left > right), demo pair
+    // Case 2: Swapped unequal lengths (right > left)
+    // Case 3: Equal lengths with DC offset + small AC component (tests Chan's numerical stability)
+    let dc_left: Vec<f32> = (0..12_000)
+        .map(|i| 0.75 + 1e-3 * (2.0 * PI * 220.0 * i as f32 / sample_rate as f32).sin())
+        .collect();
+    let dc_right: Vec<f32> = (0..12_000)
+        .map(|i| 0.25 + 1e-3 * (2.0 * PI * 220.0 * i as f32 / sample_rate as f32).sin())
+        .collect();
+    // Case 4: Constant identical non-zero DC signal (var == 0 => correlation == 1.0)
+    let const_sig = vec![0.3f32; 8_192];
+    // Case 5: Tiny clip shorter than waveform_bins & spec_width (fallback path)
+    let tiny_l = vec![0.1f32, -0.2, 0.4, -0.3, 0.05];
+    let tiny_r = vec![0.1f32, -0.2, 0.2];
+
+    struct Case<'a> {
+        label: &'a str,
+        left: &'a [f32],
+        right: &'a [f32],
+        wave_bins: usize,
+        spec_w: usize,
+    }
+
+    let cases = [
+        Case {
+            label: "demo_left_longer",
+            left: &left_dec.samples,
+            right: &right_dec.samples,
+            wave_bins: 512,
+            spec_w: 256,
+        },
+        Case {
+            label: "demo_right_longer",
+            left: &right_dec.samples,
+            right: &left_dec.samples,
+            wave_bins: 512,
+            spec_w: 256,
+        },
+        Case {
+            label: "dc_plus_small_ac",
+            left: &dc_left,
+            right: &dc_right,
+            wave_bins: 256,
+            spec_w: 128,
+        },
+        Case {
+            label: "constant_dc",
+            left: &const_sig,
+            right: &const_sig,
+            wave_bins: 128,
+            spec_w: 64,
+        },
+        Case {
+            label: "tiny_clip",
+            left: &tiny_l,
+            right: &tiny_r,
+            wave_bins: 64,
+            spec_w: 32,
+        },
+        Case {
+            label: "empty_pair",
+            left: &[],
+            right: &[],
+            wave_bins: 64,
+            spec_w: 32,
+        },
+    ];
+
+    for Case {
+        label,
+        left: ls,
+        right: rs,
+        wave_bins,
+        spec_w,
+    } in cases
+    {
+        let common_len = ls.len().max(rs.len());
+        let fused = analyze_pcm_pair_fused(ls, rs, sample_rate, wave_bins, spec_w);
+
+        let exp_l_loud = compute_loudness_stats(ls);
+        let exp_r_loud = compute_loudness_stats(rs);
+        let exp_l_wave = build_waveform_track(ls, common_len, sample_rate, wave_bins);
+        let exp_r_wave = build_waveform_track(rs, common_len, sample_rate, wave_bins);
+        let exp_corr = compute_waveform_correlation(ls, rs);
+
+        assert!(
+            (fused.left_loudness.rms_linear - exp_l_loud.rms_linear).abs() < 1e-12,
+            "{label}: left rms mismatch"
+        );
+        assert!(
+            (fused.left_loudness.rms_db - exp_l_loud.rms_db).abs() < 1e-11,
+            "{label}: left rms_db mismatch"
+        );
+        assert!(
+            (fused.left_loudness.peak_linear - exp_l_loud.peak_linear).abs() < 1e-12,
+            "{label}: left peak mismatch"
+        );
+        assert!(
+            (fused.left_loudness.zero_crossing_rate - exp_l_loud.zero_crossing_rate).abs() < 1e-12,
+            "{label}: left zcr mismatch"
+        );
+        assert!(
+            (fused.left_loudness.dc_offset - exp_l_loud.dc_offset).abs() < 1e-12,
+            "{label}: left dc mismatch"
+        );
+        assert!(
+            (fused.left_loudness.silence_ratio - exp_l_loud.silence_ratio).abs() < 1e-12,
+            "{label}: left silence mismatch"
+        );
+
+        assert!(
+            (fused.aligned_right_loudness.rms_linear - exp_r_loud.rms_linear).abs() < 1e-12,
+            "{label}: right rms mismatch"
+        );
+        assert!(
+            (fused.aligned_right_loudness.zero_crossing_rate - exp_r_loud.zero_crossing_rate).abs()
+                < 1e-12,
+            "{label}: right zcr mismatch"
+        );
+        assert!(
+            (fused.aligned_right_loudness.dc_offset - exp_r_loud.dc_offset).abs() < 1e-12,
+            "{label}: right dc mismatch"
+        );
+
+        assert_eq!(fused.left_waveform.bins, exp_l_wave.bins, "{label}: left wave bins");
+        assert_eq!(fused.right_waveform.bins, exp_r_wave.bins, "{label}: right wave bins");
+        for (a, b) in fused.left_waveform.rms_bins.iter().zip(&exp_l_wave.rms_bins) {
+            assert!((a - b).abs() < 1e-6, "{label}: left wave rms mismatch ({a} vs {b})");
+        }
+        for (a, b) in fused.right_waveform.rms_bins.iter().zip(&exp_r_wave.rms_bins) {
+            assert!((a - b).abs() < 1e-6, "{label}: right wave rms mismatch ({a} vs {b})");
+        }
+
+        assert!(
+            (fused.waveform_correlation - exp_corr).abs() < 1e-9,
+            "{label}: corr mismatch ({} vs {})",
+            fused.waveform_correlation,
+            exp_corr
+        );
+
+        if label == "dc_plus_small_ac" || label == "constant_dc" {
+            assert!(
+                (fused.waveform_correlation - 1.0).abs() < 1e-9,
+                "{label}: expected correlation 1.0, got {}",
+                fused.waveform_correlation
+            );
+        }
+
+        // Verify diff segments match across standalone, precomputed global_rms, and fused frame_rms
+        let spec_h = 64usize;
+        let l_spec = compute_stft_spectrogram(ls, common_len, sample_rate, spec_w, spec_h);
+        let r_spec = compute_stft_spectrogram(rs, common_len, sample_rate, spec_w, spec_h);
+        let seg_standalone = detect_diff_segments(ls, rs, &l_spec, &r_spec, sample_rate, 12.0);
+        let seg_global = detect_diff_segments_with_global_rms(
+            ls,
+            rs,
+            &l_spec,
+            &r_spec,
+            sample_rate,
+            12.0,
+            fused.global_rms,
+        );
+        let seg_fused = detect_diff_segments_from_frame_rms(
+            &fused.frame_rms,
+            fused.global_rms,
+            &l_spec,
+            &r_spec,
+            common_len,
+            sample_rate,
+            12.0,
+        );
+        assert_eq!(seg_standalone, seg_global, "{label}: global_rms segments mismatch");
+        assert_eq!(seg_standalone, seg_fused, "{label}: fused frame_rms segments mismatch");
+    }
+}
+
+#[test]
+fn cached_parallel_stft_and_linear_cosine_similarity_preserve_exact_parity() {
+    let (left_wav, right_wav) = build_demo_wav_pair();
+    let left_dec = decode_audio_bytes("left.wav", &left_wav).unwrap();
+    let right_dec = decode_audio_bytes("right.wav", &right_wav).unwrap();
+    let common_len = left_dec.samples.len().max(right_dec.samples.len());
+    let sr = left_dec.metadata.sample_rate;
+
+    // Test both sequential (width=8 < 16) and parallel (width=256 >= 16) STFT paths.
+    for (w, h) in [(8usize, 64usize), (256usize, 256usize)] {
+        let l_only = compute_stft_spectrogram(&left_dec.samples, common_len, sr, w, h);
+        let l_lin = compute_stft_spectrogram_with_linear(&left_dec.samples, common_len, sr, w, h);
+        let r_lin = compute_stft_spectrogram_with_linear(&right_dec.samples, common_len, sr, w, h);
+
+        assert_eq!(l_only, l_lin.spectrogram, "db spectrogram parity for {w}x{h}");
+        assert_eq!(l_lin.linear_magnitudes.len(), w * h);
+        assert_eq!(r_lin.linear_magnitudes.len(), w * h);
+
+        let sim_db = compute_spectral_cosine_similarity(&l_lin.spectrogram, &r_lin.spectrogram);
+        let sim_lin = compute_spectral_cosine_similarity_linear(
+            &l_lin.linear_magnitudes,
+            &r_lin.linear_magnitudes,
+        );
+        assert!(
+            (sim_db - sim_lin).abs() < 1e-6,
+            "cosine similarity mismatch for {w}x{h}: db={sim_db} vs linear={sim_lin}"
+        );
+
+        let sim_self = compute_spectral_cosine_similarity_linear(
+            &l_lin.linear_magnitudes,
+            &l_lin.linear_magnitudes,
+        );
+        assert!((sim_self - 1.0).abs() < 1e-12);
+    }
+
+    // Parallel file compare matches byte compare (except generated_at timestamp)
+    let dir = tempfile::tempdir().unwrap();
+    let lp = dir.path().join("demo_l.wav");
+    let rp = dir.path().join("demo_r.wav");
+    std::fs::write(&lp, &left_wav).unwrap();
+    std::fs::write(&rp, &right_wav).unwrap();
+
+    let mut file_rep = compare_audio_files(&lp, &rp).unwrap();
+    let byte_rep =
+        compare_audio_bytes("demo_l.wav", &left_wav, "demo_r.wav", &right_wav).unwrap();
+    file_rep.generated_at = byte_rep.generated_at;
+    assert_eq!(file_rep, byte_rep);
 }

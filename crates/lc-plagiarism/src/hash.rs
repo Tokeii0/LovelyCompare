@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
+use memchr::memchr_iter;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -37,7 +38,7 @@ pub fn count_lines_bytes(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let newlines = memchr_iter(b'\n', bytes).count();
     if bytes.last() == Some(&b'\n') {
         newlines
     } else {
@@ -49,11 +50,33 @@ pub fn count_lines_bytes(bytes: &[u8]) -> usize {
 pub fn compute_digest_bytes(bytes: &[u8]) -> EvidenceDigest {
     let sha_out = Sha256::digest(bytes);
     let sha256 = encode_hex(sha_out.as_slice());
-    let blake3 = blake3::hash(bytes).to_hex().to_string();
+    let blake3 = if bytes.len() >= 1024 * 1024 {
+        let mut h = blake3::Hasher::new();
+        h.update_rayon(bytes);
+        h.finalize().to_hex().to_string()
+    } else {
+        blake3::hash(bytes).to_hex().to_string()
+    };
 
     EvidenceDigest {
         sha256,
         blake3,
+        byte_len: bytes.len() as u64,
+        line_count: count_lines_bytes(bytes),
+    }
+}
+
+/// Compute SHA-256 + line metadata while reusing an already-computed BLAKE3 hex digest.
+pub(crate) fn compute_digest_bytes_with_blake3(
+    bytes: &[u8],
+    precomputed_blake3: String,
+) -> EvidenceDigest {
+    let sha_out = Sha256::digest(bytes);
+    let sha256 = encode_hex(sha_out.as_slice());
+
+    EvidenceDigest {
+        sha256,
+        blake3: precomputed_blake3,
         byte_len: bytes.len() as u64,
         line_count: count_lines_bytes(bytes),
     }
@@ -85,7 +108,7 @@ pub fn compute_digest_file(path: &Path) -> PlagiarismResult<EvidenceDigest> {
         sha_hasher.update(chunk);
         b3_hasher.update(chunk);
         byte_len = byte_len.saturating_add(n as u64);
-        newlines = newlines.saturating_add(chunk.iter().filter(|&&b| b == b'\n').count());
+        newlines = newlines.saturating_add(memchr_iter(b'\n', chunk).count());
         last_byte = chunk.last().copied();
     }
 

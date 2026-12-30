@@ -10,6 +10,7 @@ use std::io::{Cursor, Read};
 
 use lc_core::DiffKind;
 use plist::Value as PlistValue;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
@@ -17,11 +18,13 @@ use crate::analyzer::{
     ArchiveEntryInfo, ImportEntry, MachOMetadata, SectionInfo, SymbolInfo, analyze_macho_bytes,
     blake3_hex, sha256_hex,
 };
-use crate::strings::{StringsConfig, StringsSummary};
+use crate::strings::{StringsAccumulator, StringsConfig, StringsSummary};
 use crate::{BinaryError, BinaryResult};
 
 /// Defensive decompression cap per individual IPA entry (128 MiB).
 const MAX_ENTRY_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// Defensive streaming hash limit for large non-buffered IPA resources (512 MiB).
+const MAX_STREAM_HASH_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum bytes scanned for strings from non-Mach-O metadata files inside an IPA.
 const MAX_META_STRING_BYTES: usize = 4 * 1024 * 1024;
 
@@ -254,29 +257,224 @@ pub fn parse_mobileprovision(bytes: &[u8]) -> BinaryResult<MobileProvisionInfo> 
     Ok(prov)
 }
 
-/// Analyze an iOS `.ipa` ZIP archive from raw bytes.
-pub(crate) fn analyze_ipa_zip(
-    bytes: &[u8],
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IpaEntryRole {
+    InfoPlist,
+    MobileProvision,
+    TopLevelCandidate,
+    StreamOnly,
+}
+
+struct IpaEntryTask {
+    idx: usize,
+    name: String,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    crc32: u32,
+    category: &'static str,
+    role: IpaEntryRole,
+}
+
+struct IpaEntryResult {
+    name: String,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    crc32: u32,
+    category: &'static str,
+    role: IpaEntryRole,
+    digest: String,
+    buffered: Option<Vec<u8>>,
+    warning: Option<String>,
+}
+
+fn stream_hash_ipa_entry(
+    reader: &mut impl Read,
+    max_bytes: u64,
+    initial_prefix: &[u8],
+) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    if !initial_prefix.is_empty() {
+        hasher.update(initial_prefix);
+    }
+    let remaining = max_bytes.saturating_sub(initial_prefix.len() as u64);
+    let mut limited = reader.take(remaining);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn process_ipa_entry(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    task: &IpaEntryTask,
+) -> BinaryResult<IpaEntryResult> {
+    let mut entry = archive.by_index(task.idx).map_err(|e| {
+        BinaryError::Archive(format!("failed to read IPA entry #{}: {e}", task.idx))
+    })?;
+
+    let mut buffered = None;
+    let mut warning = None;
+
+    let digest = match task.role {
+        IpaEntryRole::InfoPlist | IpaEntryRole::MobileProvision => {
+            if task.uncompressed_size <= MAX_ENTRY_DECOMPRESSED_BYTES {
+                let mut buf =
+                    Vec::with_capacity(task.uncompressed_size.min(4 * 1024 * 1024) as usize);
+                match entry
+                    .by_ref()
+                    .take(MAX_ENTRY_DECOMPRESSED_BYTES)
+                    .read_to_end(&mut buf)
+                {
+                    Ok(_) => {
+                        let d = blake3_hex(&buf);
+                        buffered = Some(buf);
+                        d
+                    }
+                    Err(err) => {
+                        warning = Some(format!(
+                            "failed to decompress IPA entry `{}`: {err}",
+                            task.name
+                        ));
+                        format!("crc32:{:08x}", task.crc32)
+                    }
+                }
+            } else {
+                warning = Some(format!(
+                    "skipped oversized IPA entry `{}` ({} bytes > limit)",
+                    task.name, task.uncompressed_size
+                ));
+                format!("crc32:{:08x}", task.crc32)
+            }
+        }
+        IpaEntryRole::TopLevelCandidate => {
+            if task.uncompressed_size <= MAX_ENTRY_DECOMPRESSED_BYTES {
+                // Peek first 4 bytes so non-Mach-O top-level assets (PNG/plist/car) stream-hash in O(1) RAM.
+                let mut head = [0u8; 4];
+                let mut head_len = 0usize;
+                let mut read_err = None;
+                while head_len < 4 {
+                    match entry.read(&mut head[head_len..]) {
+                        Ok(0) => break,
+                        Ok(n) => head_len += n,
+                        Err(err) => {
+                            read_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = read_err {
+                    warning = Some(format!(
+                        "failed to decompress IPA entry `{}`: {err}",
+                        task.name
+                    ));
+                    format!("crc32:{:08x}", task.crc32)
+                } else if looks_like_macho_magic(&head[..head_len]) {
+                    let mut buf =
+                        Vec::with_capacity(task.uncompressed_size.min(16 * 1024 * 1024) as usize);
+                    buf.extend_from_slice(&head[..head_len]);
+                    let rem_cap = MAX_ENTRY_DECOMPRESSED_BYTES.saturating_sub(head_len as u64);
+                    match entry.by_ref().take(rem_cap).read_to_end(&mut buf) {
+                        Ok(_) => {
+                            let d = blake3_hex(&buf);
+                            buffered = Some(buf);
+                            d
+                        }
+                        Err(err) => {
+                            warning = Some(format!(
+                                "failed to decompress IPA entry `{}`: {err}",
+                                task.name
+                            ));
+                            format!("crc32:{:08x}", task.crc32)
+                        }
+                    }
+                } else {
+                    match stream_hash_ipa_entry(
+                        &mut entry,
+                        MAX_STREAM_HASH_BYTES,
+                        &head[..head_len],
+                    ) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            warning = Some(format!(
+                                "failed to decompress IPA entry `{}`: {err}",
+                                task.name
+                            ));
+                            format!("crc32:{:08x}", task.crc32)
+                        }
+                    }
+                }
+            } else {
+                warning = Some(format!(
+                    "skipped oversized IPA entry `{}` ({} bytes > limit)",
+                    task.name, task.uncompressed_size
+                ));
+                format!("crc32:{:08x}", task.crc32)
+            }
+        }
+        IpaEntryRole::StreamOnly => {
+            if task.uncompressed_size <= MAX_STREAM_HASH_BYTES {
+                match stream_hash_ipa_entry(&mut entry, MAX_STREAM_HASH_BYTES, &[]) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        warning = Some(format!(
+                            "failed to decompress IPA entry `{}`: {err}",
+                            task.name
+                        ));
+                        format!("crc32:{:08x}", task.crc32)
+                    }
+                }
+            } else {
+                warning = Some(format!(
+                    "skipped oversized IPA entry `{}` ({} bytes > limit)",
+                    task.name, task.uncompressed_size
+                ));
+                format!("crc32:{:08x}", task.crc32)
+            }
+        }
+    };
+
+    Ok(IpaEntryResult {
+        name: task.name.clone(),
+        compressed_size: task.compressed_size,
+        uncompressed_size: task.uncompressed_size,
+        crc32: task.crc32,
+        category: task.category,
+        role: task.role,
+        digest,
+        buffered,
+        warning,
+    })
+}
+
+/// Analyze an iOS `.ipa` ZIP archive from raw bytes, optionally reusing an already-opened
+/// [`ZipArchive`] from format detection.
+pub(crate) fn analyze_ipa_zip_with_archive<'a>(
+    bytes: &'a [u8],
+    existing_archive: Option<ZipArchive<Cursor<&'a [u8]>>>,
     strings_config: &StringsConfig,
 ) -> BinaryResult<IpaParsedData> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| BinaryError::Archive(format!("failed to open IPA archive: {e}")))?;
+    let mut archive = match existing_archive {
+        Some(a) => a,
+        None => ZipArchive::new(Cursor::new(bytes))
+            .map_err(|e| BinaryError::Archive(format!("failed to open IPA archive: {e}")))?,
+    };
 
     let mut metadata = IpaMetadata::default();
-    let mut entries = BTreeMap::new();
-    let mut warnings = Vec::new();
-    let mut strings = StringsSummary::default();
     let mut frameworks_set = BTreeSet::new();
 
-    // First pass: discover Payload/<App>.app/ prefix and inventory all entries, buffering key payloads.
+    // Pass 1: discover `Payload/<App>.app` directory and plan per-entry tasks from central dir.
+    let entry_count = archive.len();
     let mut app_bundle_dir: Option<String> = None;
-    let mut info_plist_bytes: Option<Vec<u8>> = None;
-    let mut mobileprovision_bytes: Option<Vec<u8>> = None;
-    let mut candidate_binaries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut raw_entries: Vec<(usize, String, u64, u64, u32)> = Vec::with_capacity(entry_count);
 
-    for idx in 0..archive.len() {
-        let mut entry = archive
-            .by_index(idx)
+    for idx in 0..entry_count {
+        let entry = archive
+            .by_index_raw(idx)
             .map_err(|e| BinaryError::Archive(format!("failed to read IPA entry #{idx}: {e}")))?;
         let name = crate::jar::decode_zip_entry_name(entry.name_raw());
 
@@ -289,81 +487,115 @@ pub(crate) fn analyze_ipa_zip(
         if entry.is_dir() || name.ends_with('/') {
             continue;
         }
+        raw_entries.push((
+            idx,
+            name,
+            entry.compressed_size(),
+            entry.size(),
+            entry.crc32(),
+        ));
+    }
 
-        let compressed_size = entry.compressed_size();
-        let uncompressed_size = entry.size();
-        let crc32 = entry.crc32();
+    let expected_info = app_bundle_dir
+        .as_ref()
+        .map(|b| format!("{b}/Info.plist"));
+    let expected_prov = app_bundle_dir
+        .as_ref()
+        .map(|b| format!("{b}/embedded.mobileprovision"));
+    let bundle_prefix = app_bundle_dir.as_ref().map(|b| format!("{b}/"));
 
-        if let Some(ref bundle) = app_bundle_dir {
-            let prefix = format!("{bundle}/");
-            if let Some(rel) = name.strip_prefix(&prefix) {
-                if rel.starts_with("_CodeSignature/") {
-                    metadata.has_code_signature = true;
-                }
-                if let Some(fw) = extract_framework_name(rel) {
-                    frameworks_set.insert(fw);
-                }
-            }
-        }
-
-        let category = classify_ipa_entry(&name);
-        let content = if uncompressed_size <= MAX_ENTRY_DECOMPRESSED_BYTES {
-            let mut buf = Vec::with_capacity(uncompressed_size.min(4 * 1024 * 1024) as usize);
-            match entry
-                .by_ref()
-                .take(MAX_ENTRY_DECOMPRESSED_BYTES)
-                .read_to_end(&mut buf)
-            {
-                Ok(_) => Some(buf),
-                Err(err) => {
-                    warnings.push(format!("failed to decompress IPA entry `{name}`: {err}"));
-                    None
-                }
-            }
-        } else {
-            warnings.push(format!(
-                "skipped oversized IPA entry `{name}` ({uncompressed_size} bytes > limit)"
-            ));
-            None
-        };
-
-        let digest = content
-            .as_deref()
-            .map(blake3_hex)
-            .unwrap_or_else(|| format!("crc32:{crc32:08x}"));
-
-        if let Some(data) = content
-            && let Some(ref bundle) = app_bundle_dir
+    let mut tasks = Vec::with_capacity(raw_entries.len());
+    for (idx, name, compressed_size, uncompressed_size, crc32) in raw_entries {
+        let mut role = IpaEntryRole::StreamOnly;
+        if let Some(ref prefix) = bundle_prefix
+            && let Some(rel) = name.strip_prefix(prefix)
         {
-            let expected_info = format!("{bundle}/Info.plist");
-            let expected_prov = format!("{bundle}/embedded.mobileprovision");
-            let bundle_prefix = format!("{bundle}/");
-
-            if name == expected_info {
-                let scan_len = data.len().min(MAX_META_STRING_BYTES);
-                strings.merge_bytes(&data[..scan_len], strings_config);
-                info_plist_bytes = Some(data);
-            } else if name == expected_prov {
-                let scan_len = data.len().min(MAX_META_STRING_BYTES);
-                strings.merge_bytes(&data[..scan_len], strings_config);
-                mobileprovision_bytes = Some(data);
-            } else if let Some(rel) = name.strip_prefix(&bundle_prefix) {
-                // Top-level files inside `Payload/<App>.app/` are candidates for the main Mach-O executable
-                if !rel.contains('/') && looks_like_macho_magic(&data) {
-                    candidate_binaries.insert(name.clone(), data);
-                }
+            if rel.starts_with("_CodeSignature/") {
+                metadata.has_code_signature = true;
+            }
+            if let Some(fw) = extract_framework_name(rel) {
+                frameworks_set.insert(fw);
+            }
+            if expected_info.as_deref() == Some(name.as_str()) {
+                role = IpaEntryRole::InfoPlist;
+            } else if expected_prov.as_deref() == Some(name.as_str()) {
+                role = IpaEntryRole::MobileProvision;
+            } else if !rel.contains('/') {
+                role = IpaEntryRole::TopLevelCandidate;
             }
         }
+        let category = classify_ipa_entry(&name);
+        tasks.push(IpaEntryTask {
+            idx,
+            name,
+            compressed_size,
+            uncompressed_size,
+            crc32,
+            category,
+            role,
+        });
+    }
 
+    // Pass 2: stream-hash non-metadata entries and buffer only Info.plist / mobileprovision / Mach-O.
+    let results: Vec<IpaEntryResult> = if tasks.len() >= 8 {
+        tasks
+            .par_iter()
+            .map_init(
+                || ZipArchive::new(Cursor::new(bytes)),
+                |archive_res, task| match archive_res {
+                    Ok(local_archive) => process_ipa_entry(local_archive, task),
+                    Err(e) => Err(BinaryError::Archive(format!(
+                        "failed to open worker IPA archive: {e}"
+                    ))),
+                },
+            )
+            .collect::<BinaryResult<Vec<_>>>()?
+    } else {
+        tasks
+            .iter()
+            .map(|task| process_ipa_entry(&mut archive, task))
+            .collect::<BinaryResult<Vec<_>>>()?
+    };
+
+    // Pass 3: collect entries, metadata payloads, and accumulate strings ONCE.
+    let mut entries = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let mut strings_acc = StringsAccumulator::new(strings_config);
+    let mut info_plist_bytes: Option<Vec<u8>> = None;
+    let mut mobileprovision_bytes: Option<Vec<u8>> = None;
+    let mut candidate_binaries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    for res in results {
+        if let Some(w) = res.warning {
+            warnings.push(w);
+        }
+        if let Some(data) = res.buffered {
+            match res.role {
+                IpaEntryRole::InfoPlist => {
+                    let scan_len = data.len().min(MAX_META_STRING_BYTES);
+                    strings_acc.push_bytes(&data[..scan_len]);
+                    info_plist_bytes = Some(data);
+                }
+                IpaEntryRole::MobileProvision => {
+                    let scan_len = data.len().min(MAX_META_STRING_BYTES);
+                    strings_acc.push_bytes(&data[..scan_len]);
+                    mobileprovision_bytes = Some(data);
+                }
+                IpaEntryRole::TopLevelCandidate => {
+                    candidate_binaries.insert(res.name.clone(), data);
+                }
+                IpaEntryRole::StreamOnly => {}
+            }
+        }
         entries.insert(
-            name.clone(),
+            res.name.clone(),
             ArchiveEntryInfo {
-                path: name,
-                category: category.to_string(),
-                compressed_size,
-                uncompressed_size,
-                crc32,
-                blake3: digest,
+                path: res.name,
+                category: res.category.to_string(),
+                compressed_size: res.compressed_size,
+                uncompressed_size: res.uncompressed_size,
+                crc32: res.crc32,
+                blake3: res.digest,
             },
         );
     }
@@ -420,7 +652,7 @@ pub(crate) fn analyze_ipa_zip(
 
     if let Some((bin_path, bin_bytes)) = selected_binary {
         metadata.main_binary_path = Some(bin_path.clone());
-        strings.merge_bytes(&bin_bytes, strings_config);
+        strings_acc.push_bytes(&bin_bytes);
         match analyze_macho_bytes(&bin_bytes) {
             Ok(parsed) => {
                 architectures = parsed.architectures;
@@ -448,7 +680,7 @@ pub(crate) fn analyze_ipa_zip(
         imports,
         exports,
         entries,
-        strings,
+        strings: strings_acc.finalize(),
         warnings,
     })
 }

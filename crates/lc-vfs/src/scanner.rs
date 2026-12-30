@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -336,6 +337,48 @@ where
     let compared_counter = AtomicUsize::new(0);
     let progress_stride = (total_items / 64).max(1);
 
+    // Single-pass batch BLAKE3 hashing hook for sequential/solid archives (compressed TAR, 7z,
+    // RAR) before the per-file comparison loop. Runs Left and Right concurrently via `rayon::join`.
+    let (left_prehashed, right_prehashed) =
+        if options.rules.mode == ComparisonMode::BinaryBlake3 {
+            let same_size_paths: Vec<String> = file_paths
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        (left_scan.files.get(p.as_str()), right_scan.files.get(p.as_str())),
+                        (Some(l), Some(r)) if l.size == r.size
+                    )
+                })
+                .cloned()
+                .collect();
+
+            if same_size_paths.is_empty() {
+                (HashMap::new(), HashMap::new())
+            } else {
+                let (left_batch_opt, right_batch_opt) = rayon::join(
+                    || left_vfs.batch_hash_blake3(left_root, &same_size_paths, cancel),
+                    || right_vfs.batch_hash_blake3(right_root, &same_size_paths, cancel),
+                );
+                let left_map = match left_batch_opt {
+                    Some(Ok(m)) => m,
+                    Some(Err(VfsError::Cancelled)) => return Err(VfsError::Cancelled),
+                    Some(Err(_)) | None => HashMap::new(),
+                };
+                let right_map = match right_batch_opt {
+                    Some(Ok(m)) => m,
+                    Some(Err(VfsError::Cancelled)) => return Err(VfsError::Cancelled),
+                    Some(Err(_)) | None => HashMap::new(),
+                };
+                (left_map, right_map)
+            }
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VfsError::Cancelled);
+    }
+
     let compared_files: VfsResult<Vec<ComparedFile>> = file_paths
         .par_iter()
         .map(|rel_path| {
@@ -347,6 +390,8 @@ where
             let right_entry = right_scan.files.get(rel_path).cloned();
             let right_is_dir = right_scan.dirs.contains_key(rel_path);
             let left_is_dir = left_scan.dirs.contains_key(rel_path);
+            let left_hash_hint = left_prehashed.get(rel_path).copied();
+            let right_hash_hint = right_prehashed.get(rel_path).copied();
 
             let result = compare_single_entry(
                 rel_path,
@@ -354,6 +399,8 @@ where
                 right_entry,
                 left_is_dir,
                 right_is_dir,
+                left_hash_hint,
+                right_hash_hint,
                 left_vfs,
                 right_vfs,
                 &options.rules,
@@ -361,7 +408,7 @@ where
             )?;
 
             let done = compared_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            if done % progress_stride == 0 || done == total_items {
+            if done.is_multiple_of(progress_stride) || done == total_items {
                 progress(&ScanProgress {
                     phase: ScanPhase::Comparing,
                     scanned_entries,
@@ -426,24 +473,114 @@ pub fn hash_vfs_file_blake3(
     uri: &VfsUri,
     cancel: &Arc<AtomicBool>,
 ) -> VfsResult<[u8; 32]> {
+    hash_vfs_file_blake3_sized(provider, uri, None, cancel)
+}
+
+/// Threshold above which `compare_binary_blake3` hashes left and right files in parallel.
+const PARALLEL_LR_HASH_THRESHOLD: u64 = 256 * 1024;
+/// Stack buffer size used for small files to avoid heap allocations per file.
+const SMALL_HASH_STACK_BUF: usize = 64 * 1024;
+/// Streaming read buffer size for medium files.
+const STREAM_HASH_BUF_SIZE: usize = 256 * 1024;
+/// File size threshold above which `blake3::Hasher::update_rayon` accelerates contiguous chunks.
+const RAYON_HASH_THRESHOLD: u64 = 2 * 1024 * 1024;
+/// Contiguous chunk size fed to `blake3::Hasher::update_rayon` on large files.
+const RAYON_HASH_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+
+fn hash_vfs_file_blake3_sized(
+    provider: &dyn VfsProvider,
+    uri: &VfsUri,
+    size_hint: Option<u64>,
+    cancel: &Arc<AtomicBool>,
+) -> VfsResult<[u8; 32]> {
     let mut reader = provider.open_read(uri)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
 
+    if size_hint.is_some_and(|s| s <= SMALL_HASH_STACK_BUF as u64) {
+        let mut buf = [0u8; SMALL_HASH_STACK_BUF];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(VfsError::Cancelled);
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(VfsError::from_io(uri.to_string(), e)),
+            };
+            hasher.update(&buf[..n]);
+        }
+        return Ok(*hasher.finalize().as_bytes());
+    }
+
+    if size_hint.is_some_and(|s| s >= RAYON_HASH_THRESHOLD) {
+        let mut buf = vec![0u8; RAYON_HASH_CHUNK_SIZE];
+        loop {
+            let filled = fill_chunk_or_eof(&mut *reader, &mut buf, uri, cancel)?;
+            if filled == 0 {
+                break;
+            }
+            if filled >= STREAM_HASH_BUF_SIZE {
+                hasher.update_rayon(&buf[..filled]);
+            } else {
+                hasher.update(&buf[..filled]);
+            }
+        }
+        return Ok(*hasher.finalize().as_bytes());
+    }
+
+    let mut buf = vec![0u8; STREAM_HASH_BUF_SIZE];
+    let mut total_read = 0u64;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(VfsError::Cancelled);
         }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| VfsError::from_io(uri.to_string(), e))?;
-        if n == 0 {
-            break;
+        if total_read >= RAYON_HASH_THRESHOLD {
+            buf.resize(RAYON_HASH_CHUNK_SIZE, 0);
+            loop {
+                let filled = fill_chunk_or_eof(&mut *reader, &mut buf, uri, cancel)?;
+                if filled == 0 {
+                    return Ok(*hasher.finalize().as_bytes());
+                }
+                if filled >= STREAM_HASH_BUF_SIZE {
+                    hasher.update_rayon(&buf[..filled]);
+                } else {
+                    hasher.update(&buf[..filled]);
+                }
+            }
         }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(VfsError::from_io(uri.to_string(), e)),
+        };
+        total_read = total_read.saturating_add(n as u64);
         hasher.update(&buf[..n]);
     }
 
     Ok(*hasher.finalize().as_bytes())
+}
+
+fn fill_chunk_or_eof(
+    reader: &mut dyn Read,
+    buf: &mut [u8],
+    uri: &VfsUri,
+    cancel: &Arc<AtomicBool>,
+) -> VfsResult<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VfsError::Cancelled);
+        }
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(VfsError::from_io(uri.to_string(), e)),
+        }
+    }
+    Ok(filled)
 }
 
 struct TreeScanOutput {
@@ -459,10 +596,79 @@ fn scan_tree(
     scanned_counter: &AtomicUsize,
     cancel: &Arc<AtomicBool>,
 ) -> VfsResult<TreeScanOutput> {
-    if let VfsUri::File { path } = root_uri {
-        if path.is_dir() {
-            return scan_local_parallel(path, filter, scanned_counter, cancel);
+    if let VfsUri::File { path } = root_uri
+        && path.is_dir()
+    {
+        return scan_local_parallel(path, filter, scanned_counter, cancel);
+    }
+
+    // Fast path for indexed archive providers (`TarFs`, `ZipFs`, `SevenZFs`, `RarFs`):
+    // 1 index load, 1 `fs::metadata`, zero recursive `list_dir` mutex/clone storms.
+    if let Some(flat_res) = provider.walk_flat(root_uri) {
+        let flat_entries = flat_res?;
+        let mut files = HashMap::with_capacity(flat_entries.len());
+        let mut dirs = HashMap::with_capacity(flat_entries.len() / 8 + 1);
+        let mut filtered_count = 0usize;
+        let mut scanned_local = 0usize;
+        let mut skipped_prefix: Option<String> = None;
+
+        for (rel_path, entry) in flat_entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(VfsError::Cancelled);
+            }
+            if let Some(prefix) = &skipped_prefix {
+                if rel_path.starts_with(prefix.as_str()) {
+                    continue;
+                }
+                skipped_prefix = None;
+            }
+
+            if entry.metadata.is_dir() {
+                if !filter.should_descend_dir(&rel_path, &entry.name, entry.metadata.is_hidden) {
+                    filtered_count += 1;
+                    skipped_prefix = Some(format!("{rel_path}/"));
+                    continue;
+                }
+                scanned_local += 1;
+                dirs.insert(
+                    rel_path.clone(),
+                    FileEntryInfo {
+                        relative_path: rel_path,
+                        name: entry.name,
+                        uri: entry.uri,
+                        is_dir: true,
+                        size: 0,
+                        modified: entry.metadata.modified,
+                        blake3_hash: None,
+                    },
+                );
+            } else {
+                if !filter.matches_file(&rel_path, &entry.name, entry.metadata.is_hidden) {
+                    filtered_count += 1;
+                    continue;
+                }
+                scanned_local += 1;
+                files.insert(
+                    rel_path.clone(),
+                    FileEntryInfo {
+                        relative_path: rel_path,
+                        name: entry.name,
+                        uri: entry.uri,
+                        is_dir: false,
+                        size: entry.metadata.size,
+                        modified: entry.metadata.modified,
+                        blake3_hash: None,
+                    },
+                );
+            }
         }
+
+        scanned_counter.fetch_add(scanned_local, Ordering::Relaxed);
+        return Ok(TreeScanOutput {
+            files,
+            dirs,
+            filtered_count,
+        });
     }
 
     let root_meta = provider.stat(root_uri)?;
@@ -790,6 +996,8 @@ fn compare_single_entry(
     mut right: Option<FileEntryInfo>,
     left_is_dir: bool,
     right_is_dir: bool,
+    left_prehashed: Option<[u8; 32]>,
+    right_prehashed: Option<[u8; 32]>,
     left_vfs: &dyn VfsProvider,
     right_vfs: &dyn VfsProvider,
     rules: &ComparisonRules,
@@ -837,11 +1045,18 @@ fn compare_single_entry(
         (Some(mut l), Some(mut r)) => {
             let (status, detail) = match rules.mode {
                 ComparisonMode::TimestampSize => compare_timestamp_size(&l, &r, rules),
-                ComparisonMode::BinaryBlake3 => {
-                    compare_binary_blake3(&mut l, &mut r, left_vfs, right_vfs, rules, cancel)?
-                }
+                ComparisonMode::BinaryBlake3 => compare_binary_blake3(
+                    &mut l,
+                    &mut r,
+                    left_prehashed,
+                    right_prehashed,
+                    left_vfs,
+                    right_vfs,
+                    rules,
+                    cancel,
+                )?,
                 ComparisonMode::RulesBasedText => {
-                    compare_rules_based_text(&l, &r, left_vfs, right_vfs, rules)?
+                    compare_rules_based_text(&l, &r, left_vfs, right_vfs, rules, cancel)?
                 }
             };
             Ok(ComparedFile {
@@ -898,9 +1113,12 @@ fn compare_timestamp_size(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare_binary_blake3(
     left: &mut FileEntryInfo,
     right: &mut FileEntryInfo,
+    left_prehashed: Option<[u8; 32]>,
+    right_prehashed: Option<[u8; 32]>,
     left_vfs: &dyn VfsProvider,
     right_vfs: &dyn VfsProvider,
     rules: &ComparisonRules,
@@ -931,12 +1149,30 @@ fn compare_binary_blake3(
         });
     }
 
-    let left_hash = match hash_vfs_file_blake3(left_vfs, &left.uri, cancel) {
+    let (left_res, right_res) =
+        if left_prehashed.is_none() && right_prehashed.is_none() && left.size >= PARALLEL_LR_HASH_THRESHOLD {
+            rayon::join(
+                || hash_vfs_file_blake3_sized(left_vfs, &left.uri, Some(left.size), cancel),
+                || hash_vfs_file_blake3_sized(right_vfs, &right.uri, Some(right.size), cancel),
+            )
+        } else {
+            let l = match left_prehashed {
+                Some(h) => Ok(h),
+                None => hash_vfs_file_blake3_sized(left_vfs, &left.uri, Some(left.size), cancel),
+            };
+            let r = match right_prehashed {
+                Some(h) => Ok(h),
+                None => hash_vfs_file_blake3_sized(right_vfs, &right.uri, Some(right.size), cancel),
+            };
+            (l, r)
+        };
+
+    let left_hash = match left_res {
         Ok(h) => h,
         Err(VfsError::Cancelled) => return Err(VfsError::Cancelled),
         Err(e) => return Ok((ItemStatus::Error, format!("Left read error: {e}"))),
     };
-    let right_hash = match hash_vfs_file_blake3(right_vfs, &right.uri, cancel) {
+    let right_hash = match right_res {
         Ok(h) => h,
         Err(VfsError::Cancelled) => return Err(VfsError::Cancelled),
         Err(e) => return Ok((ItemStatus::Error, format!("Right read error: {e}"))),
@@ -972,30 +1208,100 @@ fn compare_binary_blake3(
     }
 }
 
+fn read_probe_up_to(
+    reader: &mut dyn Read,
+    limit: usize,
+    uri: &VfsUri,
+    cancel: &Arc<AtomicBool>,
+) -> VfsResult<Vec<u8>> {
+    let mut buf = Vec::with_capacity(limit.min(8192));
+    let mut chunk = [0u8; 4096];
+    while buf.len() < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VfsError::Cancelled);
+        }
+        let want = (limit - buf.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(VfsError::from_io(uri.to_string(), e)),
+        }
+    }
+    Ok(buf)
+}
+
+fn stream_compare_remaining(
+    left_reader: &mut dyn Read,
+    right_reader: &mut dyn Read,
+    left_uri: &VfsUri,
+    right_uri: &VfsUri,
+    cancel: &Arc<AtomicBool>,
+) -> VfsResult<bool> {
+    let mut lbuf = [0u8; 64 * 1024];
+    let mut rbuf = [0u8; 64 * 1024];
+    loop {
+        let ln = fill_chunk_or_eof(left_reader, &mut lbuf, left_uri, cancel)?;
+        let rn = fill_chunk_or_eof(right_reader, &mut rbuf, right_uri, cancel)?;
+        if ln != rn || lbuf[..ln] != rbuf[..rn] {
+            return Ok(false);
+        }
+        if ln == 0 {
+            return Ok(true);
+        }
+    }
+}
+
 fn compare_rules_based_text(
     left: &FileEntryInfo,
     right: &FileEntryInfo,
     left_vfs: &dyn VfsProvider,
     right_vfs: &dyn VfsProvider,
     rules: &ComparisonRules,
+    cancel: &Arc<AtomicBool>,
 ) -> VfsResult<(ItemStatus, String)> {
-    let left_bytes = match left_vfs.read_bytes(&left.uri) {
-        Ok(b) => b,
+    const BINARY_PROBE_LEN: usize = 8192;
+
+    let mut left_reader = match left_vfs.open_read(&left.uri) {
+        Ok(r) => r,
         Err(e) => return Ok((ItemStatus::Error, format!("Left read error: {e}"))),
     };
-    let right_bytes = match right_vfs.read_bytes(&right.uri) {
-        Ok(b) => b,
+    let mut right_reader = match right_vfs.open_read(&right.uri) {
+        Ok(r) => r,
         Err(e) => return Ok((ItemStatus::Error, format!("Right read error: {e}"))),
     };
 
-    if left_bytes == right_bytes {
-        return Ok((ItemStatus::Equal, "Exact match".into()));
-    }
+    let mut left_bytes = match read_probe_up_to(&mut *left_reader, BINARY_PROBE_LEN, &left.uri, cancel) {
+        Ok(b) => b,
+        Err(VfsError::Cancelled) => return Err(VfsError::Cancelled),
+        Err(e) => return Ok((ItemStatus::Error, format!("Left read error: {e}"))),
+    };
+    let mut right_bytes = match read_probe_up_to(&mut *right_reader, BINARY_PROBE_LEN, &right.uri, cancel) {
+        Ok(b) => b,
+        Err(VfsError::Cancelled) => return Err(VfsError::Cancelled),
+        Err(e) => return Ok((ItemStatus::Error, format!("Right read error: {e}"))),
+    };
 
     let time_ord = compare_timestamps(left.modified, right.modified, rules.timestamp_tolerance_secs);
 
-    // Fall back to binary comparison if either side contains NUL bytes.
+    // Probe the first 8 KiB via `open_read` BEFORE buffering large binary files into RAM!
     if looks_binary(&left_bytes) || looks_binary(&right_bytes) {
+        if left.size == right.size && left_bytes == right_bytes {
+            let equal = match stream_compare_remaining(
+                &mut *left_reader,
+                &mut *right_reader,
+                &left.uri,
+                &right.uri,
+                cancel,
+            ) {
+                Ok(eq) => eq,
+                Err(VfsError::Cancelled) => return Err(VfsError::Cancelled),
+                Err(e) => return Ok((ItemStatus::Error, format!("Read error: {e}"))),
+            };
+            if equal {
+                return Ok((ItemStatus::Equal, "Exact match".into()));
+            }
+        }
         return Ok(match time_ord {
             std::cmp::Ordering::Greater => (
                 ItemStatus::LeftNewer,
@@ -1005,8 +1311,27 @@ fn compare_rules_based_text(
                 ItemStatus::RightNewer,
                 "Binary content differs (right newer)".into(),
             ),
-            std::cmp::Ordering::Equal => (ItemStatus::BinaryDifferent, "Binary content differs".into()),
+            std::cmp::Ordering::Equal => (
+                ItemStatus::BinaryDifferent,
+                "Binary content differs".into(),
+            ),
         });
+    }
+
+    // Both sides look like text: finish reading the remaining bytes directly into the probe buffers.
+    if left_bytes.len() == BINARY_PROBE_LEN
+        && let Err(e) = left_reader.read_to_end(&mut left_bytes)
+    {
+        return Ok((ItemStatus::Error, format!("Left read error: {e}")));
+    }
+    if right_bytes.len() == BINARY_PROBE_LEN
+        && let Err(e) = right_reader.read_to_end(&mut right_bytes)
+    {
+        return Ok((ItemStatus::Error, format!("Right read error: {e}")));
+    }
+
+    if left_bytes == right_bytes {
+        return Ok((ItemStatus::Equal, "Exact match".into()));
     }
 
     let left_text = String::from_utf8_lossy(&left_bytes);
@@ -1043,59 +1368,87 @@ fn looks_binary(bytes: &[u8]) -> bool {
 pub fn normalize_text_for_rules(input: &str, rules: &ComparisonRules) -> String {
     let stripped_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
 
-    let eol_normalized = if rules.ignore_eol
+    let eol_normalized: Cow<'_, str> = if (rules.ignore_eol
         || matches!(
             rules.eol_policy,
             EolPolicy::Ignore | EolPolicy::NormalizeLf | EolPolicy::NormalizeCrlf
-        ) {
-        stripped_bom.replace("\r\n", "\n").replace('\r', "\n")
+        ))
+        && stripped_bom.as_bytes().contains(&b'\r')
+    {
+        Cow::Owned(stripped_bom.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
-        stripped_bom.to_string()
+        Cow::Borrowed(stripped_bom)
     };
 
-    let uncommented = if rules.ignore_comments {
-        strip_common_comments(&eol_normalized)
+    let uncommented: Cow<'_, str> = if rules.ignore_comments {
+        Cow::Owned(strip_common_comments(&eol_normalized))
     } else {
         eol_normalized
     };
 
-    let mut lines = Vec::new();
+    let mut out = String::with_capacity(uncommented.len());
+    let mut first = true;
     for raw_line in uncommented.split('\n') {
-        let mut line = if rules.ignore_whitespace {
-            collapse_horizontal_whitespace(raw_line)
-        } else if rules.ignore_leading_trailing_whitespace {
-            raw_line.trim().to_string()
+        let trimmed_line = if rules.ignore_whitespace || rules.ignore_leading_trailing_whitespace {
+            raw_line.trim()
         } else {
-            raw_line.to_string()
+            raw_line
         };
 
-        if rules.ignore_blank_lines && line.trim().is_empty() {
+        if rules.ignore_blank_lines && trimmed_line.trim().is_empty() {
             continue;
         }
-        if rules.ignore_case {
-            line = line.to_lowercase();
+
+        if !first {
+            out.push('\n');
         }
-        lines.push(line);
+        first = false;
+
+        if rules.ignore_whitespace {
+            push_collapsed_ws(&mut out, trimmed_line, rules.ignore_case);
+        } else if rules.ignore_case {
+            if trimmed_line.is_ascii() {
+                for &b in trimmed_line.as_bytes() {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            } else {
+                for ch in trimmed_line.chars() {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                }
+            }
+        } else {
+            out.push_str(trimmed_line);
+        }
     }
 
-    lines.join("\n")
+    out
 }
 
-fn collapse_horizontal_whitespace(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
+fn push_collapsed_ws(out: &mut String, line: &str, ignore_case: bool) {
     let mut prev_ws = false;
-    for ch in line.trim().chars() {
+    for ch in line.chars() {
         if ch == ' ' || ch == '\t' {
             if !prev_ws {
                 out.push(' ');
                 prev_ws = true;
             }
         } else {
-            out.push(ch);
+            if ignore_case {
+                if ch.is_ascii() {
+                    out.push(ch.to_ascii_lowercase());
+                } else {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
             prev_ws = false;
         }
     }
-    out
 }
 
 fn strip_common_comments(text: &str) -> String {
@@ -1351,8 +1704,7 @@ fn convert_builder_node(node: TreeBuilderNode) -> FolderDiffNode {
     children.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| crate::archive::cmp_name_case_insensitive(&a.name, &b.name))
     });
 
     FolderDiffNode {

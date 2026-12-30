@@ -27,8 +27,8 @@ unrar-rs.workspace = true
 encoding_rs.workspace = true
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "util", "deflate", "ppmd"] }
 
-# WebDAV & S3 / OSS / MinIO (pure-Rust rustls HTTP, XML parsing, AWS SigV4)
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+# WebDAV & S3 / OSS / MinIO (pure-Rust rustls HTTP with ring crypto, XML parsing, AWS SigV4)
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 roxmltree = "0.21"
 sha2 = "0.11"
 hmac = "0.13"
@@ -36,8 +36,8 @@ hex = "0.4"
 base64 = "0.22"
 percent-encoding = "2"
 
-# FTP / FTPS (pure-Rust rustls + aws-lc-rs; zero OpenSSL)
-suppaftp = { version = "13", features = ["rustls-aws-lc-rs"] }
+# FTP / FTPS (pure-Rust rustls + ring; zero OpenSSL, zero aws-lc-sys)
+suppaftp = { version = "13", features = ["rustls-ring"] }
 webpki-roots = "1"
 
 # Real-time directory watcher
@@ -64,8 +64,8 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", 
 gix = { version = "0.91", default-features = false, features = ["revision", "index", "sha1"] }
 
 # Parallel Scanner & Filters
-rayon = "1"
-blake3 = "1"
+rayon.workspace = true
+blake3.workspace = true
 ignore = "0.4"
 globset = "0.4"
 regex = "1"

@@ -670,3 +670,64 @@ fn cross_format_docx_vs_pdf_and_identical_baselines() {
     assert!(html.contains("[DOCX]"));
     assert!(html.contains("[PDF]"));
 }
+
+#[test]
+fn multipage_pdf_parallel_extraction_and_large_replace_window_dp_alignment() {
+    let mut left_pages = Vec::with_capacity(120);
+    let mut right_pages = Vec::with_capacity(125);
+    for i in 1..=120usize {
+        let base_line = format!(
+            "Section {i} forensic ledger verification summary token_{i} quarterly audit compliance record."
+        );
+        left_pages.push(vec![base_line.clone()]);
+        if i % 4 == 0 {
+            right_pages.push(vec![format!(
+                "Section {i} forensic ledger verification summary token_{i} REVISED quarterly audit compliance record."
+            )]);
+        } else {
+            right_pages.push(vec![base_line]);
+        }
+        if i % 25 == 0 {
+            right_pages.push(vec![format!("Inserted supplemental appendix after section {i}.")]);
+        }
+    }
+
+    let left_spec = PdfBuildSpec {
+        title: "Large Audit v1".into(),
+        author: "Auditor".into(),
+        subject: "Perf".into(),
+        keywords: "pdf".into(),
+        creator: "Test".into(),
+        producer: "Test".into(),
+        creation_date: "D:20260101000000Z".into(),
+        mod_date: "D:20260101000000Z".into(),
+        pages: left_pages,
+    };
+    let right_spec = PdfBuildSpec {
+        title: "Large Audit v2".into(),
+        pages: right_pages,
+        ..left_spec.clone()
+    };
+
+    let left_bytes = build_pdf_bytes(&left_spec).expect("build left 120p pdf");
+    let right_bytes = build_pdf_bytes(&right_spec).expect("build right 124p pdf");
+
+    let report =
+        compare_document_bytes("v1.pdf", &left_bytes, "v2.pdf", &right_bytes).expect("compare");
+    assert_eq!(report.left.pages.len(), 120);
+    assert_eq!(report.right.pages.len(), 124);
+    assert_eq!(report.summary.equal_blocks, 90);
+    assert_eq!(report.summary.modified_blocks, 30);
+    assert_eq!(report.summary.added_blocks, 4);
+    assert_eq!(report.summary.removed_blocks, 0);
+    // Verify page ordering preserved across parallel rayon extraction
+    assert_eq!(report.left.pages[0].number, 1);
+    assert_eq!(report.left.pages[119].number, 120);
+    assert!(
+        report
+            .block_diffs
+            .iter()
+            .filter(|b| b.status == DocBlockStatus::Modified)
+            .all(|b| b.inline_diff.is_some())
+    );
+}

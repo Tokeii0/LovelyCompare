@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::axml::{
-    RES_STRING_POOL_TYPE, RES_TABLE_TYPE, encode_string_pool_chunk, parse_string_pool,
+    RES_STRING_POOL_TYPE, RES_TABLE_TYPE, encode_string_pool_chunk, parse_string_pool_summary,
 };
 use crate::{ApkError, ApkResult};
 
@@ -85,15 +85,10 @@ pub fn parse_resources_arsc(bytes: &[u8]) -> ApkResult<ResourcesArscSummary> {
 
         match sub_type {
             RES_STRING_POOL_TYPE if string_pool_count == 0 => {
-                let pool = parse_string_pool(sub_chunk)?;
-                string_pool_count = pool.strings.len();
+                let pool = parse_string_pool_summary(sub_chunk, 64)?;
+                string_pool_count = pool.string_count;
                 string_pool_utf8 = pool.is_utf8;
-                sample_strings = pool
-                    .strings
-                    .into_iter()
-                    .filter(|s| !s.trim().is_empty())
-                    .take(64)
-                    .collect();
+                sample_strings = pool.sample_strings;
             }
             RES_TABLE_PACKAGE_TYPE => {
                 if let Some(pkg) = parse_package_chunk(sub_chunk, sub_header_size) {

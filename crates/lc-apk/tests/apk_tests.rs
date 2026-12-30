@@ -1677,3 +1677,41 @@ fn real_world_forensics_apk_and_unpacked_dex_smoke() {
         assert_eq!(rep.left.dex.dex_count, 1);
     }
 }
+
+#[test]
+fn lazy_smali_symbolic_hash_and_resources_pool_summary_parity() {
+    let (left_apk, right_apk) = build_demo_apk_pair();
+    let left_analysis = analyze_apk_bytes("l.apk", &left_apk).expect("analyze left");
+    // Eager Smali must be skipped during parse (zero heap Smali strings stored on DexMethodInfo).
+    assert!(
+        left_analysis
+            .dex
+            .classes
+            .values()
+            .flat_map(|c| c.methods.iter())
+            .all(|m| m.smali.is_none()),
+        "parse_dex_file must not eagerly materialize Smali for all methods"
+    );
+
+    // Yet diffing lazily disassembles added/removed/modified methods on demand with full Smali!
+    let report = compare_apk_bytes("l.apk", &left_apk, "r.apk", &right_apk).expect("compare");
+    assert!(!report.dex_diff.method_diffs.is_empty());
+    assert!(
+        report
+            .dex_diff
+            .method_diffs
+            .iter()
+            .any(|m| m.left_smali.is_some() || m.right_smali.is_some()),
+        "diff_dex_summaries must lazily populate Smali for changed methods"
+    );
+
+    // Verify resources.arsc string pool summary counts all strings while only decoding up to 64 samples.
+    let pool_strings: Vec<String> = (0..150).map(|i| format!("res_item_{i:03}")).collect();
+    let pool_refs: Vec<&str> = pool_strings.iter().map(String::as_str).collect();
+    let arsc_bytes = lc_apk::build_resources_arsc("com.example.perf", &pool_refs, true);
+    let parsed_arsc = parse_resources_arsc(&arsc_bytes).expect("parse resources.arsc");
+    assert_eq!(parsed_arsc.string_pool_count, 150);
+    assert_eq!(parsed_arsc.sample_strings.len(), 64);
+    assert_eq!(parsed_arsc.sample_strings[0], "res_item_000");
+    assert_eq!(parsed_arsc.sample_strings[63], "res_item_063");
+}

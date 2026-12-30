@@ -122,6 +122,7 @@ pub struct ParsedManifest {
 #[derive(Debug, Clone)]
 pub(crate) struct StringPool {
     pub strings: Vec<String>,
+    #[allow(dead_code)]
     pub is_utf8: bool,
 }
 
@@ -326,6 +327,87 @@ pub(crate) fn parse_string_pool(chunk: &[u8]) -> ApkResult<StringPool> {
     }
 
     Ok(StringPool { strings, is_utf8 })
+}
+
+/// Compact summary of a `RES_STRING_POOL_TYPE` chunk decoding at most `max_samples` non-empty
+/// strings instead of materializing 50k–200k+ entries in `resources.arsc`.
+pub(crate) struct StringPoolSummary {
+    pub(crate) string_count: usize,
+    pub(crate) is_utf8: bool,
+    pub(crate) sample_strings: Vec<String>,
+}
+
+/// Parse only the header count, encoding flag, and up to `max_samples` non-empty sample strings
+/// from an Android `RES_STRING_POOL_TYPE` (`0x0001`) chunk.
+pub(crate) fn parse_string_pool_summary(
+    chunk: &[u8],
+    max_samples: usize,
+) -> ApkResult<StringPoolSummary> {
+    if chunk.len() < 28 {
+        return Err(ApkError::InvalidManifest(format!(
+            "string pool chunk truncated: {} bytes",
+            chunk.len()
+        )));
+    }
+    let chunk_type = read_u16_le(chunk, 0)?;
+    if chunk_type != RES_STRING_POOL_TYPE {
+        return Err(ApkError::InvalidManifest(format!(
+            "expected string pool chunk 0x0001, found 0x{chunk_type:04x}"
+        )));
+    }
+    let header_size = read_u16_le(chunk, 2)? as usize;
+    let string_count = read_u32_le(chunk, 8)? as usize;
+    let flags = read_u32_le(chunk, 16)?;
+    let strings_start = read_u32_le(chunk, 20)? as usize;
+    let is_utf8 = (flags & UTF8_FLAG) != 0;
+
+    if header_size < 28 || header_size > chunk.len() {
+        return Err(ApkError::InvalidManifest(format!(
+            "invalid string pool header_size {header_size} (chunk len {})",
+            chunk.len()
+        )));
+    }
+
+    let offsets_bytes = string_count
+        .checked_mul(4)
+        .ok_or_else(|| ApkError::InvalidManifest("string pool count overflow".into()))?;
+    let offsets_end = header_size
+        .checked_add(offsets_bytes)
+        .ok_or_else(|| ApkError::InvalidManifest("string pool offset table overflow".into()))?;
+    if offsets_end > chunk.len() {
+        return Err(ApkError::InvalidManifest(format!(
+            "string pool offset table exceeds chunk size ({offsets_end} > {})",
+            chunk.len()
+        )));
+    }
+
+    let mut sample_strings = Vec::with_capacity(max_samples.min(string_count));
+    for i in 0..string_count {
+        if sample_strings.len() >= max_samples {
+            break;
+        }
+        let rel_off = read_u32_le(chunk, header_size + i * 4)? as usize;
+        let abs_off = strings_start.checked_add(rel_off).ok_or_else(|| {
+            ApkError::InvalidManifest(format!("string pool offset overflow at index {i}"))
+        })?;
+        if abs_off >= chunk.len() {
+            continue;
+        }
+        let decoded = if is_utf8 {
+            decode_pool_utf8(chunk, abs_off)?
+        } else {
+            decode_pool_utf16le(chunk, abs_off)?
+        };
+        if !decoded.trim().is_empty() {
+            sample_strings.push(decoded);
+        }
+    }
+
+    Ok(StringPoolSummary {
+        string_count,
+        is_utf8,
+        sample_strings,
+    })
 }
 
 fn decode_pool_utf8(data: &[u8], start: usize) -> ApkResult<String> {

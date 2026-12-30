@@ -68,12 +68,14 @@ pub use passages::{
 };
 pub use report::{
     export_forensic_csv, export_forensic_html, export_forensic_json, export_forensic_markdown,
+    write_forensic_json,
 };
 pub use tokenizer::{
     CANON_IDENT, CANON_NUMBER, CANON_STRING, SourceLanguage, SourceToken, TokenKind,
     TokenizerOptions, is_keyword, tokenize,
 };
 pub use winnow::{
-    Fingerprint, InvertedIndex, WinnowProfile, WinnowSimilarity, compare_sorted_hash_sets,
-    compare_winnow_profiles, compute_kgram_hashes_from_strs, rolling_kgram_hashes, winnow_tokens,
+    Fingerprint, IndexQueryScratch, InvertedIndex, WinnowProfile, WinnowSimilarity,
+    compare_sorted_hash_sets, compare_winnow_profiles, compute_kgram_hashes_from_strs,
+    rolling_kgram_hashes, winnow_tokens,
 };

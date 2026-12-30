@@ -11,8 +11,11 @@
 //!   `Textarea`, and unresolved-conflict guard before saving (`git mergetool` ready).
 
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,8 +25,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_core::{SessionProfile, VfsUri};
 use lc_diff::{
-    ConflictRegion, LineEnding, MergeOrigin, MergeRegion, MergeResult, ResolveChoice, SyntaxSpan,
-    TextEncoding, decode_bytes, detect_language, encode_text, highlight_text, merge_three_way,
+    LineEnding, MergeOrigin, MergeRegion, MergeResult, ResolveChoice, SyntaxSpan, TextEncoding,
+    decode_bytes, detect_language, encode_text, highlight_lines, merge_three_way,
 };
 use lc_vfs::{VfsProvider as _, VfsRouter};
 use uuid::Uuid;
@@ -31,7 +34,7 @@ use uuid::Uuid;
 use crate::theme::DiffThemeColors;
 use crate::ui::diff_scrollbar::{
     DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
-    render_scroll_handle_diff_bar,
+    render_diff_scrollbar, segments_from_flagged_statuses,
 };
 use crate::ui::file_picker::{pick_file_async, save_file_async};
 use crate::ui::syntax_render::{build_styled_code_line, language_display_name};
@@ -41,12 +44,39 @@ use crate::ui::{
     status_dot,
 };
 
+const MERGE_ROW_HEIGHT_PX: f32 = 30.0;
+const MERGE_AI_CONTEXT_MAX_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergePathSlot {
     Left,
     Base,
     Right,
     Output,
+}
+
+#[derive(Debug, Clone)]
+enum MergeDisplayRow {
+    CleanTag {
+        origin: MergeOrigin,
+    },
+    CleanLine {
+        origin: MergeOrigin,
+        left_ln: Option<usize>,
+        base_ln: Option<usize>,
+        right_ln: Option<usize>,
+    },
+    ConflictHeader {
+        conflict_id: usize,
+        region_ix: usize,
+    },
+    ConflictLine {
+        region_ix: usize,
+        line_offset: usize,
+        left_ln: Option<usize>,
+        base_ln: Option<usize>,
+        right_ln: Option<usize>,
+    },
 }
 
 pub struct MergeView {
@@ -62,9 +92,13 @@ pub struct MergeView {
     output_path_input: Entity<InputState>,
     output_editor: Entity<TextareaState>,
 
-    left_text: String,
-    base_text: String,
-    right_text: String,
+    left_lines: Arc<Vec<String>>,
+    base_lines: Arc<Vec<String>>,
+    right_lines: Arc<Vec<String>>,
+    display_rows: Vec<MergeDisplayRow>,
+    conflict_row_index: HashMap<usize, usize>,
+    cached_scrollbar_segments: Arc<[DiffTrackSegment]>,
+
     output_encoding: TextEncoding,
     output_eol: LineEnding,
 
@@ -76,12 +110,17 @@ pub struct MergeView {
 
     active_conflict_id: Option<usize>,
     dirty: bool,
+    output_dirty: bool,
+    is_loading: bool,
+    is_saving: bool,
+    load_generation: u64,
+    syntax_generation: u64,
     confirm_save_with_conflicts: bool,
     ai_loading_conflict: Option<usize>,
     pending_output_sync: Option<String>,
     suppress_editor_change: Rc<Cell<bool>>,
     is_sample: bool,
-    top_scroll: ScrollHandle,
+    top_scroll: UniformListScrollHandle,
     top_scrollbar_state: DiffScrollbarState,
 
     _subscriptions: Vec<Subscription>,
@@ -123,42 +162,73 @@ impl MergeView {
                 .default_value(o_uri)
         });
 
-        let (left_text, base_text, right_text, encoding, eol, is_sample, load_err) =
-            if profile.left.is_some() || profile.base.is_some() || profile.right.is_some() {
-                let (l, b, r, enc, eol, err) = Self::read_three_way_docs(&profile);
-                (l, b, r, enc, eol, false, err)
-            } else {
-                (
-                    SAMPLE_MERGE_LEFT.to_string(),
-                    SAMPLE_MERGE_BASE.to_string(),
-                    SAMPLE_MERGE_RIGHT.to_string(),
-                    TextEncoding::Utf8,
-                    LineEnding::Lf,
-                    true,
-                    None,
-                )
-            };
+        let has_real_paths =
+            profile.left.is_some() || profile.base.is_some() || profile.right.is_some();
 
-        let merge = merge_three_way(&left_text, &base_text, &right_text);
-        let initial_output = merge.render_output();
-        let first_conflict = merge.next_unresolved_conflict(None);
+        let (
+            left_lines,
+            base_lines,
+            right_lines,
+            initial_merge,
+            initial_output,
+            first_conflict,
+            display_rows,
+            conflict_row_index,
+            cached_scrollbar_segments,
+            is_sample,
+        ) = if has_real_paths {
+            (
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+                None,
+                String::new(),
+                None,
+                Vec::new(),
+                HashMap::new(),
+                Arc::from([]),
+                false,
+            )
+        } else {
+            let l_lines = Arc::new(split_lines_owned(SAMPLE_MERGE_LEFT));
+            let b_lines = Arc::new(split_lines_owned(SAMPLE_MERGE_BASE));
+            let r_lines = Arc::new(split_lines_owned(SAMPLE_MERGE_RIGHT));
+            let merge = merge_three_way(SAMPLE_MERGE_LEFT, SAMPLE_MERGE_BASE, SAMPLE_MERGE_RIGHT);
+            let out = merge.render_output();
+            let first = merge.next_unresolved_conflict(None);
+            let (rows, conf_idx) = flatten_merge_display_rows(&merge);
+            let segs = build_merge_scrollbar_segments(&rows, &merge);
+            (
+                l_lines,
+                b_lines,
+                r_lines,
+                Some(merge),
+                out,
+                first,
+                rows,
+                conf_idx,
+                segs,
+                true,
+            )
+        };
 
-        let output_editor = cx.new(|cx| TextareaState::new(window, cx).default_value(initial_output));
+        let output_editor =
+            cx.new(|cx| TextareaState::new(window, cx).default_value(initial_output));
         let suppress_editor_change = Rc::new(Cell::new(false));
 
         let suppress_clone = suppress_editor_change.clone();
         let sub_output = cx.subscribe_in(
             &output_editor,
             window,
-            move |this, state, ev: &InputEvent, _window, cx| {
+            move |this, _state, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) && !suppress_clone.get() {
-                    let val = state.read(cx).value().to_string();
-                    if let Some(m) = this.last_merge.as_mut() {
-                        m.set_custom_output(val);
-                    }
+                    let transitioned = !this.output_dirty || !this.dirty;
+                    this.output_dirty = true;
                     this.dirty = true;
-                    this.emit_status(cx);
-                    cx.notify();
+                    if transitioned {
+                        this.emit_status(cx);
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -183,46 +253,53 @@ impl MergeView {
             tab_id,
             profile,
             rt,
-            last_merge: Some(merge),
+            last_merge: initial_merge,
             last_ai_suggestion: None,
             left_path_input,
             base_path_input,
             right_path_input,
             output_path_input,
             output_editor,
-            left_text,
-            base_text,
-            right_text,
-            output_encoding: encoding,
-            output_eol: eol,
+            left_lines,
+            base_lines,
+            right_lines,
+            display_rows,
+            conflict_row_index,
+            cached_scrollbar_segments,
+            output_encoding: TextEncoding::Utf8,
+            output_eol: LineEnding::Lf,
             syntax_enabled: true,
-            language_id: "plain".into(),
+            language_id: if is_sample { "rust".into() } else { "plain".into() },
             left_syntax: Vec::new(),
             base_syntax: Vec::new(),
             right_syntax: Vec::new(),
             active_conflict_id: first_conflict,
             dirty: false,
+            output_dirty: false,
+            is_loading: false,
+            is_saving: false,
+            load_generation: 0,
+            syntax_generation: 0,
             confirm_save_with_conflicts: false,
             ai_loading_conflict: None,
             pending_output_sync: None,
             suppress_editor_change,
             is_sample,
-            top_scroll: ScrollHandle::new(),
+            top_scroll: UniformListScrollHandle::new(),
             top_scrollbar_state: DiffScrollbarState::new(),
             _subscriptions: vec![sub_output, sub_l, sub_b, sub_r],
         };
-        view.recompute_syntax();
+
+        if has_real_paths {
+            view.load_from_inputs(window, cx);
+        } else {
+            view.recompute_syntax_async(cx);
+        }
 
         cx.spawn(async move |this, cx| {
             let _ = this.update(cx, |this, cx| {
                 this.emit_status(cx);
                 this.emit_ai_context(cx);
-                if let Some(err) = load_err {
-                    cx.emit(ViewEvent::Toast {
-                        is_error: true,
-                        message: err,
-                    });
-                }
             });
         })
         .detach();
@@ -288,24 +365,37 @@ impl MergeView {
     ) {
         self.ai_loading_conflict = None;
         self.last_ai_suggestion = Some((conflict_id, code.clone()));
-        if let Some(merge) = self.last_merge.as_mut() {
-            if merge.resolve(conflict_id, ResolveChoice::Custom(code)).is_ok() {
-                let rendered = merge.render_output();
-                self.pending_output_sync = Some(rendered);
-                self.dirty = true;
-                self.confirm_save_with_conflicts = false;
-                self.active_conflict_id = merge
-                    .next_unresolved_conflict(Some(conflict_id))
-                    .or_else(|| merge.next_unresolved_conflict(None));
-            }
+        if let Some(merge) = self.last_merge.as_mut()
+            && merge.resolve(conflict_id, ResolveChoice::Custom(code)).is_ok()
+        {
+            merge.custom_output_override = None;
+            let rendered = merge.render_output();
+            self.pending_output_sync = Some(rendered);
+            self.dirty = true;
+            self.output_dirty = false;
+            self.confirm_save_with_conflicts = false;
+            self.active_conflict_id = merge
+                .next_unresolved_conflict(Some(conflict_id))
+                .or_else(|| merge.next_unresolved_conflict(None));
+            self.rebuild_scrollbar_segments();
         }
         self.emit_status(cx);
         self.emit_ai_context(cx);
         cx.notify();
     }
 
+    fn rebuild_scrollbar_segments(&mut self) {
+        self.cached_scrollbar_segments = match &self.last_merge {
+            Some(merge) => build_merge_scrollbar_segments(&self.display_rows, merge),
+            None => Arc::from([]),
+        };
+    }
+
     fn read_three_way_docs(
-        profile: &SessionProfile,
+        router: &VfsRouter,
+        left_uri: Option<&VfsUri>,
+        base_uri: Option<&VfsUri>,
+        right_uri: Option<&VfsUri>,
     ) -> (
         String,
         String,
@@ -314,7 +404,6 @@ impl MergeView {
         LineEnding,
         Option<String>,
     ) {
-        let router = VfsRouter::new();
         let mut errors = Vec::new();
         let mut detected_enc = TextEncoding::Utf8;
         let mut detected_eol = LineEnding::Lf;
@@ -339,9 +428,9 @@ impl MergeView {
             }
         };
 
-        let base = read_one("Base", profile.base.as_ref(), true);
-        let left = read_one("Left", profile.left.as_ref(), profile.base.is_none());
-        let right = read_one("Right", profile.right.as_ref(), false);
+        let base = read_one("Base", base_uri, true);
+        let left = read_one("Left", left_uri, base_uri.is_none());
+        let right = read_one("Right", right_uri, false);
         let err = if errors.is_empty() {
             None
         } else {
@@ -351,7 +440,6 @@ impl MergeView {
     }
 
     fn load_from_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let i18n = self.rt.i18n();
         let parse_opt = |raw: &str| -> Result<Option<VfsUri>, String> {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -382,51 +470,158 @@ impl MergeView {
             }
         };
 
-        self.profile.left = l_uri;
-        self.profile.base = b_uri;
-        self.profile.right = r_uri;
-        self.profile.output = o_uri;
+        self.profile.left = l_uri.clone();
+        self.profile.base = b_uri.clone();
+        self.profile.right = r_uri.clone();
+        self.profile.output = o_uri.clone();
 
-        if self.profile.left.is_none() && self.profile.base.is_none() && self.profile.right.is_none()
-        {
-            self.left_text = SAMPLE_MERGE_LEFT.into();
-            self.base_text = SAMPLE_MERGE_BASE.into();
-            self.right_text = SAMPLE_MERGE_RIGHT.into();
-            self.output_encoding = TextEncoding::Utf8;
-            self.output_eol = LineEnding::Lf;
-            self.is_sample = true;
-        } else {
-            let (l, b, r, enc, eol, err) = Self::read_three_way_docs(&self.profile);
-            self.left_text = l;
-            self.base_text = b;
-            self.right_text = r;
-            self.output_encoding = enc;
-            self.output_eol = eol;
-            self.is_sample = false;
-            if let Some(err_msg) = err {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: err_msg,
-                });
-            }
-        }
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.syntax_generation = self.syntax_generation.wrapping_add(1);
+        let load_gen = self.load_generation;
+        let is_sample = l_uri.is_none() && b_uri.is_none() && r_uri.is_none();
+        let syntax_enabled = self.syntax_enabled;
+        let router = self.rt.vfs_router.clone();
+        let path_hint = l_uri
+            .as_ref()
+            .or(b_uri.as_ref())
+            .or(r_uri.as_ref())
+            .or(o_uri.as_ref())
+            .and_then(VfsUri::file_name);
 
-        let merge = merge_three_way(&self.left_text, &self.base_text, &self.right_text);
-        let rendered = merge.render_output();
-        self.active_conflict_id = merge.next_unresolved_conflict(None);
-        self.last_merge = Some(merge);
-        self.recompute_syntax();
-        self.dirty = false;
-        self.confirm_save_with_conflicts = false;
-        self.sync_output_editor_now(rendered, window, cx);
-        self.emit_status(cx);
-        self.emit_ai_context(cx);
-
-        cx.emit(ViewEvent::LogOperation(
-            i18n.pick("已重新计算三路合并结果", "Recomputed 3-way merge")
-                .into(),
-        ));
+        self.is_loading = true;
         cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let (l_txt, b_txt, r_txt, enc, eol, err) = if is_sample {
+                (
+                    SAMPLE_MERGE_LEFT.to_string(),
+                    SAMPLE_MERGE_BASE.to_string(),
+                    SAMPLE_MERGE_RIGHT.to_string(),
+                    TextEncoding::Utf8,
+                    LineEnding::Lf,
+                    None,
+                )
+            } else {
+                Self::read_three_way_docs(&router, l_uri.as_ref(), b_uri.as_ref(), r_uri.as_ref())
+            };
+
+            let merge = merge_three_way(&l_txt, &b_txt, &r_txt);
+            let rendered = merge.render_output();
+            let first_conflict = merge.next_unresolved_conflict(None);
+            let (display_rows, conflict_row_index) = flatten_merge_display_rows(&merge);
+            let scrollbar_segments = build_merge_scrollbar_segments(&display_rows, &merge);
+
+            let left_lines = Arc::new(split_lines_owned(&l_txt));
+            let base_lines = Arc::new(split_lines_owned(&b_txt));
+            let right_lines = Arc::new(split_lines_owned(&r_txt));
+
+            let language_id = if is_sample {
+                "rust".to_string()
+            } else {
+                let first_line = left_lines
+                    .first()
+                    .or_else(|| base_lines.first())
+                    .or_else(|| right_lines.first())
+                    .map(String::as_str);
+                detect_language(path_hint.as_deref(), first_line)
+            };
+
+            let (left_syntax, base_syntax, right_syntax) =
+                if syntax_enabled && language_id != "plain" {
+                    let l_refs: Vec<&str> = left_lines.iter().map(String::as_str).collect();
+                    let b_refs: Vec<&str> = base_lines.iter().map(String::as_str).collect();
+                    let r_refs: Vec<&str> = right_lines.iter().map(String::as_str).collect();
+                    (
+                        highlight_lines(&language_id, &l_refs),
+                        highlight_lines(&language_id, &b_refs),
+                        highlight_lines(&language_id, &r_refs),
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
+
+            (
+                left_lines,
+                base_lines,
+                right_lines,
+                enc,
+                eol,
+                is_sample,
+                err,
+                merge,
+                rendered,
+                first_conflict,
+                display_rows,
+                conflict_row_index,
+                scrollbar_segments,
+                language_id,
+                left_syntax,
+                base_syntax,
+                right_syntax,
+            )
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let (
+                left_lines,
+                base_lines,
+                right_lines,
+                enc,
+                eol,
+                is_sample,
+                err,
+                merge,
+                rendered,
+                first_conflict,
+                display_rows,
+                conflict_row_index,
+                scrollbar_segments,
+                language_id,
+                left_syntax,
+                base_syntax,
+                right_syntax,
+            ) = bg.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.load_generation != load_gen {
+                    return;
+                }
+                view.is_loading = false;
+                view.left_lines = left_lines;
+                view.base_lines = base_lines;
+                view.right_lines = right_lines;
+                view.output_encoding = enc;
+                view.output_eol = eol;
+                view.is_sample = is_sample;
+                view.last_merge = Some(merge);
+                view.active_conflict_id = first_conflict;
+                view.display_rows = display_rows;
+                view.conflict_row_index = conflict_row_index;
+                view.cached_scrollbar_segments = scrollbar_segments;
+                view.language_id = language_id;
+                view.left_syntax = left_syntax;
+                view.base_syntax = base_syntax;
+                view.right_syntax = right_syntax;
+                view.dirty = false;
+                view.output_dirty = false;
+                view.confirm_save_with_conflicts = false;
+                view.sync_output_editor_now(rendered, window, cx);
+                if let Some(err_msg) = err {
+                    cx.emit(ViewEvent::Toast {
+                        is_error: true,
+                        message: err_msg,
+                    });
+                }
+                view.emit_status(cx);
+                view.emit_ai_context(cx);
+                let i18n = view.rt.i18n();
+                cx.emit(ViewEvent::LogOperation(
+                    i18n.pick("已重新计算三路合并结果", "Recomputed 3-way merge")
+                        .into(),
+                ));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn sync_output_editor_now(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,25 +644,55 @@ impl MergeView {
             .or(self.profile.output.as_ref())
             .and_then(VfsUri::file_name);
         let first_line = self
-            .left_text
-            .lines()
-            .next()
-            .or_else(|| self.base_text.lines().next())
-            .or_else(|| self.right_text.lines().next());
+            .left_lines
+            .first()
+            .or_else(|| self.base_lines.first())
+            .or_else(|| self.right_lines.first())
+            .map(String::as_str);
         detect_language(path_hint.as_deref(), first_line)
     }
 
-    fn recompute_syntax(&mut self) {
-        self.language_id = self.detect_merge_language();
-        if self.syntax_enabled && self.language_id != "plain" {
-            self.left_syntax = highlight_text(&self.language_id, &self.left_text);
-            self.base_syntax = highlight_text(&self.language_id, &self.base_text);
-            self.right_syntax = highlight_text(&self.language_id, &self.right_text);
-        } else {
+    fn recompute_syntax_async(&mut self, cx: &mut Context<Self>) {
+        self.syntax_generation = self.syntax_generation.wrapping_add(1);
+        let syn_gen = self.syntax_generation;
+        let load_gen = self.load_generation;
+        let lang = self.detect_merge_language();
+        self.language_id = lang.clone();
+
+        if !self.syntax_enabled || lang == "plain" {
             self.left_syntax.clear();
             self.base_syntax.clear();
             self.right_syntax.clear();
+            return;
         }
+
+        let left_lines = Arc::clone(&self.left_lines);
+        let base_lines = Arc::clone(&self.base_lines);
+        let right_lines = Arc::clone(&self.right_lines);
+
+        let bg = cx.background_executor().spawn(async move {
+            let l_refs: Vec<&str> = left_lines.iter().map(String::as_str).collect();
+            let b_refs: Vec<&str> = base_lines.iter().map(String::as_str).collect();
+            let r_refs: Vec<&str> = right_lines.iter().map(String::as_str).collect();
+            (
+                highlight_lines(&lang, &l_refs),
+                highlight_lines(&lang, &b_refs),
+                highlight_lines(&lang, &r_refs),
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (ls, bs, rs) = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.syntax_generation == syn_gen && view.load_generation == load_gen {
+                    view.left_syntax = ls;
+                    view.base_syntax = bs;
+                    view.right_syntax = rs;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn resolve_conflict(
@@ -487,12 +712,15 @@ impl MergeView {
             });
             return;
         }
+        merge.custom_output_override = None;
         let rendered = merge.render_output();
         self.active_conflict_id = merge
             .next_unresolved_conflict(Some(conflict_id))
             .or_else(|| merge.next_unresolved_conflict(None));
         self.dirty = true;
+        self.output_dirty = false;
         self.confirm_save_with_conflicts = false;
+        self.rebuild_scrollbar_segments();
         self.sync_output_editor_now(rendered, window, cx);
         self.emit_status(cx);
         self.emit_ai_context(cx);
@@ -513,9 +741,12 @@ impl MergeView {
             return;
         };
         if merge.unresolve(conflict_id).is_ok() {
+            merge.custom_output_override = None;
             let rendered = merge.render_output();
             self.active_conflict_id = Some(conflict_id);
             self.dirty = true;
+            self.output_dirty = false;
+            self.rebuild_scrollbar_segments();
             self.sync_output_editor_now(rendered, window, cx);
             self.emit_status(cx);
             cx.notify();
@@ -527,10 +758,13 @@ impl MergeView {
             return;
         };
         merge.resolve_all_unresolved(choice);
+        merge.custom_output_override = None;
         let rendered = merge.render_output();
         self.active_conflict_id = None;
         self.dirty = true;
+        self.output_dirty = false;
         self.confirm_save_with_conflicts = false;
+        self.rebuild_scrollbar_segments();
         self.sync_output_editor_now(rendered, window, cx);
         self.emit_status(cx);
         self.emit_ai_context(cx);
@@ -542,8 +776,10 @@ impl MergeView {
             return;
         };
         merge.custom_output_override = None;
+        self.output_dirty = false;
         let rendered = merge.render_output();
         self.sync_output_editor_now(rendered, window, cx);
+        self.emit_status(cx);
         cx.notify();
     }
 
@@ -581,23 +817,29 @@ impl MergeView {
                 .or_else(|| merge.prev_unresolved_conflict(None))
                 .or_else(|| merge.conflict_ids().last().copied())
         };
-        if next.is_some() {
-            self.active_conflict_id = next;
+        if let Some(cid) = next {
+            self.active_conflict_id = Some(cid);
+            if let Some(&row_ix) = self.conflict_row_index.get(&cid) {
+                self.top_scroll.scroll_to_item(row_ix, ScrollStrategy::Center);
+            }
             self.emit_ai_context(cx);
             cx.notify();
         }
     }
 
     fn attempt_save_output(&mut self, force_with_conflicts: bool, cx: &mut Context<Self>) {
-        let i18n = self.rt.i18n();
+        if self.is_saving {
+            return;
+        }
         let unresolved = self
             .last_merge
             .as_ref()
             .map_or(0, MergeResult::unresolved_conflict_count);
-        let has_override = self
-            .last_merge
-            .as_ref()
-            .is_some_and(|m| m.custom_output_override.is_some());
+        let has_override = self.output_dirty
+            || self
+                .last_merge
+                .as_ref()
+                .is_some_and(|m| m.custom_output_override.is_some());
 
         if unresolved > 0 && !has_override && !force_with_conflicts {
             self.confirm_save_with_conflicts = true;
@@ -626,36 +868,52 @@ impl MergeView {
         };
 
         let text = self.output_editor.read(cx).value().to_string();
-        let router = VfsRouter::new();
-        match encode_text(&text, self.output_encoding).and_then(|bytes| {
+        let encoding = self.output_encoding;
+        let router = self.rt.vfs_router.clone();
+        self.is_saving = true;
+        cx.notify();
+
+        let target_clone = target_uri.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let bytes = encode_text(&text, encoding).map_err(|e| e.to_string())?;
             router
-                .write_bytes(&target_uri, &bytes)
-                .map_err(|e| lc_diff::DiffError::Io(std::io::Error::other(e.to_string())))
-        }) {
-            Ok(()) => {
-                self.dirty = false;
-                self.confirm_save_with_conflicts = false;
-                self.profile.output = Some(target_uri.clone());
-                self.emit_status(cx);
-                let msg = format!(
-                    "{}: {}",
-                    i18n.pick("已保存合并输出", "Saved merged output"),
-                    target_uri.display_short()
-                );
-                cx.emit(ViewEvent::LogOperation(msg.clone()));
-                cx.emit(ViewEvent::Toast {
-                    is_error: false,
-                    message: msg,
-                });
+                .write_bytes(&target_clone, &bytes)
+                .map_err(|e| e.to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_saving = false;
+                let i18n = view.rt.i18n();
+                match res {
+                    Ok(()) => {
+                        view.dirty = false;
+                        view.confirm_save_with_conflicts = false;
+                        view.profile.output = Some(target_uri.clone());
+                        view.emit_status(cx);
+                        let msg = format!(
+                            "{}: {}",
+                            i18n.pick("已保存合并输出", "Saved merged output"),
+                            target_uri.display_short()
+                        );
+                        cx.emit(ViewEvent::LogOperation(msg.clone()));
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: msg,
+                        });
+                    }
+                    Err(err) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: format!("Save failed: {err}"),
+                        });
+                    }
+                }
                 cx.notify();
-            }
-            Err(err) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: format!("Save failed: {err}"),
-                });
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     fn emit_status(&self, cx: &mut Context<Self>) {
@@ -710,7 +968,7 @@ impl MergeView {
             .or(self.profile.left.as_ref())
             .and_then(VfsUri::file_name)
             .unwrap_or_else(|| "scheduler.rs".into());
-        let diff_text = merge.render_output();
+        let diff_text = build_bounded_merge_ai_excerpt(merge, self.active_conflict_id);
         cx.emit(ViewEvent::UpdateAiContext { label, diff_text });
     }
 
@@ -886,10 +1144,11 @@ impl MergeView {
             .map(MergeResult::stats)
             .unwrap_or_default();
         let unresolved = stats.unresolved_conflicts;
-        let has_override = self
-            .last_merge
-            .as_ref()
-            .is_some_and(|m| m.custom_output_override.is_some());
+        let has_override = self.output_dirty
+            || self
+                .last_merge
+                .as_ref()
+                .is_some_and(|m| m.custom_output_override.is_some());
 
         h_flex()
             .h(px(40.))
@@ -1011,7 +1270,7 @@ impl MergeView {
                             .tooltip(i18n.t("text.syntax_highlight"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.syntax_enabled = !this.syntax_enabled;
-                                this.recompute_syntax();
+                                this.recompute_syntax_async(cx);
                                 cx.notify();
                             })),
                     ),
@@ -1055,8 +1314,13 @@ impl MergeView {
                         Button::new("mv-save-output")
                             .primary()
                             .lc_action()
+                            .disabled(self.is_saving || self.is_loading)
                             .icon(IconName::Save)
-                            .label(i18n.pick("保存合并结果", "Save Output"))
+                            .label(if self.is_saving {
+                                i18n.pick("保存中...", "Saving...")
+                            } else {
+                                i18n.pick("保存合并结果", "Save Output")
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.attempt_save_output(false, cx);
                             })),
@@ -1201,83 +1465,11 @@ impl MergeView {
 
     fn render_top_three_panes(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
-        let regions = self
-            .last_merge
-            .as_ref()
-            .map(|m| m.regions.clone())
-            .unwrap_or_default();
-
-        // Build proportional diff-overview segments across clean auto-merged & conflict regions
-        let region_weights: Vec<usize> = regions
-            .iter()
-            .map(|r| match r {
-                MergeRegion::Clean {
-                    lines,
-                    base_range,
-                    left_range,
-                    right_range,
-                    ..
-                } => left_range
-                    .len()
-                    .max(base_range.len())
-                    .max(right_range.len())
-                    .max(lines.len())
-                    .max(1),
-                MergeRegion::Conflict(conf) => conf
-                    .left_lines
-                    .len()
-                    .max(conf.base_lines.len())
-                    .max(conf.right_lines.len())
-                    .max(1)
-                    + 2, // account for conflict header bar height
-            })
-            .collect();
-        let total_weight: usize = region_weights.iter().sum();
-        let mut segments = Vec::new();
-        let mut cursor_ratio = None;
-        if total_weight > 0 {
-            let total_f = total_weight as f32;
-            let mut acc = 0usize;
-            for (region, &w) in regions.iter().zip(region_weights.iter()) {
-                let start = acc as f32 / total_f;
-                let end = (acc + w) as f32 / total_f;
-                match region {
-                    MergeRegion::Clean { origin, .. } => match origin {
-                        MergeOrigin::Base => {}
-                        MergeOrigin::Left => segments.push(DiffTrackSegment::new(
-                            start,
-                            end,
-                            DiffTrackKind::Modified,
-                            false,
-                        )),
-                        MergeOrigin::Right | MergeOrigin::BothIdentical => segments.push(
-                            DiffTrackSegment::new(start, end, DiffTrackKind::Added, false),
-                        ),
-                    },
-                    MergeRegion::Conflict(conf) => {
-                        if self.active_conflict_id == Some(conf.id) {
-                            cursor_ratio = Some((start + end) * 0.5);
-                        }
-                        if conf.is_resolved() {
-                            segments.push(DiffTrackSegment::new(
-                                start,
-                                end,
-                                DiffTrackKind::Added,
-                                true,
-                            ));
-                        } else {
-                            segments.push(DiffTrackSegment::new(
-                                start,
-                                end,
-                                DiffTrackKind::Conflict,
-                                false,
-                            ));
-                        }
-                    }
-                }
-                acc += w;
-            }
-        }
+        let total_rows = self.display_rows.len();
+        let cursor_ratio = self.active_conflict_id.and_then(|cid| {
+            let row_ix = *self.conflict_row_index.get(&cid)?;
+            (total_rows > 0).then(|| (row_ix as f32 / total_rows as f32).clamp(0.0, 1.0))
+        });
 
         h_flex()
             .flex_1()
@@ -1286,201 +1478,179 @@ impl MergeView {
             .overflow_hidden()
             .bg(c.surface_editor)
             .child(
-                v_flex()
-                    .id("merge-top-3pane-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_y_scroll()
+                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                    uniform_list(
+                        "merge-top-3pane-list",
+                        total_rows,
+                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                            this.render_display_rows_range(range, cx)
+                        }),
+                    )
                     .track_scroll(&self.top_scroll)
-                    .bg(c.surface_editor)
-                    .children(regions.into_iter().enumerate().map(|(reg_ix, region)| {
-                        match region {
-                            MergeRegion::Clean {
-                                origin,
-                                lines,
-                                base_range,
-                                left_range,
-                                right_range,
-                            } => self
-                                .render_clean_region(
-                                    reg_ix,
-                                    origin,
-                                    &lines,
-                                    base_range,
-                                    left_range,
-                                    right_range,
-                                )
-                                .into_any_element(),
-                            MergeRegion::Conflict(conflict) => self
-                                .render_conflict_region(conflict, cx)
-                                .into_any_element(),
-                        }
-                    })),
+                    .size_full(),
+                ),
             )
-            .child(render_scroll_handle_diff_bar(
+            .child(render_diff_scrollbar(
                 "merge-top-scrollbar",
                 &self.top_scroll,
                 &self.top_scrollbar_state,
-                segments,
+                total_rows,
+                MERGE_ROW_HEIGHT_PX,
+                Arc::clone(&self.cached_scrollbar_segments),
                 cursor_ratio,
                 &c,
                 cx,
             ))
     }
 
-    fn render_clean_region(
+    fn render_display_rows_range(
         &self,
-        reg_ix: usize,
-        origin: MergeOrigin,
-        lines: &[String],
-        base_range: std::ops::Range<usize>,
-        left_range: std::ops::Range<usize>,
-        right_range: std::ops::Range<usize>,
-    ) -> impl IntoElement {
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::with_capacity(range.len());
+        for idx in range {
+            if let Some(row) = self.display_rows.get(idx) {
+                out.push(self.render_display_row(idx, row, cx));
+            }
+        }
+        out
+    }
+
+    fn render_display_row(
+        &self,
+        row_ix: usize,
+        row: &MergeDisplayRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
 
-        let (left_bg, base_bg, right_bg, origin_tag) = match origin {
-            MergeOrigin::Base => (c.surface_editor, c.surface_panel, c.surface_editor, None),
-            MergeOrigin::Left => (
-                c.mod_bg,
-                c.surface_panel,
-                c.surface_editor,
-                Some((i18n.pick("自动合并 · 仅左侧修改", "Auto · Left Only"), c.mod_gutter)),
-            ),
-            MergeOrigin::Right => (
-                c.surface_editor,
-                c.surface_panel,
-                c.add_bg,
-                Some((i18n.pick("自动合并 · 仅右侧修改", "Auto · Right Only"), c.add_gutter)),
-            ),
-            MergeOrigin::BothIdentical => (
-                c.add_bg,
-                c.surface_panel,
-                c.add_bg,
-                Some((i18n.pick("自动合并 · 两侧一致", "Auto · Both Same"), c.success)),
-            ),
-        };
-
-        let left_src: Vec<&str> = self.left_text.lines().collect();
-        let base_src: Vec<&str> = self.base_text.lines().collect();
-        let right_src: Vec<&str> = self.right_text.lines().collect();
-        let row_count = left_range
-            .len()
-            .max(base_range.len())
-            .max(right_range.len())
-            .max(lines.len());
-
-        v_flex()
-            .id(("merge-clean", reg_ix))
-            .w_full()
-            .when_some(origin_tag, |el, (label, color)| {
-                el.child(
-                    h_flex()
-                        .h(px(20.))
-                        .w_full()
-                        .px(px(10.))
-                        .gap(px(6.))
-                        .items_center()
-                        .bg(c.surface_panel)
-                        .border_y_1()
-                        .border_color(c.border_subtle)
-                        .child(status_dot(color))
-                        .child(div().text_xs().text_color(c.text_muted).child(label)),
-                )
-            })
-            .children((0..row_count).map(|i| {
-                let l_ln = (i < left_range.len()).then(|| left_range.start + i);
-                let b_ln = (i < base_range.len()).then(|| base_range.start + i);
-                let r_ln = (i < right_range.len()).then(|| right_range.start + i);
-
-                let l_txt = l_ln
-                    .and_then(|idx| left_src.get(idx).copied())
+        match row {
+            MergeDisplayRow::CleanTag { origin } => {
+                let (label, color) = match origin {
+                    MergeOrigin::Base => ("Base", c.text_muted),
+                    MergeOrigin::Left => (
+                        i18n.pick("自动合并 · 仅左侧修改", "Auto · Left Only"),
+                        c.mod_gutter,
+                    ),
+                    MergeOrigin::Right => (
+                        i18n.pick("自动合并 · 仅右侧修改", "Auto · Right Only"),
+                        c.add_gutter,
+                    ),
+                    MergeOrigin::BothIdentical => (
+                        i18n.pick("自动合并 · 两侧一致", "Auto · Both Same"),
+                        c.success,
+                    ),
+                };
+                h_flex()
+                    .id(("merge-clean-tag", row_ix))
+                    .h(px(MERGE_ROW_HEIGHT_PX))
+                    .w_full()
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .items_center()
+                    .bg(c.surface_panel)
+                    .border_y_1()
+                    .border_color(c.border_subtle)
+                    .child(status_dot(color))
+                    .child(div().text_xs().text_color(c.text_muted).child(label))
+                    .into_any_element()
+            }
+            MergeDisplayRow::CleanLine {
+                origin,
+                left_ln,
+                base_ln,
+                right_ln,
+            } => {
+                let (left_bg, base_bg, right_bg) = match origin {
+                    MergeOrigin::Base => (c.surface_editor, c.surface_panel, c.surface_editor),
+                    MergeOrigin::Left => (c.mod_bg, c.surface_panel, c.surface_editor),
+                    MergeOrigin::Right => (c.surface_editor, c.surface_panel, c.add_bg),
+                    MergeOrigin::BothIdentical => (c.add_bg, c.surface_panel, c.add_bg),
+                };
+                let l_txt = left_ln
+                    .and_then(|idx| self.left_lines.get(idx))
+                    .map(String::as_str)
                     .unwrap_or("");
-                let b_txt = b_ln
-                    .and_then(|idx| base_src.get(idx).copied())
+                let b_txt = base_ln
+                    .and_then(|idx| self.base_lines.get(idx))
+                    .map(String::as_str)
                     .unwrap_or("");
-                let r_txt = r_ln
-                    .and_then(|idx| right_src.get(idx).copied())
+                let r_txt = right_ln
+                    .and_then(|idx| self.right_lines.get(idx))
+                    .map(String::as_str)
                     .unwrap_or("");
 
-                let l_spans = l_ln
+                let l_spans = left_ln
                     .and_then(|idx| self.left_syntax.get(idx))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let b_spans = b_ln
+                let b_spans = base_ln
                     .and_then(|idx| self.base_syntax.get(idx))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let r_spans = r_ln
+                let r_spans = right_ln
                     .and_then(|idx| self.right_syntax.get(idx))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
 
                 h_flex()
-                    .h(px(21.))
+                    .h(px(MERGE_ROW_HEIGHT_PX))
                     .w_full()
                     .items_center()
-                    .child(merge_code_col(l_ln, l_txt, l_spans, left_bg, &c))
+                    .child(merge_code_col(*left_ln, l_txt, l_spans, left_bg, &c))
                     .child(hairline_v(&c))
-                    .child(merge_code_col(b_ln, b_txt, b_spans, base_bg, &c))
+                    .child(merge_code_col(*base_ln, b_txt, b_spans, base_bg, &c))
                     .child(hairline_v(&c))
-                    .child(merge_code_col(r_ln, r_txt, r_spans, right_bg, &c))
-            }))
-    }
+                    .child(merge_code_col(*right_ln, r_txt, r_spans, right_bg, &c))
+                    .into_any_element()
+            }
+            MergeDisplayRow::ConflictHeader {
+                conflict_id,
+                region_ix,
+            } => {
+                let cid = *conflict_id;
+                let conflict = self
+                    .last_merge
+                    .as_ref()
+                    .and_then(|m| m.regions.get(*region_ix))
+                    .and_then(|r| match r {
+                        MergeRegion::Conflict(conf) => Some(conf),
+                        _ => None,
+                    });
+                let is_active = self.active_conflict_id == Some(cid);
+                let is_resolved = conflict.is_some_and(|conf| conf.is_resolved());
+                let ai_busy = self.ai_loading_conflict == Some(cid);
+                let current_res = conflict.and_then(|conf| conf.resolution.clone());
 
-    fn render_conflict_region(
-        &self,
-        conflict: ConflictRegion,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let c = self.rt.colors;
-        let i18n = self.rt.i18n();
-        let cid = conflict.id;
-        let is_active = self.active_conflict_id == Some(cid);
-        let is_resolved = conflict.is_resolved();
-        let ai_busy = self.ai_loading_conflict == Some(cid);
-        let current_res = conflict.resolution.clone();
+                let header_bg = if is_resolved {
+                    c.surface_elevated
+                } else {
+                    c.conflict_bg
+                };
+                let border_col = if is_active {
+                    c.accent
+                } else if is_resolved {
+                    c.add_gutter
+                } else {
+                    c.conflict_border
+                };
 
-        let row_count = conflict
-            .left_lines
-            .len()
-            .max(conflict.base_lines.len())
-            .max(conflict.right_lines.len())
-            .max(1);
+                let is_choice = |check: &ResolveChoice| current_res.as_ref() == Some(check);
+                let is_custom = matches!(current_res, Some(ResolveChoice::Custom(_)));
 
-        let header_bg = if is_resolved {
-            c.surface_elevated
-        } else {
-            c.conflict_bg
-        };
-        let border_col = if is_active {
-            c.accent
-        } else if is_resolved {
-            c.add_gutter
-        } else {
-            c.conflict_border
-        };
-
-        let is_choice = |check: &ResolveChoice| current_res.as_ref() == Some(check);
-        let is_custom = matches!(current_res, Some(ResolveChoice::Custom(_)));
-
-        v_flex()
-            .id(("merge-conflict", cid))
-            .w_full()
-            .border_y_1()
-            .border_color(border_col)
-            // Conflict action header bar
-            .child(
                 h_flex()
-                    .h(px(36.))
+                    .id(("merge-conflict-hdr", cid))
+                    .h(px(MERGE_ROW_HEIGHT_PX))
                     .w_full()
                     .px(px(10.))
                     .gap(px(6.))
                     .items_center()
                     .justify_between()
                     .bg(header_bg)
+                    .border_y_1()
+                    .border_color(border_col)
                     .child(
                         h_flex()
                             .gap(px(6.))
@@ -1529,7 +1699,6 @@ impl MergeView {
                                     )),
                             ),
                     )
-                    // One-click resolution buttons
                     .child(
                         h_flex()
                             .gap(px(4.))
@@ -1661,40 +1830,59 @@ impl MergeView {
                                         })),
                                 )
                             }),
-                    ),
-            )
-            // 3 synchronized conflict body columns
-            .children((0..row_count).map(|i| {
-                let l_ln = (i < conflict.left_lines.len()).then(|| conflict.left_range.start + i);
-                let b_ln = (i < conflict.base_lines.len()).then(|| conflict.base_range.start + i);
-                let r_ln = (i < conflict.right_lines.len()).then(|| conflict.right_range.start + i);
+                    )
+                    .into_any_element()
+            }
+            MergeDisplayRow::ConflictLine {
+                region_ix,
+                line_offset,
+                left_ln,
+                base_ln,
+                right_ln,
+            } => {
+                let conflict = self
+                    .last_merge
+                    .as_ref()
+                    .and_then(|m| m.regions.get(*region_ix))
+                    .and_then(|r| match r {
+                        MergeRegion::Conflict(conf) => Some(conf),
+                        _ => None,
+                    });
+                let l_txt = conflict
+                    .and_then(|conf| conf.left_lines.get(*line_offset))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let b_txt = conflict
+                    .and_then(|conf| conf.base_lines.get(*line_offset))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let r_txt = conflict
+                    .and_then(|conf| conf.right_lines.get(*line_offset))
+                    .map(String::as_str)
+                    .unwrap_or("");
 
-                let l_txt = conflict.left_lines.get(i).map(String::as_str).unwrap_or("");
-                let b_txt = conflict.base_lines.get(i).map(String::as_str).unwrap_or("");
-                let r_txt = conflict.right_lines.get(i).map(String::as_str).unwrap_or("");
-
-                let l_spans = l_ln
+                let l_spans = left_ln
                     .and_then(|idx| self.left_syntax.get(idx))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let b_spans = b_ln
+                let b_spans = base_ln
                     .and_then(|idx| self.base_syntax.get(idx))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let r_spans = r_ln
+                let r_spans = right_ln
                     .and_then(|idx| self.right_syntax.get(idx))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
 
                 h_flex()
-                    .h(px(22.))
+                    .h(px(MERGE_ROW_HEIGHT_PX))
                     .w_full()
                     .items_center()
                     .child(merge_code_col(
-                        l_ln,
+                        *left_ln,
                         l_txt,
                         l_spans,
-                        if l_ln.is_some() {
+                        if left_ln.is_some() {
                             c.del_bg
                         } else {
                             c.empty_hatch
@@ -1703,10 +1891,10 @@ impl MergeView {
                     ))
                     .child(hairline_v(&c))
                     .child(merge_code_col(
-                        b_ln,
+                        *base_ln,
                         b_txt,
                         b_spans,
-                        if b_ln.is_some() {
+                        if base_ln.is_some() {
                             c.conflict_bg.opacity(0.6)
                         } else {
                             c.empty_hatch
@@ -1715,26 +1903,29 @@ impl MergeView {
                     ))
                     .child(hairline_v(&c))
                     .child(merge_code_col(
-                        r_ln,
+                        *right_ln,
                         r_txt,
                         r_spans,
-                        if r_ln.is_some() {
+                        if right_ln.is_some() {
                             c.add_bg
                         } else {
                             c.empty_hatch
                         },
                         &c,
                     ))
-            }))
+                    .into_any_element()
+            }
+        }
     }
 
     fn render_bottom_output_pane(&self) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
-        let has_override = self
-            .last_merge
-            .as_ref()
-            .is_some_and(|m| m.custom_output_override.is_some());
+        let has_override = self.output_dirty
+            || self
+                .last_merge
+                .as_ref()
+                .is_some_and(|m| m.custom_output_override.is_some());
 
         v_flex()
             .h(px(230.))
@@ -1843,6 +2034,167 @@ impl Render for MergeView {
             .child(hairline_h(&c))
             .child(self.render_bottom_output_pane())
     }
+}
+
+fn split_lines_owned(text: &str) -> Vec<String> {
+    text.lines().map(str::to_string).collect()
+}
+
+fn flatten_merge_display_rows(
+    merge: &MergeResult,
+) -> (Vec<MergeDisplayRow>, HashMap<usize, usize>) {
+    let mut rows = Vec::new();
+    let mut conflict_row_index = HashMap::new();
+
+    for (reg_ix, region) in merge.regions.iter().enumerate() {
+        match region {
+            MergeRegion::Clean {
+                origin,
+                lines,
+                base_range,
+                left_range,
+                right_range,
+            } => {
+                if *origin != MergeOrigin::Base {
+                    rows.push(MergeDisplayRow::CleanTag { origin: *origin });
+                }
+                let row_count = left_range
+                    .len()
+                    .max(base_range.len())
+                    .max(right_range.len())
+                    .max(lines.len());
+                for i in 0..row_count {
+                    rows.push(MergeDisplayRow::CleanLine {
+                        origin: *origin,
+                        left_ln: (i < left_range.len()).then(|| left_range.start + i),
+                        base_ln: (i < base_range.len()).then(|| base_range.start + i),
+                        right_ln: (i < right_range.len()).then(|| right_range.start + i),
+                    });
+                }
+            }
+            MergeRegion::Conflict(conflict) => {
+                conflict_row_index.insert(conflict.id, rows.len());
+                rows.push(MergeDisplayRow::ConflictHeader {
+                    conflict_id: conflict.id,
+                    region_ix: reg_ix,
+                });
+                let row_count = conflict
+                    .left_lines
+                    .len()
+                    .max(conflict.base_lines.len())
+                    .max(conflict.right_lines.len())
+                    .max(1);
+                for i in 0..row_count {
+                    rows.push(MergeDisplayRow::ConflictLine {
+                        region_ix: reg_ix,
+                        line_offset: i,
+                        left_ln: (i < conflict.left_lines.len())
+                            .then(|| conflict.left_range.start + i),
+                        base_ln: (i < conflict.base_lines.len())
+                            .then(|| conflict.base_range.start + i),
+                        right_ln: (i < conflict.right_lines.len())
+                            .then(|| conflict.right_range.start + i),
+                    });
+                }
+            }
+        }
+    }
+
+    (rows, conflict_row_index)
+}
+
+fn build_merge_scrollbar_segments(
+    rows: &[MergeDisplayRow],
+    merge: &MergeResult,
+) -> Arc<[DiffTrackSegment]> {
+    let segs = segments_from_flagged_statuses(
+        rows.len(),
+        rows.iter().map(|row| match row {
+            MergeDisplayRow::CleanTag { origin } | MergeDisplayRow::CleanLine { origin, .. } => {
+                match origin {
+                    MergeOrigin::Base => None,
+                    MergeOrigin::Left => Some((DiffTrackKind::Modified, false)),
+                    MergeOrigin::Right | MergeOrigin::BothIdentical => {
+                        Some((DiffTrackKind::Added, false))
+                    }
+                }
+            }
+            MergeDisplayRow::ConflictHeader { region_ix, .. }
+            | MergeDisplayRow::ConflictLine { region_ix, .. } => {
+                let resolved = matches!(
+                    merge.regions.get(*region_ix),
+                    Some(MergeRegion::Conflict(conf)) if conf.is_resolved()
+                );
+                if resolved {
+                    Some((DiffTrackKind::Added, true))
+                } else {
+                    Some((DiffTrackKind::Conflict, false))
+                }
+            }
+        }),
+    );
+    Arc::from(segs)
+}
+
+fn build_bounded_merge_ai_excerpt(
+    merge: &MergeResult,
+    active_conflict_id: Option<usize>,
+) -> String {
+    let mut out = String::new();
+    let stats = merge.stats();
+    out.push_str(&format!(
+        "3-way merge: {} conflicts ({} unresolved), auto L:{} R:{} =:{}\n",
+        stats.total_conflicts,
+        stats.unresolved_conflicts,
+        stats.auto_merged_from_left,
+        stats.auto_merged_from_right,
+        stats.auto_merged_both_identical
+    ));
+
+    let push_conflict = |out: &mut String, conf: &lc_diff::ConflictRegion| {
+        if out.len() >= MERGE_AI_CONTEXT_MAX_BYTES {
+            return;
+        }
+        out.push_str(&format!("\n--- Conflict #{} ---\n", conf.id + 1));
+        out.push_str("<<<<<<< LEFT\n");
+        for l in conf.left_lines.iter().take(40) {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str("||||||| BASE\n");
+        for l in conf.base_lines.iter().take(40) {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str("======= RIGHT\n");
+        for l in conf.right_lines.iter().take(40) {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str(">>>>>>>\n");
+    };
+
+    if let Some(cid) = active_conflict_id
+        && let Some(conf) = merge.conflict(cid)
+    {
+        push_conflict(&mut out, conf);
+    }
+    for region in &merge.regions {
+        if let MergeRegion::Conflict(conf) = region
+            && Some(conf.id) != active_conflict_id
+        {
+            push_conflict(&mut out, conf);
+        }
+    }
+    if out.len() > MERGE_AI_CONTEXT_MAX_BYTES {
+        let mut end = MERGE_AI_CONTEXT_MAX_BYTES;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("\n... [truncated]");
+    }
+    out
 }
 
 fn merge_code_col(
@@ -1991,7 +2343,10 @@ pub fn shutdown_grace_period() -> Duration {
 mod tests {
     use lc_diff::{ResolveChoice, merge_three_way};
 
-    use super::{SAMPLE_MERGE_BASE, SAMPLE_MERGE_LEFT, SAMPLE_MERGE_RIGHT};
+    use super::{
+        SAMPLE_MERGE_BASE, SAMPLE_MERGE_LEFT, SAMPLE_MERGE_RIGHT, build_merge_scrollbar_segments,
+        flatten_merge_display_rows,
+    };
 
     #[test]
     fn sample_scheduler_three_way_merge_exercises_auto_merge_and_conflicts() {
@@ -2003,9 +2358,17 @@ mod tests {
         assert!(stats.auto_merged_from_right >= 1);
         assert!(stats.auto_merged_both_identical >= 1);
 
+        let (rows, conf_idx) = flatten_merge_display_rows(&merge);
+        assert_eq!(conf_idx.len(), 2);
+        assert!(rows.len() > 20);
+        let segs_before = build_merge_scrollbar_segments(&rows, &merge);
+        assert!(!segs_before.is_empty());
+
         merge.resolve(0, ResolveChoice::TakeBothLeftFirst).unwrap();
         merge.resolve(1, ResolveChoice::TakeLeft).unwrap();
         assert!(merge.is_fully_resolved());
+        let segs_after = build_merge_scrollbar_segments(&rows, &merge);
+        assert!(!segs_after.is_empty());
         let out = merge.render_clean_output().unwrap();
         assert!(out.contains("Duration::from_secs(10)"));
         assert!(out.contains("enable_metrics"));

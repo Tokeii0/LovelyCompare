@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::net::ToSocketAddrs;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -337,8 +337,7 @@ impl VfsProvider for FtpFs {
             b.metadata
                 .is_dir()
                 .cmp(&a.metadata.is_dir())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| crate::archive::cmp_name_case_insensitive(&a.name, &b.name))
         });
         Ok(entries)
     }
@@ -506,10 +505,21 @@ fn parse_ftp_list_line(line: &str) -> Option<ParsedFtpEntry> {
     Some(ParsedFtpEntry { name, metadata })
 }
 
+/// Shared process-wide `rustls` `ring` crypto provider reused across FTP/FTPS, WebDAV, and S3
+/// so the crate compiles with a single TLS crypto backend (no duplicate `aws-lc-sys`).
+pub(crate) fn shared_ring_crypto_provider() -> Arc<suppaftp::rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<suppaftp::rustls::crypto::CryptoProvider>> = OnceLock::new();
+    #[allow(deprecated)]
+    let provider = PROVIDER.get_or_init(|| {
+        Arc::new(suppaftp::rustls::crypto::ring::default_provider())
+    });
+    Arc::clone(provider)
+}
+
 fn build_rustls_connector() -> VfsResult<RustlsConnector> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(suppaftp::rustls::crypto::aws_lc_rs::default_provider());
+    let provider = shared_ring_crypto_provider();
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| VfsError::Ftp(format!("rustls protocol config error: {e}")))?

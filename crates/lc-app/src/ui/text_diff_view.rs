@@ -16,6 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -30,8 +32,8 @@ use lc_core::{
 };
 use lc_diff::{
     AlignedRow, AstDiffOptions, AstDiffResult, DiffHunk, DiffImportance, DiffOptions, DiffResult,
-    DiffSide, EditableTextDoc, InlineSpan, InlineTag, LineEnding, ManualAlignment, RuleEngine,
-    SemanticDeltaKind, SymbolKind, SyntaxSpan, TextEncoding, ast_diff_for_path,
+    DiffSide, EditableTextDoc, InlineSpan, InlineTag, LineDetailStrip, LineEnding, ManualAlignment,
+    RuleEngine, SemanticDeltaKind, SymbolKind, SyntaxSpan, TextEncoding, ast_diff_for_path,
     build_line_detail_strip, copy_hunk_left_to_right, copy_hunk_right_to_left, delete_hunk,
     detect_language, diff_text, highlight_lines,
 };
@@ -42,7 +44,7 @@ use crate::state::{AstOutlineItem, FocusedLineDetail};
 use crate::theme::DiffThemeColors;
 use crate::ui::diff_scrollbar::{
     DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
-    render_diff_scrollbar_with_click,
+    render_diff_scrollbar_with_click, segments_from_flagged_statuses,
 };
 use crate::ui::file_picker::pick_file_async;
 use crate::ui::syntax_render::{
@@ -57,6 +59,13 @@ const CENTER_GUTTER_WIDTH_PX: f32 = 48.0;
 const FOLD_MIN_UNCHANGED_RUN: usize = 8;
 /// Preserve ±3 context lines around every diff hunk when folding unchanged runs.
 const FOLD_CONTEXT_LINES: usize = 3;
+/// Debounce delay for interactive Find input keystrokes.
+const SEARCH_DEBOUNCE_MS: u64 = 150;
+/// Hard bounds for compact AI diff context excerpts (avoid serializing 100k-line patches).
+const AI_EXCERPT_MAX_LINES: usize = 200;
+const AI_EXCERPT_MAX_BYTES: usize = 16 * 1024;
+/// Maximum bucketed overlay ticks per category (Warning / Bookmark) in minimap cache.
+const MINIMAP_MAX_BUCKETS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffRowFilter {
@@ -101,6 +110,29 @@ struct RibbonSegment {
     right_empty: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CachedLineDetail {
+    left_ln: String,
+    right_ln: String,
+    left_line_idx: Option<usize>,
+    right_line_idx: Option<usize>,
+    left_txt: String,
+    right_txt: String,
+    strip: LineDetailStrip,
+}
+
+struct ComputedDiffPayload {
+    diff: DiffResult,
+    manual_alignment_cleared: bool,
+    ast_result: Option<AstDiffResult>,
+    ast_noise_hidden: usize,
+    resolved_language: String,
+    left_syntax: Vec<Vec<SyntaxSpan>>,
+    right_syntax: Vec<Vec<SyntaxSpan>>,
+    left_line_to_row: Vec<Option<usize>>,
+    right_line_to_row: Vec<Option<usize>>,
+}
+
 pub struct TextDiffView {
     pub tab_id: Uuid,
     pub profile: SessionProfile,
@@ -122,6 +154,8 @@ pub struct TextDiffView {
 
     editing_target: Option<(DiffSide, usize)>,
     last_edit_side: DiffSide,
+    left_edit_rev: u64,
+    right_edit_rev: u64,
 
     diff_filter: DiffRowFilter,
     fold_unchanged: bool,
@@ -139,6 +173,7 @@ pub struct TextDiffView {
     search_matches: Vec<SearchHit>,
     search_hits_by_cell: HashMap<(usize, bool), Vec<(Range<usize>, bool)>>,
     current_match_idx: Option<usize>,
+    pending_post_diff_match_idx: Option<usize>,
 
     bookmarks: BTreeMap<usize, String>,
     annotation_editing_row: Option<usize>,
@@ -157,10 +192,24 @@ pub struct TextDiffView {
     visible_items: Vec<VisibleRowItem>,
     row_to_visible: Vec<Option<usize>>,
     hunk_first_visible: Vec<Option<usize>>,
+    left_line_to_row: Vec<Option<usize>>,
+    right_line_to_row: Vec<Option<usize>>,
+    cached_ribbon_segments: Arc<[RibbonSegment]>,
+    cached_minimap_segments: Arc<[DiffTrackSegment]>,
+    cached_line_detail: Option<CachedLineDetail>,
     selected_row: Option<usize>,
     current_hunk_idx: Option<usize>,
     last_ast: Option<AstDiffResult>,
     ast_noise_hidden: usize,
+
+    // Async execution cancellation guards
+    load_generation: u64,
+    diff_generation: u64,
+    syntax_generation: u64,
+    search_generation: u64,
+    is_loading: bool,
+    is_saving: bool,
+    is_exporting: bool,
 
     list_scroll: UniformListScrollHandle,
     minimap_state: DiffScrollbarState,
@@ -275,10 +324,10 @@ impl TextDiffView {
             window,
             |this, _, ev: &InputEvent, _window, cx| match ev {
                 InputEvent::Change => {
-                    this.recompute_search_matches(cx);
-                    cx.notify();
+                    this.schedule_debounced_search(cx);
                 }
                 InputEvent::PressEnter { .. } => {
+                    this.search_generation = this.search_generation.wrapping_add(1);
                     if this.search_matches.is_empty() {
                         this.recompute_search_matches(cx);
                     }
@@ -311,18 +360,20 @@ impl TextDiffView {
         let ignore_whitespace = profile.rules.ignore_whitespace;
         let ignore_comments = profile.rules.ignore_comments;
 
-        let (left_doc, right_doc, is_sample, load_error) =
-            if profile.left.is_some() || profile.right.is_some() {
-                let (l_doc, r_doc, err) = Self::read_profile_docs(&profile);
-                (l_doc, r_doc, false, err)
-            } else {
-                (
-                    EditableTextDoc::from_text(SAMPLE_AUTH_LEFT),
-                    EditableTextDoc::from_text(SAMPLE_AUTH_RIGHT),
-                    true,
-                    None,
-                )
-            };
+        let has_real_paths = profile.left.is_some() || profile.right.is_some();
+        let (left_doc, right_doc, is_sample) = if has_real_paths {
+            (
+                EditableTextDoc::from_text(""),
+                EditableTextDoc::from_text(""),
+                false,
+            )
+        } else {
+            (
+                EditableTextDoc::from_text(SAMPLE_AUTH_LEFT),
+                EditableTextDoc::from_text(SAMPLE_AUTH_RIGHT),
+                true,
+            )
+        };
 
         let mut view = Self {
             tab_id,
@@ -343,6 +394,8 @@ impl TextDiffView {
             annotation_input,
             editing_target: None,
             last_edit_side: DiffSide::Right,
+            left_edit_rev: 0,
+            right_edit_rev: 0,
             diff_filter: DiffRowFilter::All,
             fold_unchanged: false,
             expanded_folds: BTreeSet::new(),
@@ -358,11 +411,12 @@ impl TextDiffView {
             search_matches: Vec::new(),
             search_hits_by_cell: HashMap::new(),
             current_match_idx: None,
+            pending_post_diff_match_idx: None,
             bookmarks: BTreeMap::new(),
             annotation_editing_row: None,
             syntax_enabled: true,
             selected_language: "auto".into(),
-            resolved_language: "rust".into(),
+            resolved_language: if is_sample { "rust".into() } else { "plain".into() },
             lang_picker_open: false,
             left_syntax: Vec::new(),
             right_syntax: Vec::new(),
@@ -372,10 +426,22 @@ impl TextDiffView {
             visible_items: Vec::new(),
             row_to_visible: Vec::new(),
             hunk_first_visible: Vec::new(),
+            left_line_to_row: Vec::new(),
+            right_line_to_row: Vec::new(),
+            cached_ribbon_segments: Arc::from([]),
+            cached_minimap_segments: Arc::from([]),
+            cached_line_detail: None,
             selected_row: None,
             current_hunk_idx: None,
             last_ast: None,
             ast_noise_hidden: 0,
+            load_generation: 0,
+            diff_generation: 0,
+            syntax_generation: 0,
+            search_generation: 0,
+            is_loading: false,
+            is_saving: false,
+            is_exporting: false,
             list_scroll: UniformListScrollHandle::new(),
             minimap_state: DiffScrollbarState::new(),
             is_sample,
@@ -391,27 +457,11 @@ impl TextDiffView {
             ],
         };
 
-        view.recompute_diff_internal();
-        if let Some(first_hunk) = view.last_diff.as_ref().and_then(|d| d.hunks.first()) {
-            view.selected_row = Some(first_hunk.row_range.start);
-            view.current_hunk_idx = Some(0);
-        } else if let Some(VisibleRowItem::Row(first_row)) = view.visible_items.first() {
-            view.selected_row = Some(*first_row);
+        if has_real_paths {
+            view.load_from_inputs(window, cx);
+        } else {
+            view.recompute_diff_async(true, cx);
         }
-
-        // Emit initial outline, line detail, AI snippet, and status once the shell finishes subscribing.
-        cx.spawn(async move |this, cx| {
-            let _ = this.update(cx, |this, cx| {
-                this.emit_shell_sync(cx);
-                if let Some(err) = load_error {
-                    cx.emit(ViewEvent::Toast {
-                        is_error: true,
-                        message: err,
-                    });
-                }
-            });
-        })
-        .detach();
 
         view
     }
@@ -490,23 +540,21 @@ impl TextDiffView {
         let target_l = left_line.map(|n| n.saturating_sub(1));
         let target_r = right_line.map(|n| n.saturating_sub(1));
 
-        let found_row = self.last_diff.as_ref().and_then(|diff| {
-            diff.rows
-                .iter()
-                .position(|row| {
-                    (target_l.is_some() && row.left_line == target_l)
-                        || (target_r.is_some() && row.right_line == target_r)
-                })
-                .or_else(|| {
+        // O(1) lookup via precomputed line->row indices, with linear fallback only for nearest >= line.
+        let found_row = target_l
+            .and_then(|tl| self.left_line_to_row.get(tl).copied().flatten())
+            .or_else(|| target_r.and_then(|tr| self.right_line_to_row.get(tr).copied().flatten()))
+            .or_else(|| {
+                self.last_diff.as_ref().and_then(|diff| {
                     diff.rows.iter().position(|row| {
                         target_l.is_some_and(|tl| row.left_line.is_some_and(|l| l >= tl))
                             || target_r.is_some_and(|tr| row.right_line.is_some_and(|r| r >= tr))
                     })
                 })
-        });
+            });
 
         if let Some(row_ix) = found_row {
-            self.selected_row = Some(row_ix);
+            self.set_selected_row(Some(row_ix));
             if let Some(vis_ix) = self.ensure_row_visible(row_ix) {
                 self.list_scroll.scroll_to_item(vis_ix, ScrollStrategy::Center);
             }
@@ -531,6 +579,8 @@ impl TextDiffView {
         let right_label = right_label.into();
         self.left_doc = EditableTextDoc::from_text(&left_text);
         self.right_doc = EditableTextDoc::from_text(&right_text);
+        self.left_edit_rev = self.left_edit_rev.wrapping_add(1);
+        self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
         self.is_sample = false;
         self.profile.left = None;
         self.profile.right = None;
@@ -541,7 +591,7 @@ impl TextDiffView {
             .update(cx, |s, cx| s.set_value(left_label, window, cx));
         self.right_path_input
             .update(cx, |s, cx| s.set_value(right_label, window, cx));
-        self.recompute_and_emit(cx);
+        self.recompute_diff_async(true, cx);
     }
 
     /// Apply an AI-suggested replacement snippet to the currently selected hunk on the right side.
@@ -552,6 +602,7 @@ impl TextDiffView {
         let new_lines: Vec<String> = code.lines().map(ToString::to_string).collect();
         if let Ok(()) = self.right_doc.replace_range(hunk.right_range.clone(), new_lines) {
             self.last_edit_side = DiffSide::Right;
+            self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
             self.recompute_and_emit(cx);
             cx.emit(ViewEvent::Toast {
                 is_error: false,
@@ -564,13 +615,14 @@ impl TextDiffView {
         }
     }
 
-    fn read_profile_docs(
-        profile: &SessionProfile,
+    fn read_profile_docs_with_router(
+        router: &VfsRouter,
+        left_uri: Option<&VfsUri>,
+        right_uri: Option<&VfsUri>,
     ) -> (EditableTextDoc, EditableTextDoc, Option<String>) {
-        let router = VfsRouter::new();
         let mut errors = Vec::new();
 
-        let left_doc = match &profile.left {
+        let left_doc = match left_uri {
             Some(uri) => match router.read_bytes(uri) {
                 Ok(bytes) => {
                     let effective = maybe_decompress_single_stream(uri, bytes);
@@ -584,7 +636,7 @@ impl TextDiffView {
             None => EditableTextDoc::from_text(""),
         };
 
-        let right_doc = match &profile.right {
+        let right_doc = match right_uri {
             Some(uri) => match router.read_bytes(uri) {
                 Ok(bytes) => {
                     let effective = maybe_decompress_single_stream(uri, bytes);
@@ -628,9 +680,8 @@ impl TextDiffView {
         rules
     }
 
-    fn active_grammar_rules(&self) -> Vec<lc_core::GrammarRule> {
-        let fname = self.effective_filename();
-        let effective = strip_single_compression_suffix(&fname);
+    fn active_grammar_rules_for(filename: &str) -> Vec<lc_core::GrammarRule> {
+        let effective = strip_single_compression_suffix(filename);
         let ext = effective.rsplit('.').next().unwrap_or("");
         let builtin = FileFormatRule::builtin_defaults();
         FileFormatRule::find_for_extension(&builtin, ext)
@@ -638,63 +689,152 @@ impl TextDiffView {
             .unwrap_or_default()
     }
 
-    fn recompute_diff_internal(&mut self) {
-        let left_text = self.left_doc.to_text();
-        let right_text = self.right_doc.to_text();
+    fn set_selected_row(&mut self, row_ix: Option<usize>) {
+        self.selected_row = row_ix;
+        self.refresh_cached_line_detail();
+    }
 
-        let opts = DiffOptions {
-            rules: self.active_rules(),
-            grammar_rules: self.active_grammar_rules(),
-            manual_alignment: self.manual_alignment.clone(),
-            compute_inline: true,
-            ..DiffOptions::default()
+    fn refresh_cached_line_detail(&mut self) {
+        let Some(diff) = &self.last_diff else {
+            self.cached_line_detail = None;
+            return;
         };
-
-        let mut diff = match diff_text(&left_text, &right_text, &opts) {
-            Ok(d) => d,
-            Err(_) => {
-                // If an edit invalidated an anchor index, clear anchors and diff cleanly.
-                self.manual_alignment.clear();
-                let fallback = DiffOptions {
-                    manual_alignment: ManualAlignment::new(),
-                    ..opts
-                };
-                diff_text(&left_text, &right_text, &fallback).unwrap_or_else(|_| {
-                    lc_diff::diff_text_default(&left_text, &right_text)
-                })
-            }
+        let row = self
+            .selected_row
+            .and_then(|ix| diff.rows.get(ix))
+            .or_else(|| diff.rows.iter().find(|r| r.kind != DiffKind::Unchanged))
+            .or_else(|| diff.rows.first());
+        let Some(row) = row else {
+            self.cached_line_detail = None;
+            return;
         };
+        let left_txt = row.left_text.as_deref().unwrap_or("").to_string();
+        let right_txt = row.right_text.as_deref().unwrap_or("").to_string();
+        let strip = build_line_detail_strip(&left_txt, &right_txt);
+        self.cached_line_detail = Some(CachedLineDetail {
+            left_ln: row
+                .left_line
+                .map(|n| format!("L{}", n + 1))
+                .unwrap_or_else(|| "-".into()),
+            right_ln: row
+                .right_line
+                .map(|n| format!("R{}", n + 1))
+                .unwrap_or_else(|| "-".into()),
+            left_line_idx: row.left_line,
+            right_line_idx: row.right_line,
+            left_txt,
+            right_txt,
+            strip,
+        });
+    }
 
-        let filename = self.effective_filename();
-        let ast_filename = strip_single_compression_suffix(&filename);
-        let ast_result = ast_diff_for_path(&left_text, &right_text, ast_filename).ok();
-        let mut noise_hidden = 0usize;
-
-        if self.ast_semantic_mode {
-            if let Some(ref ast) = ast_result {
-                let ast_opts = AstDiffOptions::default();
-                let before_unimp = diff.stats.unimportant_lines;
-                diff = ast.apply_to_text_diff(&diff, &ast_opts);
-                noise_hidden = diff
-                    .stats
-                    .unimportant_lines
-                    .saturating_sub(before_unimp)
-                    .max(ast.stats.noise_count());
-            }
+    fn apply_computed_diff_payload(
+        &mut self,
+        payload: ComputedDiffPayload,
+        select_first_hunk: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if payload.manual_alignment_cleared {
+            self.manual_alignment.clear();
         }
+        self.last_ast = payload.ast_result;
+        self.ast_noise_hidden = payload.ast_noise_hidden;
+        self.resolved_language = payload.resolved_language;
+        self.left_syntax = payload.left_syntax;
+        self.right_syntax = payload.right_syntax;
+        self.left_line_to_row = payload.left_line_to_row;
+        self.right_line_to_row = payload.right_line_to_row;
+        self.last_diff = Some(payload.diff);
 
-        self.last_ast = ast_result;
-        self.ast_noise_hidden = noise_hidden;
-        self.last_diff = Some(diff);
-        self.recompute_syntax_internal();
-        self.rebuild_visible_indices();
-
-        if let Some(sel) = self.selected_row {
+        if select_first_hunk {
+            if let Some(first_hunk) = self.last_diff.as_ref().and_then(|d| d.hunks.first()) {
+                self.selected_row = Some(first_hunk.row_range.start);
+                self.current_hunk_idx = Some(0);
+            } else {
+                self.selected_row = self
+                    .last_diff
+                    .as_ref()
+                    .and_then(|d| (!d.rows.is_empty()).then_some(0));
+                self.current_hunk_idx = None;
+            }
+        } else if let Some(sel) = self.selected_row {
             let total = self.last_diff.as_ref().map_or(0, |d| d.rows.len());
             if sel >= total {
                 self.selected_row = total.checked_sub(1);
             }
         }
+
+        self.rebuild_visible_indices();
+
+        if select_first_hunk
+            && let Some(r) = self.selected_row
+            && let Some(vis) = self.row_to_visible.get(r).copied().flatten()
+        {
+            self.list_scroll.scroll_to_item(vis, ScrollStrategy::Center);
+        }
+
+        if self.find_bar_open {
+            self.recompute_search_matches(cx);
+            if let Some(target_idx) = self.pending_post_diff_match_idx.take()
+                && !self.search_matches.is_empty()
+            {
+                let target = target_idx.min(self.search_matches.len() - 1);
+                self.current_match_idx = Some(target);
+                self.rebuild_search_hits_by_cell();
+                if let Some(next_hit) = self.search_matches.get(target).cloned()
+                    && let Some(vis_ix) = self.ensure_row_visible(next_hit.row_ix)
+                {
+                    self.set_selected_row(Some(next_hit.row_ix));
+                    self.list_scroll
+                        .scroll_to_item(vis_ix, ScrollStrategy::Center);
+                }
+            }
+        } else {
+            self.pending_post_diff_match_idx = None;
+        }
+
+        self.emit_shell_sync(cx);
+        cx.notify();
+    }
+
+    fn recompute_diff_async(&mut self, select_first_hunk: bool, cx: &mut Context<Self>) {
+        self.diff_generation = self.diff_generation.wrapping_add(1);
+        self.syntax_generation = self.syntax_generation.wrapping_add(1);
+        let diff_gen = self.diff_generation;
+        let load_gen = self.load_generation;
+
+        let left_doc = self.left_doc.clone();
+        let right_doc = self.right_doc.clone();
+        let rules = self.active_rules();
+        let filename = self.effective_filename();
+        let manual_alignment = self.manual_alignment.clone();
+        let ast_semantic_mode = self.ast_semantic_mode;
+        let syntax_enabled = self.syntax_enabled;
+        let selected_language = self.selected_language.clone();
+
+        let bg = cx.background_executor().spawn(async move {
+            compute_diff_payload(
+                &left_doc,
+                &right_doc,
+                rules,
+                &filename,
+                manual_alignment,
+                ast_semantic_mode,
+                syntax_enabled,
+                &selected_language,
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            let payload = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.diff_generation != diff_gen || view.load_generation != load_gen {
+                    return;
+                }
+                view.apply_computed_diff_payload(payload, select_first_hunk, cx);
+            });
+        })
+        .detach();
     }
 
     fn rebuild_visible_indices(&mut self) {
@@ -703,6 +843,9 @@ impl TextDiffView {
         self.hunk_first_visible.clear();
 
         let Some(diff) = &self.last_diff else {
+            self.cached_ribbon_segments = Arc::from([]);
+            self.cached_minimap_segments = Arc::from([]);
+            self.cached_line_detail = None;
             return;
         };
 
@@ -724,6 +867,37 @@ impl TextDiffView {
                 .find_map(|r_ix| self.row_to_visible.get(r_ix).copied().flatten());
             self.hunk_first_visible.push(first);
         }
+
+        self.cached_ribbon_segments = Arc::from(self.collect_ribbon_segments());
+        self.rebuild_minimap_segments();
+        self.refresh_cached_line_detail();
+    }
+
+    fn rebuild_minimap_segments(&mut self) {
+        self.cached_minimap_segments = build_bucketed_minimap_segments(
+            self.last_diff.as_ref(),
+            &self.visible_items,
+            &self.row_to_visible,
+            &self.search_matches,
+            &self.bookmarks,
+        );
+    }
+
+    fn schedule_debounced_search(&mut self, cx: &mut Context<Self>) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let search_gen = self.search_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.search_generation == search_gen {
+                    view.recompute_search_matches(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn ensure_row_visible(&mut self, row_ix: usize) -> Option<usize> {
@@ -772,6 +946,7 @@ impl TextDiffView {
         let query = self.find_input.read(cx).value().to_string();
         if query.is_empty() {
             self.current_match_idx = None;
+            self.rebuild_minimap_segments();
             return;
         }
 
@@ -781,6 +956,7 @@ impl TextDiffView {
                 Err(err) => {
                     self.find_error = Some(err);
                     self.current_match_idx = None;
+                    self.rebuild_minimap_segments();
                     return;
                 }
             }
@@ -790,6 +966,7 @@ impl TextDiffView {
 
         let Some(diff) = &self.last_diff else {
             self.current_match_idx = None;
+            self.rebuild_minimap_segments();
             return;
         };
 
@@ -838,6 +1015,7 @@ impl TextDiffView {
             self.current_match_idx = Some(clamped);
         }
         self.rebuild_search_hits_by_cell();
+        self.rebuild_minimap_segments();
     }
 
     fn rebuild_search_hits_by_cell(&mut self) {
@@ -872,7 +1050,7 @@ impl TextDiffView {
         self.rebuild_search_hits_by_cell();
 
         if let Some(hit) = self.search_matches.get(next_idx).cloned() {
-            self.selected_row = Some(hit.row_ix);
+            self.set_selected_row(Some(hit.row_ix));
             if let Some(vis_ix) = self.ensure_row_visible(hit.row_ix) {
                 self.list_scroll
                     .scroll_to_item(vis_ix, ScrollStrategy::Center);
@@ -904,29 +1082,19 @@ impl TextDiffView {
         let res = match hit.side {
             DiffSide::Left => {
                 self.last_edit_side = DiffSide::Left;
+                self.left_edit_rev = self.left_edit_rev.wrapping_add(1);
                 self.left_doc.replace_line(hit.line_idx, updated)
             }
             DiffSide::Right => {
                 self.last_edit_side = DiffSide::Right;
+                self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
                 self.right_doc.replace_line(hit.line_idx, updated)
             }
         };
         match res {
             Ok(()) => {
+                self.pending_post_diff_match_idx = Some(hit_idx);
                 self.recompute_and_emit(cx);
-                if !self.search_matches.is_empty() {
-                    let target = hit_idx.min(self.search_matches.len() - 1);
-                    self.current_match_idx = Some(target);
-                    self.rebuild_search_hits_by_cell();
-                    if let Some(next_hit) = self.search_matches.get(target).cloned()
-                        && let Some(vis_ix) = self.ensure_row_visible(next_hit.row_ix)
-                    {
-                        self.selected_row = Some(next_hit.row_ix);
-                        self.list_scroll
-                            .scroll_to_item(vis_ix, ScrollStrategy::Center);
-                    }
-                    cx.notify();
-                }
             }
             Err(err) => {
                 cx.emit(ViewEvent::Toast {
@@ -1005,6 +1173,10 @@ impl TextDiffView {
             return;
         }
         self.last_edit_side = side;
+        match side {
+            DiffSide::Left => self.left_edit_rev = self.left_edit_rev.wrapping_add(1),
+            DiffSide::Right => self.right_edit_rev = self.right_edit_rev.wrapping_add(1),
+        }
         self.recompute_and_emit(cx);
         let side_lbl = match side {
             DiffSide::Left => i18n.pick("左侧", "Left"),
@@ -1026,6 +1198,7 @@ impl TextDiffView {
             if self.annotation_editing_row == Some(row_ix) {
                 self.bookmarks.remove(&row_ix);
                 self.annotation_editing_row = None;
+                self.rebuild_minimap_segments();
             } else {
                 let existing = self.bookmarks.get(&row_ix).cloned().unwrap_or_default();
                 self.annotation_editing_row = Some(row_ix);
@@ -1037,6 +1210,7 @@ impl TextDiffView {
         } else {
             self.bookmarks.insert(row_ix, String::new());
             self.annotation_editing_row = Some(row_ix);
+            self.rebuild_minimap_segments();
             self.annotation_input.update(cx, |s, cx| {
                 s.set_value("", window, cx);
                 s.focus(window, cx);
@@ -1052,6 +1226,7 @@ impl TextDiffView {
         let note = self.annotation_input.read(cx).value().trim().to_string();
         self.bookmarks.insert(row_ix, note);
         self.annotation_editing_row = None;
+        self.rebuild_minimap_segments();
         cx.emit(ViewEvent::Toast {
             is_error: false,
             message: self
@@ -1075,7 +1250,7 @@ impl TextDiffView {
             .find(|&r| r > anchor)
             .or_else(|| self.bookmarks.keys().next().copied());
         if let Some(row_ix) = next_row {
-            self.selected_row = Some(row_ix);
+            self.set_selected_row(Some(row_ix));
             if let Some(vis_ix) = self.ensure_row_visible(row_ix) {
                 self.list_scroll
                     .scroll_to_item(vis_ix, ScrollStrategy::Center);
@@ -1113,8 +1288,13 @@ impl TextDiffView {
         });
     }
 
-    fn recompute_syntax_internal(&mut self) {
-        self.resolved_language = if self.selected_language == "auto" {
+    fn recompute_syntax_async(&mut self, cx: &mut Context<Self>) {
+        self.syntax_generation = self.syntax_generation.wrapping_add(1);
+        let syn_gen = self.syntax_generation;
+        let load_gen = self.load_generation;
+        let diff_gen = self.diff_generation;
+
+        let resolved = if self.selected_language == "auto" {
             let fname = self.effective_filename();
             let lang_fname = strip_single_compression_suffix(&fname);
             let first_line = self
@@ -1125,16 +1305,40 @@ impl TextDiffView {
         } else {
             self.selected_language.clone()
         };
+        self.resolved_language = resolved.clone();
 
-        if self.syntax_enabled && self.resolved_language != "plain" {
-            let left_refs: Vec<&str> = self.left_doc.lines().iter().map(String::as_str).collect();
-            let right_refs: Vec<&str> = self.right_doc.lines().iter().map(String::as_str).collect();
-            self.left_syntax = highlight_lines(&self.resolved_language, &left_refs);
-            self.right_syntax = highlight_lines(&self.resolved_language, &right_refs);
-        } else {
+        if !self.syntax_enabled || resolved == "plain" {
             self.left_syntax.clear();
             self.right_syntax.clear();
+            return;
         }
+
+        let left_lines = self.left_doc.lines().to_vec();
+        let right_lines = self.right_doc.lines().to_vec();
+
+        let bg = cx.background_executor().spawn(async move {
+            let left_refs: Vec<&str> = left_lines.iter().map(String::as_str).collect();
+            let right_refs: Vec<&str> = right_lines.iter().map(String::as_str).collect();
+            (
+                highlight_lines(&resolved, &left_refs),
+                highlight_lines(&resolved, &right_refs),
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (ls, rs) = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.syntax_generation == syn_gen
+                    && view.load_generation == load_gen
+                    && view.diff_generation == diff_gen
+                {
+                    view.left_syntax = ls;
+                    view.right_syntax = rs;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn select_language(&mut self, lang_id: String, cx: &mut Context<Self>) {
@@ -1143,17 +1347,12 @@ impl TextDiffView {
             self.syntax_enabled = true;
         }
         self.lang_picker_open = false;
-        self.recompute_syntax_internal();
+        self.recompute_syntax_async(cx);
         cx.notify();
     }
 
     fn recompute_and_emit(&mut self, cx: &mut Context<Self>) {
-        self.recompute_diff_internal();
-        if self.find_bar_open {
-            self.recompute_search_matches(cx);
-        }
-        self.emit_shell_sync(cx);
-        cx.notify();
+        self.recompute_diff_async(false, cx);
     }
 
     fn emit_shell_sync(&self, cx: &mut Context<Self>) {
@@ -1265,31 +1464,19 @@ impl TextDiffView {
     }
 
     fn emit_selected_line_detail(&self, cx: &mut Context<Self>) {
-        let Some(diff) = &self.last_diff else {
+        let Some(cached) = &self.cached_line_detail else {
             cx.emit(ViewEvent::UpdateLineDetail(None));
             return;
         };
-        let row = self
-            .selected_row
-            .and_then(|ix| diff.rows.get(ix))
-            .or_else(|| diff.rows.iter().find(|r| r.kind != DiffKind::Unchanged))
-            .or_else(|| diff.rows.first());
-
-        let Some(row) = row else {
-            cx.emit(ViewEvent::UpdateLineDetail(None));
-            return;
-        };
-
-        let l_txt = row.left_text.as_deref().unwrap_or("");
-        let r_txt = row.right_text.as_deref().unwrap_or("");
-        let strip = build_line_detail_strip(l_txt, r_txt);
-        let left_spans = strip
+        let left_spans = cached
+            .strip
             .left_spans
             .iter()
             .filter(|s| s.tag == InlineTag::Delete)
             .map(|s| (s.byte_range.start, s.byte_range.end))
             .collect();
-        let right_spans = strip
+        let right_spans = cached
+            .strip
             .right_spans
             .iter()
             .filter(|s| s.tag == InlineTag::Insert)
@@ -1297,10 +1484,10 @@ impl TextDiffView {
             .collect();
 
         cx.emit(ViewEvent::UpdateLineDetail(Some(FocusedLineDetail {
-            left_line: row.left_line.map(|n| n + 1),
-            right_line: row.right_line.map(|n| n + 1),
-            left_text: l_txt.to_string(),
-            right_text: r_txt.to_string(),
+            left_line: cached.left_line_idx.map(|n| n + 1),
+            right_line: cached.right_line_idx.map(|n| n + 1),
+            left_text: cached.left_txt.clone(),
+            right_text: cached.right_txt.clone(),
             left_spans,
             right_spans,
         })));
@@ -1311,39 +1498,27 @@ impl TextDiffView {
             return;
         };
         let label = self.effective_filename();
-        let mut doc = ReportDocument::new(
-            format!("Diff {label}"),
-            SessionKind::TextCompare,
-            &label,
-            &label,
-        );
-        doc.sections.push(ReportSection::TextDiff {
-            left_path: label.clone(),
-            right_path: label.clone(),
-            hunks: diff.to_report_hunks(2),
-        });
-        let patch = export_unified_patch(&doc);
-        let diff_text = if patch.trim().is_empty() {
-            format!("Files ({label}) are identical.")
-        } else {
-            patch
-        };
+        let diff_text = build_bounded_text_ai_excerpt(diff, &label);
         cx.emit(ViewEvent::UpdateAiContext { label, diff_text });
     }
 
-    fn load_from_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_from_inputs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let i18n = self.rt.i18n();
         let left_raw = self.left_path_input.read(cx).value().trim().to_string();
         let right_raw = self.right_path_input.read(cx).value().trim().to_string();
 
         if left_raw.is_empty() && right_raw.is_empty() {
+            self.load_generation = self.load_generation.wrapping_add(1);
+            self.is_loading = false;
             self.left_doc = EditableTextDoc::from_text(SAMPLE_AUTH_LEFT);
             self.right_doc = EditableTextDoc::from_text(SAMPLE_AUTH_RIGHT);
+            self.left_edit_rev = self.left_edit_rev.wrapping_add(1);
+            self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
             self.is_sample = true;
             self.selected_language = "auto".into();
             self.editing_target = None;
             self.manual_alignment.clear();
-            self.recompute_and_emit(cx);
+            self.recompute_diff_async(true, cx);
             cx.emit(ViewEvent::Toast {
                 is_error: false,
                 message: i18n
@@ -1382,11 +1557,8 @@ impl TextDiffView {
             }
         };
 
-        self.profile.left = left_uri;
-        self.profile.right = right_uri;
-        let (l_doc, r_doc, err) = Self::read_profile_docs(&self.profile);
-        self.left_doc = l_doc;
-        self.right_doc = r_doc;
+        self.profile.left = left_uri.clone();
+        self.profile.right = right_uri.clone();
         self.is_sample = false;
         self.selected_language = "auto".into();
         self.editing_target = None;
@@ -1396,36 +1568,72 @@ impl TextDiffView {
         self.annotation_editing_row = None;
         self.selected_row = None;
         self.current_hunk_idx = None;
-        self.recompute_and_emit(cx);
+        self.cached_line_detail = None;
 
-        if let Some(first_hunk) = self.last_diff.as_ref().and_then(|d| d.hunks.first()) {
-            let r = first_hunk.row_range.start;
-            self.selected_row = Some(r);
-            self.current_hunk_idx = Some(0);
-            if let Some(vis) = self.row_to_visible.get(r).copied().flatten() {
-                self.list_scroll.scroll_to_item(vis, ScrollStrategy::Center);
-            }
-            self.emit_selected_line_detail(cx);
-        }
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.diff_generation = self.diff_generation.wrapping_add(1);
+        self.syntax_generation = self.syntax_generation.wrapping_add(1);
+        let load_gen = self.load_generation;
+        self.is_loading = true;
+        cx.notify();
 
-        let _ = window;
-        if let Some(err_msg) = err {
-            cx.emit(ViewEvent::Toast {
-                is_error: true,
-                message: err_msg,
-            });
-        } else {
-            let msg = format!(
-                "{}: {}",
-                i18n.pick("已加载文本对比", "Loaded text comparison"),
-                self.effective_filename()
+        let router = self.rt.vfs_router.clone();
+        let rules = self.active_rules();
+        let filename = self.effective_filename();
+        let ast_semantic_mode = self.ast_semantic_mode;
+        let syntax_enabled = self.syntax_enabled;
+        let selected_language = self.selected_language.clone();
+
+        let bg = cx.background_executor().spawn(async move {
+            let (l_doc, r_doc, err) =
+                Self::read_profile_docs_with_router(&router, left_uri.as_ref(), right_uri.as_ref());
+            let payload = compute_diff_payload(
+                &l_doc,
+                &r_doc,
+                rules,
+                &filename,
+                ManualAlignment::new(),
+                ast_semantic_mode,
+                syntax_enabled,
+                &selected_language,
             );
-            cx.emit(ViewEvent::LogOperation(msg.clone()));
-            cx.emit(ViewEvent::Toast {
-                is_error: false,
-                message: msg,
+            (l_doc, r_doc, payload, err)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (l_doc, r_doc, payload, err) = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.load_generation != load_gen {
+                    return;
+                }
+                view.is_loading = false;
+                view.left_doc = l_doc;
+                view.right_doc = r_doc;
+                view.left_edit_rev = view.left_edit_rev.wrapping_add(1);
+                view.right_edit_rev = view.right_edit_rev.wrapping_add(1);
+                view.apply_computed_diff_payload(payload, true, cx);
+
+                if let Some(err_msg) = err {
+                    cx.emit(ViewEvent::Toast {
+                        is_error: true,
+                        message: err_msg,
+                    });
+                } else {
+                    let i18n = view.rt.i18n();
+                    let msg = format!(
+                        "{}: {}",
+                        i18n.pick("已加载文本对比", "Loaded text comparison"),
+                        view.effective_filename()
+                    );
+                    cx.emit(ViewEvent::LogOperation(msg.clone()));
+                    cx.emit(ViewEvent::Toast {
+                        is_error: false,
+                        message: msg,
+                    });
+                }
             });
-        }
+        })
+        .detach();
     }
 
     fn swap_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1486,9 +1694,11 @@ impl TextDiffView {
         };
         let res = if left_to_right {
             self.last_edit_side = DiffSide::Right;
+            self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
             copy_hunk_left_to_right(&self.left_doc, &mut self.right_doc, &hunk)
         } else {
             self.last_edit_side = DiffSide::Left;
+            self.left_edit_rev = self.left_edit_rev.wrapping_add(1);
             copy_hunk_right_to_left(&mut self.left_doc, &self.right_doc, &hunk)
         };
 
@@ -1523,10 +1733,12 @@ impl TextDiffView {
         let res = match side {
             DiffSide::Left => {
                 self.last_edit_side = DiffSide::Left;
+                self.left_edit_rev = self.left_edit_rev.wrapping_add(1);
                 delete_hunk(&mut self.left_doc, DiffSide::Left, &hunk)
             }
             DiffSide::Right => {
                 self.last_edit_side = DiffSide::Right;
+                self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
                 delete_hunk(&mut self.right_doc, DiffSide::Right, &hunk)
             }
         };
@@ -1547,6 +1759,8 @@ impl TextDiffView {
             DiffSide::Left => self.left_doc.undo() || self.right_doc.undo(),
         };
         if changed {
+            self.left_edit_rev = self.left_edit_rev.wrapping_add(1);
+            self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
             self.editing_target = None;
             self.recompute_and_emit(cx);
         }
@@ -1558,17 +1772,18 @@ impl TextDiffView {
             DiffSide::Left => self.left_doc.redo() || self.right_doc.redo(),
         };
         if changed {
+            self.left_edit_rev = self.left_edit_rev.wrapping_add(1);
+            self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
             self.editing_target = None;
             self.recompute_and_emit(cx);
         }
     }
 
     fn save_dirty_docs(&mut self, cx: &mut Context<Self>) {
+        if self.is_saving {
+            return;
+        }
         let i18n = self.rt.i18n();
-        let router = VfsRouter::new();
-        let mut saved_any = false;
-        let mut errors = Vec::new();
-
         let left_input_uri = {
             let raw = self.left_path_input.read(cx).value().trim().to_string();
             if raw.is_empty() {
@@ -1589,9 +1804,12 @@ impl TextDiffView {
         let left_target = self.profile.left.clone().or(left_input_uri);
         let right_target = self.profile.right.clone().or(right_input_uri);
 
-        for (side, uri_opt, doc) in [
-            (DiffSide::Left, left_target, &mut self.left_doc),
-            (DiffSide::Right, right_target, &mut self.right_doc),
+        let mut pending: Vec<(DiffSide, VfsUri, EditableTextDoc, u64)> = Vec::new();
+        let mut initial_errors = Vec::new();
+
+        for (side, uri_opt, doc, rev) in [
+            (DiffSide::Left, left_target, &self.left_doc, self.left_edit_rev),
+            (DiffSide::Right, right_target, &self.right_doc, self.right_edit_rev),
         ] {
             if !doc.is_dirty() {
                 continue;
@@ -1601,76 +1819,134 @@ impl TextDiffView {
                     DiffSide::Left => i18n.pick("左侧", "Left"),
                     DiffSide::Right => i18n.pick("右侧", "Right"),
                 };
-                errors.push(format!(
+                initial_errors.push(format!(
                     "{side_label}: {}",
-                    i18n.pick("请先在路径栏填写目标保存路径", "Enter a target file path before saving")
+                    i18n.pick(
+                        "请先在路径栏填写目标保存路径",
+                        "Enter a target file path before saving"
+                    )
                 ));
                 continue;
             };
-            match doc.to_bytes().and_then(|bytes| {
-                router
-                    .write_bytes(&uri, &bytes)
-                    .map_err(|e| lc_diff::DiffError::Io(std::io::Error::other(e.to_string())))
-            }) {
-                Ok(()) => {
-                    doc.mark_saved();
-                    match side {
-                        DiffSide::Left => self.profile.left = Some(uri.clone()),
-                        DiffSide::Right => self.profile.right = Some(uri.clone()),
-                    }
-                    saved_any = true;
-                    cx.emit(ViewEvent::LogOperation(format!(
-                        "{}: {}",
-                        i18n.pick("已保存文件", "Saved file"),
-                        uri.display_short()
-                    )));
-                }
-                Err(err) => errors.push(format!("{}: {err}", uri.display_short())),
-            }
+            pending.push((side, uri, doc.clone(), rev));
         }
 
-        self.emit_status(cx);
+        if pending.is_empty() {
+            if !initial_errors.is_empty() {
+                cx.emit(ViewEvent::Toast {
+                    is_error: true,
+                    message: initial_errors.join(" | "),
+                });
+            } else {
+                cx.emit(ViewEvent::Toast {
+                    is_error: false,
+                    message: i18n
+                        .pick("当前没有未保存的更改", "No unsaved modifications")
+                        .into(),
+                });
+            }
+            return;
+        }
+
+        self.is_saving = true;
+        let load_gen = self.load_generation;
+        let router = self.rt.vfs_router.clone();
         cx.notify();
 
-        if !errors.is_empty() {
-            cx.emit(ViewEvent::Toast {
-                is_error: true,
-                message: errors.join(" | "),
+        let bg = cx.background_executor().spawn(async move {
+            let mut results: Vec<(DiffSide, VfsUri, u64, Result<(), String>)> =
+                Vec::with_capacity(pending.len());
+            for (side, uri, doc, rev) in pending {
+                let outcome = doc
+                    .to_bytes()
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| router.write_bytes(&uri, &bytes).map_err(|e| e.to_string()));
+                results.push((side, uri, rev, outcome));
+            }
+            results
+        });
+
+        cx.spawn(async move |this, cx| {
+            let results = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_saving = false;
+                let i18n = view.rt.i18n();
+                let mut saved_any = false;
+                let mut errors = initial_errors;
+
+                for (side, uri, rev, outcome) in results {
+                    match outcome {
+                        Ok(()) => {
+                            if view.load_generation == load_gen {
+                                match side {
+                                    DiffSide::Left => {
+                                        if view.left_edit_rev == rev {
+                                            view.left_doc.mark_saved();
+                                        }
+                                        view.profile.left = Some(uri.clone());
+                                    }
+                                    DiffSide::Right => {
+                                        if view.right_edit_rev == rev {
+                                            view.right_doc.mark_saved();
+                                        }
+                                        view.profile.right = Some(uri.clone());
+                                    }
+                                }
+                            }
+                            saved_any = true;
+                            cx.emit(ViewEvent::LogOperation(format!(
+                                "{}: {}",
+                                i18n.pick("已保存文件", "Saved file"),
+                                uri.display_short()
+                            )));
+                        }
+                        Err(err) => errors.push(format!("{}: {err}", uri.display_short())),
+                    }
+                }
+
+                view.emit_status(cx);
+                cx.notify();
+
+                if !errors.is_empty() {
+                    cx.emit(ViewEvent::Toast {
+                        is_error: true,
+                        message: errors.join(" | "),
+                    });
+                } else if saved_any {
+                    cx.emit(ViewEvent::Toast {
+                        is_error: false,
+                        message: i18n.pick("文件保存成功", "Saved changes successfully").into(),
+                    });
+                }
             });
-        } else if saved_any {
-            cx.emit(ViewEvent::Toast {
-                is_error: false,
-                message: i18n.pick("文件保存成功", "Saved changes successfully").into(),
-            });
-        } else {
-            cx.emit(ViewEvent::Toast {
-                is_error: false,
-                message: i18n.pick("当前没有未保存的更改", "No unsaved modifications").into(),
-            });
-        }
+        })
+        .detach();
     }
 
-    fn export_report(&self, format: TextExportFormat, cx: &mut Context<Self>) {
-        let i18n = self.rt.i18n();
+    fn export_report(&mut self, format: TextExportFormat, cx: &mut Context<Self>) {
+        if self.is_exporting {
+            return;
+        }
         let Some(diff) = &self.last_diff else {
             return;
         };
 
+        let filename = self.effective_filename();
         let left_label = self
             .profile
             .left
             .as_ref()
             .map(VfsUri::display_short)
-            .unwrap_or_else(|| format!("{} (Left)", self.effective_filename()));
+            .unwrap_or_else(|| format!("{filename} (Left)"));
         let right_label = self
             .profile
             .right
             .as_ref()
             .map(VfsUri::display_short)
-            .unwrap_or_else(|| format!("{} (Right)", self.effective_filename()));
+            .unwrap_or_else(|| format!("{filename} (Right)"));
 
         let mut doc = ReportDocument::new(
-            format!("LovelyCompare — {}", self.effective_filename()),
+            format!("LovelyCompare — {filename}"),
             SessionKind::TextCompare,
             left_label.clone(),
             right_label.clone(),
@@ -1684,53 +1960,75 @@ impl TextDiffView {
             moved: diff.stats.moved_lines,
             conflicts: 0,
         };
-        doc.sections.push(ReportSection::TextDiff {
-            left_path: left_label,
-            right_path: right_label,
-            hunks: diff.to_report_hunks(3),
-        });
-
-        if matches!(format, TextExportFormat::Html | TextExportFormat::Markdown)
-            && let Some(annotations_section) = build_annotations_section(diff, &self.bookmarks)
-        {
-            doc.sections.push(annotations_section);
-        }
-
-        let (ext, content) = match format {
-            TextExportFormat::Html => (
-                "html",
-                export_html_report_with_theme(&doc, self.rt.theme_id.palette()),
-            ),
-            TextExportFormat::Markdown => ("md", export_markdown_report(&doc)),
-            TextExportFormat::Patch => ("patch", export_unified_patch(&doc)),
+        let annotations_section = if matches!(format, TextExportFormat::Html | TextExportFormat::Markdown) {
+            build_annotations_section(diff, &self.bookmarks)
+        } else {
+            None
         };
+        let hunks = diff.to_report_hunks(3);
+        let theme_palette = self.rt.theme_id.palette();
 
+        let ext = match format {
+            TextExportFormat::Html => "html",
+            TextExportFormat::Markdown => "md",
+            TextExportFormat::Patch => "patch",
+        };
         let out_path = std::env::temp_dir().join(format!(
             "lovelycompare_{}_{}.{ext}",
-            self.effective_filename().replace('.', "_"),
+            filename.replace('.', "_"),
             chrono::Local::now().format("%H%M%S")
         ));
 
-        match std::fs::write(&out_path, content) {
-            Ok(()) => {
-                let msg = format!(
-                    "{}: {}",
-                    i18n.pick("已导出报告", "Exported report"),
-                    out_path.display()
-                );
-                cx.emit(ViewEvent::LogOperation(msg.clone()));
-                cx.emit(ViewEvent::Toast {
-                    is_error: false,
-                    message: msg,
-                });
+        self.is_exporting = true;
+        cx.notify();
+
+        let path_clone = out_path.clone();
+        let bg = cx.background_executor().spawn(async move {
+            doc.sections.push(ReportSection::TextDiff {
+                left_path: left_label,
+                right_path: right_label,
+                hunks,
+            });
+            if let Some(sec) = annotations_section {
+                doc.sections.push(sec);
             }
-            Err(err) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: format!("Export failed: {err}"),
-                });
-            }
-        }
+            let content = match format {
+                TextExportFormat::Html => export_html_report_with_theme(&doc, theme_palette),
+                TextExportFormat::Markdown => export_markdown_report(&doc),
+                TextExportFormat::Patch => export_unified_patch(&doc),
+            };
+            std::fs::write(&path_clone, content).map_err(|e| e.to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_exporting = false;
+                let i18n = view.rt.i18n();
+                match outcome {
+                    Ok(()) => {
+                        let msg = format!(
+                            "{}: {}",
+                            i18n.pick("已导出报告", "Exported report"),
+                            out_path.display()
+                        );
+                        cx.emit(ViewEvent::LogOperation(msg.clone()));
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: msg,
+                        });
+                    }
+                    Err(err) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: format!("Export failed: {err}"),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn jump_hunk(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -1765,7 +2063,7 @@ impl TextDiffView {
             let hunk_id = hunk.id;
             let row_ix = hunk.row_range.start;
             self.current_hunk_idx = Some(hunk_id);
-            self.selected_row = Some(row_ix);
+            self.set_selected_row(Some(row_ix));
             if let Some(vis_ix) = self.ensure_row_visible(row_ix) {
                 self.list_scroll.scroll_to_item(vis_ix, ScrollStrategy::Center);
             }
@@ -1809,10 +2107,12 @@ impl TextDiffView {
         let res = match side {
             DiffSide::Left => {
                 self.last_edit_side = DiffSide::Left;
+                self.left_edit_rev = self.left_edit_rev.wrapping_add(1);
                 self.left_doc.replace_line(line_idx, new_val)
             }
             DiffSide::Right => {
                 self.last_edit_side = DiffSide::Right;
+                self.right_edit_rev = self.right_edit_rev.wrapping_add(1);
                 self.right_doc.replace_line(line_idx, new_val)
             }
         };
@@ -1832,7 +2132,7 @@ impl TextDiffView {
         clicked_side: DiffSide,
         cx: &mut Context<Self>,
     ) {
-        self.selected_row = Some(row_ix);
+        self.set_selected_row(Some(row_ix));
         if let Some(row) = self.last_diff.as_ref().and_then(|d| d.rows.get(row_ix)) {
             self.current_hunk_idx = row.hunk_id;
             self.focused_left_line = row.left_line.map(|n| n + 1);
@@ -1927,53 +2227,6 @@ impl TextDiffView {
         segs
     }
 
-    fn collect_minimap_segments(&self) -> Vec<DiffTrackSegment> {
-        let total_vis = self.visible_items.len();
-        if total_vis == 0 {
-            return Vec::new();
-        }
-        let total_f = total_vis as f32;
-        let mut segments = Vec::new();
-
-        if let Some(diff) = &self.last_diff {
-            for h in &diff.hunks {
-                let Some(kind) = DiffTrackKind::from_diff_kind(h.kind) else {
-                    continue;
-                };
-                if let Some((vs, ve)) = self.visible_span_for_rows(h.row_range.clone()) {
-                    segments.push(DiffTrackSegment::new(
-                        vs as f32 / total_f,
-                        ve as f32 / total_f,
-                        kind,
-                        h.importance == DiffImportance::Unimportant,
-                    ));
-                }
-            }
-        }
-
-        for hit in &self.search_matches {
-            if let Some(vis_ix) = self.row_to_visible.get(hit.row_ix).copied().flatten() {
-                segments.push(DiffTrackSegment::point_at(
-                    vis_ix,
-                    total_vis,
-                    DiffTrackKind::Warning,
-                ));
-            }
-        }
-
-        for &row_ix in self.bookmarks.keys() {
-            if let Some(vis_ix) = self.row_to_visible.get(row_ix).copied().flatten() {
-                segments.push(DiffTrackSegment::point_at(
-                    vis_ix,
-                    total_vis,
-                    DiffTrackKind::Bookmark,
-                ));
-            }
-        }
-
-        segments
-    }
-
     fn visible_span_for_rows(&self, row_range: Range<usize>) -> Option<(usize, usize)> {
         let mut first: Option<usize> = None;
         let mut last: usize = 0;
@@ -1991,22 +2244,11 @@ impl TextDiffView {
         side: DiffSide,
         line_range: Range<usize>,
     ) -> Option<(usize, usize)> {
-        let diff = self.last_diff.as_ref()?;
-        let mut first: Option<usize> = None;
-        let mut last: usize = 0;
-        for (row_ix, row) in diff.rows.iter().enumerate() {
-            let matched = match side {
-                DiffSide::Left => row.left_line.is_some_and(|l| line_range.contains(&l)),
-                DiffSide::Right => row.right_line.is_some_and(|r| line_range.contains(&r)),
-            };
-            if matched {
-                if let Some(vis) = self.row_to_visible.get(row_ix).copied().flatten() {
-                    first.get_or_insert(vis);
-                    last = vis + 1;
-                }
-            }
-        }
-        first.map(|s| (s, last))
+        let index = match side {
+            DiffSide::Left => &self.left_line_to_row,
+            DiffSide::Right => &self.right_line_to_row,
+        };
+        visible_span_from_line_index(index, &self.row_to_visible, line_range)
     }
 
     // =========================================================================
@@ -2310,7 +2552,7 @@ impl TextDiffView {
                             .tooltip(i18n.t("text.syntax_highlight"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.syntax_enabled = !this.syntax_enabled;
-                                this.recompute_syntax_internal();
+                                this.recompute_syntax_async(cx);
                                 cx.notify();
                             })),
                     )
@@ -2507,6 +2749,7 @@ impl TextDiffView {
                         Button::new("td-export-html")
                             .ghost()
                             .lc_chip()
+                            .disabled(self.is_exporting)
                             .icon(IconName::FileDown)
                             .label("HTML")
                             .tooltip(i18n.pick("导出 HTML 对比报告（含审阅批注）", "Export HTML Report (with annotations)"))
@@ -2518,6 +2761,7 @@ impl TextDiffView {
                         Button::new("td-export-md")
                             .ghost()
                             .lc_chip()
+                            .disabled(self.is_exporting)
                             .label("MD")
                             .tooltip(i18n.pick("导出 Markdown 报告（含审阅批注）", "Export Markdown Report (with annotations)"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2528,6 +2772,7 @@ impl TextDiffView {
                         Button::new("td-export-patch")
                             .ghost()
                             .lc_chip()
+                            .disabled(self.is_exporting)
                             .label("Patch")
                             .tooltip(i18n.pick("导出 Unified Patch 补丁", "Export Unified Patch"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2538,8 +2783,13 @@ impl TextDiffView {
                         Button::new("td-save")
                             .map(|b| if any_dirty { b.primary() } else { b.secondary() })
                             .lc_action()
+                            .disabled(self.is_saving || self.is_loading)
                             .icon(IconName::Save)
-                            .label(i18n.pick("保存", "Save"))
+                            .label(if self.is_saving {
+                                i18n.pick("保存中...", "Saving...")
+                            } else {
+                                i18n.pick("保存", "Save")
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.save_dirty_docs(cx))),
                     ),
             )
@@ -2602,6 +2852,7 @@ impl TextDiffView {
                     .tooltip(i18n.pick("启用正则表达式匹配", "Toggle Regular Expression"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.find_regex = !this.find_regex;
+                        this.search_generation = this.search_generation.wrapping_add(1);
                         this.recompute_search_matches(cx);
                         cx.notify();
                     })),
@@ -2614,6 +2865,7 @@ impl TextDiffView {
                     .tooltip(i18n.pick("区分大小写", "Match Case"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.find_case_sensitive = !this.find_case_sensitive;
+                        this.search_generation = this.search_generation.wrapping_add(1);
                         this.recompute_search_matches(cx);
                         cx.notify();
                     })),
@@ -2766,6 +3018,7 @@ impl TextDiffView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.bookmarks.remove(&row_ix);
                         this.annotation_editing_row = None;
+                        this.rebuild_minimap_segments();
                         cx.notify();
                     })),
             )
@@ -3056,10 +3309,10 @@ impl TextDiffView {
     fn render_bezier_ribbon_layer(&self) -> impl IntoElement {
         let c = self.rt.colors;
         let show_ribbons = self.rt.show_bezier_ribbons;
-        let segments = if show_ribbons {
-            self.collect_ribbon_segments()
+        let segments: Arc<[RibbonSegment]> = if show_ribbons {
+            Arc::clone(&self.cached_ribbon_segments)
         } else {
-            Vec::new()
+            Arc::from([])
         };
         let scroll_handle = self.list_scroll.clone();
 
@@ -3092,7 +3345,7 @@ impl TextDiffView {
                                 let mid_x = (x0 + x1) * 0.5;
                                 let top = bounds.top();
 
-                                for seg in &segments {
+                                for seg in segments.iter() {
                                     let mut ly0 =
                                         seg.left_vis_start as f32 * DIFF_ROW_HEIGHT_PX - scroll_y;
                                     let mut ly1 =
@@ -3304,7 +3557,7 @@ impl TextDiffView {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.selected_row = Some(row_ix);
+                                    this.set_selected_row(Some(row_ix));
                                     this.toggle_or_edit_bookmark(row_ix, window, cx);
                                 }),
                             )
@@ -3487,7 +3740,7 @@ impl TextDiffView {
 
     fn render_minimap(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.rt.colors;
-        let segments = self.collect_minimap_segments();
+        let segments = Arc::clone(&self.cached_minimap_segments);
         let total_vis = self.visible_items.len();
         let cursor_ratio = self.selected_row.and_then(|row_ix| {
             let vis_ix = self.row_to_visible.get(row_ix).copied().flatten()?;
@@ -3508,7 +3761,7 @@ impl TextDiffView {
                     let target_vis = ((click_ratio * this.visible_items.len() as f32) as usize)
                         .min(this.visible_items.len() - 1);
                     if let Some(VisibleRowItem::Row(row_ix)) = this.visible_items.get(target_vis) {
-                        this.selected_row = Some(*row_ix);
+                        this.set_selected_row(Some(*row_ix));
                         this.emit_selected_line_detail(cx);
                     }
                 }
@@ -3521,44 +3774,38 @@ impl TextDiffView {
     fn render_line_detail_strip(&self) -> impl IntoElement {
         let c = self.rt.colors;
         let i18n = self.rt.i18n();
-        let row = self
-            .last_diff
-            .as_ref()
-            .and_then(|d| {
-                self.selected_row
-                    .and_then(|ix| d.rows.get(ix))
-                    .or_else(|| d.rows.iter().find(|r| r.kind != DiffKind::Unchanged))
-                    .or_else(|| d.rows.first())
-            });
 
-        let (left_ln, right_ln, left_txt, right_txt, left_syn, right_syn) = match row {
-            Some(r) => (
-                r.left_line.map(|n| format!("L{}", n + 1)).unwrap_or_else(|| "-".into()),
-                r.right_line.map(|n| format!("R{}", n + 1)).unwrap_or_else(|| "-".into()),
-                r.left_text.as_deref().unwrap_or(""),
-                r.right_text.as_deref().unwrap_or(""),
-                if self.syntax_enabled {
-                    r.left_line
-                        .and_then(|l| self.left_syntax.get(l))
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[])
-                } else {
-                    &[]
-                },
-                if self.syntax_enabled {
-                    r.right_line
-                        .and_then(|ri| self.right_syntax.get(ri))
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[])
-                } else {
-                    &[]
-                },
-            ),
-            None => ("-".into(), "-".into(), "", "", &[][..], &[][..]),
-        };
-
-        let strip = build_line_detail_strip(left_txt, right_txt);
-        let sim_pct = (strip.similarity * 100.0).round() as u32;
+        let (left_ln, right_ln, left_txt, right_txt, left_syn, right_syn, left_spans, right_spans, sim_pct) =
+            match &self.cached_line_detail {
+                Some(cached) => (
+                    cached.left_ln.as_str(),
+                    cached.right_ln.as_str(),
+                    cached.left_txt.as_str(),
+                    cached.right_txt.as_str(),
+                    if self.syntax_enabled {
+                        cached
+                            .left_line_idx
+                            .and_then(|l| self.left_syntax.get(l))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                    } else {
+                        &[]
+                    },
+                    if self.syntax_enabled {
+                        cached
+                            .right_line_idx
+                            .and_then(|ri| self.right_syntax.get(ri))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                    } else {
+                        &[]
+                    },
+                    cached.strip.left_spans.as_slice(),
+                    cached.strip.right_spans.as_slice(),
+                    (cached.strip.similarity * 100.0).round() as u32,
+                ),
+                None => ("-", "-", "", "", &[][..], &[][..], &[][..], &[][..], 100),
+            };
 
         v_flex()
             .w_full()
@@ -3593,10 +3840,10 @@ impl TextDiffView {
             )
             // Top row: Left characters highlighted with syntax + character diff
             .child(render_strip_line(
-                &left_ln,
+                left_ln,
                 left_txt,
                 left_syn,
-                &strip.left_spans,
+                left_spans,
                 c.del_bg,
                 c.del_gutter,
                 c.del_word,
@@ -3604,10 +3851,10 @@ impl TextDiffView {
             ))
             // Bottom row: Right characters highlighted with syntax + character diff
             .child(render_strip_line(
-                &right_ln,
+                right_ln,
                 right_txt,
                 right_syn,
-                &strip.right_spans,
+                right_spans,
                 c.add_bg,
                 c.add_gutter,
                 c.add_word,
@@ -4577,6 +4824,374 @@ mod tests {
         let plain_uri = VfsUri::zip("E:/html.zip", "index.html");
         assert_eq!(maybe_decompress_single_stream(&plain_uri, gz_html.clone()), gz_html);
     }
+
+    #[test]
+    fn text_diff_optimizations_skip_ast_bound_ai_excerpt_and_bucket_minimap() {
+        use super::{
+            AI_EXCERPT_MAX_BYTES, MINIMAP_MAX_BUCKETS, SearchHit, build_bounded_text_ai_excerpt,
+            build_bucketed_minimap_segments, build_line_to_row_indices, compute_diff_payload,
+            visible_span_from_line_index,
+        };
+        use crate::ui::diff_scrollbar::DiffTrackKind;
+        use lc_core::ComparisonRules;
+        use lc_diff::{DiffSide, EditableTextDoc, ManualAlignment};
+
+        let left_doc = EditableTextDoc::from_text(SAMPLE_AUTH_LEFT);
+        let right_doc = EditableTextDoc::from_text(SAMPLE_AUTH_RIGHT);
+
+        // 1. AST is skipped when ast_semantic_mode == false, computed when true.
+        let no_ast = compute_diff_payload(
+            &left_doc,
+            &right_doc,
+            ComparisonRules::default(),
+            "auth_engine.rs",
+            ManualAlignment::new(),
+            false,
+            false,
+            "auto",
+        );
+        assert!(no_ast.ast_result.is_none());
+        let with_ast = compute_diff_payload(
+            &left_doc,
+            &right_doc,
+            ComparisonRules::default(),
+            "auth_engine.rs",
+            ManualAlignment::new(),
+            true,
+            false,
+            "auto",
+        );
+        assert!(with_ast.ast_result.is_some());
+
+        // 2. O(1) line->row index maps move source/dest ranges accurately.
+        let (l_idx, r_idx) = build_line_to_row_indices(&no_ast.diff);
+        let row_to_vis: Vec<Option<usize>> = (0..no_ast.diff.rows.len()).map(Some).collect();
+        let mv = &no_ast.diff.moves[0];
+        let l_span = visible_span_from_line_index(&l_idx, &row_to_vis, mv.source_range.clone());
+        let r_span = visible_span_from_line_index(&r_idx, &row_to_vis, mv.dest_range.clone());
+        assert!(l_span.is_some() && r_span.is_some());
+
+        // 3. Large diff AI excerpt is strictly bounded and never serializes 100k lines.
+        let big_left: String = (0..2000).map(|i| format!("let left_val_{i} = {i};\n")).collect();
+        let big_right: String = (0..2000).map(|i| format!("let right_val_{i} = {i};\n")).collect();
+        let big_diff = lc_diff::diff_text_default(&big_left, &big_right);
+        let excerpt = build_bounded_text_ai_excerpt(&big_diff, "big.rs");
+        assert!(excerpt.len() <= AI_EXCERPT_MAX_BYTES + 128);
+        assert!(excerpt.contains("truncated"));
+
+        // 4. Minimap folds 2000 search hits into <= 512 Warning buckets.
+        let vis_items: Vec<VisibleRowItem> = (0..big_diff.rows.len())
+            .map(VisibleRowItem::Row)
+            .collect();
+        let vis_map: Vec<Option<usize>> = (0..big_diff.rows.len()).map(Some).collect();
+        let hits: Vec<SearchHit> = (0..big_diff.rows.len())
+            .map(|r| SearchHit {
+                row_ix: r,
+                side: DiffSide::Left,
+                line_idx: r,
+                byte_range: 0..3,
+            })
+            .collect();
+        let segs = build_bucketed_minimap_segments(
+            Some(&big_diff),
+            &vis_items,
+            &vis_map,
+            &hits,
+            &BTreeMap::new(),
+        );
+        let warning_count = segs
+            .iter()
+            .filter(|s| s.kind == DiffTrackKind::Warning)
+            .count();
+        assert!(warning_count > 0 && warning_count <= MINIMAP_MAX_BUCKETS);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_diff_payload(
+    left_doc: &EditableTextDoc,
+    right_doc: &EditableTextDoc,
+    rules: ComparisonRules,
+    filename: &str,
+    manual_alignment: ManualAlignment,
+    ast_semantic_mode: bool,
+    syntax_enabled: bool,
+    selected_language: &str,
+) -> ComputedDiffPayload {
+    let left_text = left_doc.to_text();
+    let right_text = right_doc.to_text();
+
+    let opts = DiffOptions {
+        rules,
+        grammar_rules: TextDiffView::active_grammar_rules_for(filename),
+        manual_alignment,
+        compute_inline: true,
+        ..DiffOptions::default()
+    };
+
+    let mut manual_alignment_cleared = false;
+    let mut diff = match diff_text(&left_text, &right_text, &opts) {
+        Ok(d) => d,
+        Err(_) => {
+            manual_alignment_cleared = true;
+            let fallback = DiffOptions {
+                manual_alignment: ManualAlignment::new(),
+                ..opts
+            };
+            diff_text(&left_text, &right_text, &fallback)
+                .unwrap_or_else(|_| lc_diff::diff_text_default(&left_text, &right_text))
+        }
+    };
+
+    // Skip unconditional Tree-sitter AST parsing when AST semantic mode is disabled.
+    let mut ast_result = None;
+    let mut ast_noise_hidden = 0usize;
+    if ast_semantic_mode {
+        let ast_filename = strip_single_compression_suffix(filename);
+        if let Ok(ast) = ast_diff_for_path(&left_text, &right_text, ast_filename) {
+            let ast_opts = AstDiffOptions::default();
+            let before_unimp = diff.stats.unimportant_lines;
+            diff = ast.apply_to_text_diff(&diff, &ast_opts);
+            ast_noise_hidden = diff
+                .stats
+                .unimportant_lines
+                .saturating_sub(before_unimp)
+                .max(ast.stats.noise_count());
+            ast_result = Some(ast);
+        }
+    }
+
+    let resolved_language = if selected_language == "auto" {
+        let lang_fname = strip_single_compression_suffix(filename);
+        let first_line = left_doc.line(0).or_else(|| right_doc.line(0));
+        detect_language(Some(lang_fname), first_line)
+    } else {
+        selected_language.to_string()
+    };
+
+    let (left_syntax, right_syntax) = if syntax_enabled && resolved_language != "plain" {
+        let left_refs: Vec<&str> = left_doc.lines().iter().map(String::as_str).collect();
+        let right_refs: Vec<&str> = right_doc.lines().iter().map(String::as_str).collect();
+        (
+            highlight_lines(&resolved_language, &left_refs),
+            highlight_lines(&resolved_language, &right_refs),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let (left_line_to_row, right_line_to_row) = build_line_to_row_indices(&diff);
+
+    ComputedDiffPayload {
+        diff,
+        manual_alignment_cleared,
+        ast_result,
+        ast_noise_hidden,
+        resolved_language,
+        left_syntax,
+        right_syntax,
+        left_line_to_row,
+        right_line_to_row,
+    }
+}
+
+fn build_line_to_row_indices(diff: &DiffResult) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let mut max_l = 0usize;
+    let mut max_r = 0usize;
+    for row in &diff.rows {
+        if let Some(l) = row.left_line {
+            max_l = max_l.max(l + 1);
+        }
+        if let Some(r) = row.right_line {
+            max_r = max_r.max(r + 1);
+        }
+    }
+    let mut left_idx = vec![None; max_l];
+    let mut right_idx = vec![None; max_r];
+    for (row_ix, row) in diff.rows.iter().enumerate() {
+        if let Some(l) = row.left_line {
+            left_idx[l] = Some(row_ix);
+        }
+        if let Some(r) = row.right_line {
+            right_idx[r] = Some(row_ix);
+        }
+    }
+    (left_idx, right_idx)
+}
+
+fn visible_span_from_line_index(
+    line_to_row: &[Option<usize>],
+    row_to_visible: &[Option<usize>],
+    line_range: Range<usize>,
+) -> Option<(usize, usize)> {
+    let end = line_range.end.min(line_to_row.len());
+    let mut first: Option<usize> = None;
+    let mut last: usize = 0;
+    for line_idx in line_range.start..end {
+        if let Some(row_ix) = line_to_row[line_idx]
+            && let Some(vis) = row_to_visible.get(row_ix).copied().flatten()
+        {
+            first = Some(first.map_or(vis, |cur| cur.min(vis)));
+            last = last.max(vis + 1);
+        }
+    }
+    first.map(|s| (s, last))
+}
+
+fn build_bucketed_minimap_segments(
+    diff: Option<&DiffResult>,
+    visible_items: &[VisibleRowItem],
+    row_to_visible: &[Option<usize>],
+    search_matches: &[SearchHit],
+    bookmarks: &BTreeMap<usize, String>,
+) -> Arc<[DiffTrackSegment]> {
+    let total_vis = visible_items.len();
+    if total_vis == 0 {
+        return Arc::from([]);
+    }
+
+    // Fold diff rows into <= 512 buckets via `segments_from_flagged_statuses`.
+    let mut segments = if let Some(d) = diff {
+        segments_from_flagged_statuses(
+            total_vis,
+            visible_items.iter().map(|item| match item {
+                VisibleRowItem::Folded { .. } => None,
+                VisibleRowItem::Row(row_ix) => {
+                    let row = d.rows.get(*row_ix)?;
+                    let kind = DiffTrackKind::from_diff_kind(row.kind)?;
+                    let muted = row.importance == DiffImportance::Unimportant;
+                    Some((kind, muted))
+                }
+            }),
+        )
+    } else {
+        Vec::new()
+    };
+
+    // Fold search hits & bookmarks into <= 512 buckets so even 10k+ matches stay O(1) GPU quads.
+    let bucket_count = total_vis.min(MINIMAP_MAX_BUCKETS);
+    let total_u128 = total_vis as u128;
+    let nb_u128 = bucket_count as u128;
+    let nb_f = bucket_count as f32;
+
+    if !search_matches.is_empty() {
+        let mut seen = [false; MINIMAP_MAX_BUCKETS];
+        for hit in search_matches {
+            if let Some(vis_ix) = row_to_visible.get(hit.row_ix).copied().flatten() {
+                let b = (((vis_ix as u128) * nb_u128) / total_u128).min(nb_u128 - 1) as usize;
+                seen[b] = true;
+            }
+        }
+        for (b, &present) in seen.iter().take(bucket_count).enumerate() {
+            if present {
+                segments.push(DiffTrackSegment::new(
+                    b as f32 / nb_f,
+                    (b + 1) as f32 / nb_f,
+                    DiffTrackKind::Warning,
+                    false,
+                ));
+            }
+        }
+    }
+
+    if !bookmarks.is_empty() {
+        let mut seen = [false; MINIMAP_MAX_BUCKETS];
+        for &row_ix in bookmarks.keys() {
+            if let Some(vis_ix) = row_to_visible.get(row_ix).copied().flatten() {
+                let b = (((vis_ix as u128) * nb_u128) / total_u128).min(nb_u128 - 1) as usize;
+                seen[b] = true;
+            }
+        }
+        for (b, &present) in seen.iter().take(bucket_count).enumerate() {
+            if present {
+                segments.push(DiffTrackSegment::new(
+                    b as f32 / nb_f,
+                    (b + 1) as f32 / nb_f,
+                    DiffTrackKind::Bookmark,
+                    false,
+                ));
+            }
+        }
+    }
+
+    Arc::from(segments)
+}
+
+fn build_bounded_text_ai_excerpt(diff: &DiffResult, label: &str) -> String {
+    if diff.is_identical() {
+        return format!("Files ({label}) are identical.");
+    }
+
+    let mut out = String::with_capacity(4096);
+    out.push_str(&format!(
+        "--- {label} (left)\n+++ {label} (right)\n# Stats: +{} -{} ~{} (hunks: {})\n",
+        diff.stats.added_lines,
+        diff.stats.removed_lines,
+        diff.stats.modified_lines,
+        diff.stats.hunk_count
+    ));
+
+    let mut emitted_lines = 0usize;
+    let mut truncated = false;
+
+    for row in &diff.rows {
+        if row.kind == DiffKind::Unchanged {
+            continue;
+        }
+        if emitted_lines >= AI_EXCERPT_MAX_LINES || out.len() >= AI_EXCERPT_MAX_BYTES {
+            truncated = true;
+            break;
+        }
+        match row.kind {
+            DiffKind::Removed => {
+                if let Some(l) = row.left_text.as_deref() {
+                    out.push('-');
+                    out.push_str(l);
+                    out.push('\n');
+                    emitted_lines += 1;
+                }
+            }
+            DiffKind::Added => {
+                if let Some(r) = row.right_text.as_deref() {
+                    out.push('+');
+                    out.push_str(r);
+                    out.push('\n');
+                    emitted_lines += 1;
+                }
+            }
+            DiffKind::Modified | DiffKind::Moved | DiffKind::Conflict => {
+                if let Some(l) = row.left_text.as_deref() {
+                    out.push('-');
+                    out.push_str(l);
+                    out.push('\n');
+                    emitted_lines += 1;
+                }
+                if emitted_lines < AI_EXCERPT_MAX_LINES
+                    && out.len() < AI_EXCERPT_MAX_BYTES
+                    && let Some(r) = row.right_text.as_deref()
+                {
+                    out.push('+');
+                    out.push_str(r);
+                    out.push('\n');
+                    emitted_lines += 1;
+                }
+            }
+            DiffKind::Unchanged => {}
+        }
+    }
+
+    if out.len() > AI_EXCERPT_MAX_BYTES {
+        let mut end = AI_EXCERPT_MAX_BYTES;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        truncated = true;
+    }
+    if truncated {
+        out.push_str("\n... [diff excerpt truncated to stay bounded]\n");
+    }
+    out
 }
 
 fn strip_single_compression_suffix(filename: &str) -> &str {

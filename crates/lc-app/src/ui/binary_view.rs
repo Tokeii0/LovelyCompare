@@ -25,6 +25,8 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -57,6 +59,7 @@ use crate::ui::{
 const SECTION_ROW_HEIGHT_PX: f32 = 34.0;
 const SYMBOL_ROW_HEIGHT_PX: f32 = 28.0;
 const STRING_ROW_HEIGHT_PX: f32 = 28.0;
+const SEARCH_DEBOUNCE_MS: u64 = 140;
 
 const BINARY_PICK_FILTERS: &[FileFilter] = &[
     FileFilter::new(
@@ -198,10 +201,16 @@ pub struct BinaryView {
 
     report: Option<BinaryCompareReport>,
     filtered_section_indices: Vec<usize>,
+    cached_sections_segments: Arc<[DiffTrackSegment]>,
     all_symbol_rows: Vec<SymbolDisplayRow>,
     filtered_symbol_indices: Vec<usize>,
+    cached_symbols_segments: Arc<[DiffTrackSegment]>,
     all_string_rows: Vec<StringDisplayRow>,
     filtered_string_indices: Vec<usize>,
+    cached_strings_segments: Arc<[DiffTrackSegment]>,
+
+    symbol_search_gen: u64,
+    string_search_gen: u64,
 
     sections_scroll: UniformListScrollHandle,
     sections_scrollbar_state: DiffScrollbarState,
@@ -277,21 +286,29 @@ impl BinaryView {
         let sub_sym_search = cx.subscribe_in(
             &symbol_search_input,
             window,
-            |this, _, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+            |this, _, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
                     this.rebuild_symbol_indices(cx);
                     cx.notify();
                 }
+                InputEvent::Change => {
+                    this.schedule_symbol_search_rebuild(cx);
+                }
+                _ => {}
             },
         );
         let sub_str_search = cx.subscribe_in(
             &string_search_input,
             window,
-            |this, _, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+            |this, _, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
                     this.rebuild_string_indices(cx);
                     cx.notify();
                 }
+                InputEvent::Change => {
+                    this.schedule_string_search_rebuild(cx);
+                }
+                _ => {}
             },
         );
 
@@ -317,10 +334,15 @@ impl BinaryView {
             demo_swapped: false,
             report: None,
             filtered_section_indices: Vec::new(),
+            cached_sections_segments: Arc::from([]),
             all_symbol_rows: Vec::new(),
             filtered_symbol_indices: Vec::new(),
+            cached_symbols_segments: Arc::from([]),
             all_string_rows: Vec::new(),
             filtered_string_indices: Vec::new(),
+            cached_strings_segments: Arc::from([]),
+            symbol_search_gen: 0,
+            string_search_gen: 0,
             sections_scroll: UniformListScrollHandle::new(),
             sections_scrollbar_state: DiffScrollbarState::new(),
             symbols_scroll: UniformListScrollHandle::new(),
@@ -724,9 +746,46 @@ impl BinaryView {
         });
     }
 
+    fn schedule_symbol_search_rebuild(&mut self, cx: &mut Context<Self>) {
+        self.symbol_search_gen = self.symbol_search_gen.wrapping_add(1);
+        let generation = self.symbol_search_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.symbol_search_gen != generation {
+                    return;
+                }
+                view.rebuild_symbol_indices(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_string_search_rebuild(&mut self, cx: &mut Context<Self>) {
+        self.string_search_gen = self.string_search_gen.wrapping_add(1);
+        let generation = self.string_search_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.string_search_gen != generation {
+                    return;
+                }
+                view.rebuild_string_indices(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn rebuild_section_indices(&mut self) {
         let Some(report) = &self.report else {
             self.filtered_section_indices.clear();
+            self.cached_sections_segments = Arc::from([]);
             return;
         };
         self.filtered_section_indices = report
@@ -745,9 +804,35 @@ impl BinaryView {
             })
             .map(|(ix, _)| ix)
             .collect();
+
+        let sec_count = self.filtered_section_indices.len();
+        let mut sec_segments = segments_from_statuses(
+            sec_count,
+            self.filtered_section_indices.iter().map(|&idx| {
+                report
+                    .section_diffs
+                    .get(idx)
+                    .and_then(|s| DiffTrackKind::from_diff_kind(s.status))
+            }),
+        );
+        for (pos, &idx) in self.filtered_section_indices.iter().enumerate() {
+            if report
+                .section_diffs
+                .get(idx)
+                .is_some_and(|s| s.packing_alert)
+            {
+                sec_segments.push(DiffTrackSegment::point_at(
+                    pos,
+                    sec_count,
+                    DiffTrackKind::Warning,
+                ));
+            }
+        }
+        self.cached_sections_segments = sec_segments.into();
     }
 
     fn rebuild_symbol_indices(&mut self, cx: &App) {
+        self.symbol_search_gen = self.symbol_search_gen.wrapping_add(1);
         let query = self
             .symbol_search_input
             .read(cx)
@@ -782,9 +867,21 @@ impl BinaryView {
             })
             .map(|(ix, _)| ix)
             .collect();
+
+        let sym_count = self.filtered_symbol_indices.len();
+        self.cached_symbols_segments = segments_from_statuses(
+            sym_count,
+            self.filtered_symbol_indices.iter().map(|&idx| {
+                self.all_symbol_rows
+                    .get(idx)
+                    .and_then(|r| DiffTrackKind::from_diff_kind(r.status))
+            }),
+        )
+        .into();
     }
 
     fn rebuild_string_indices(&mut self, cx: &App) {
+        self.string_search_gen = self.string_search_gen.wrapping_add(1);
         let query = self
             .string_search_input
             .read(cx)
@@ -818,11 +915,26 @@ impl BinaryView {
             })
             .map(|(ix, _)| ix)
             .collect();
+
+        let str_count = self.filtered_string_indices.len();
+        self.cached_strings_segments = segments_from_statuses(
+            str_count,
+            self.filtered_string_indices.iter().map(|&idx| {
+                self.all_string_rows.get(idx).and_then(|r| {
+                    if r.entry.ioc_kind.is_some() && r.status == DiffKind::Unchanged {
+                        Some(DiffTrackKind::Warning)
+                    } else {
+                        DiffTrackKind::from_diff_kind(r.status)
+                    }
+                })
+            }),
+        )
+        .into();
     }
 
     fn export_report(&self, format: ExportFormat, window: &Window, cx: &mut Context<Self>) {
         let i18n = self.rt.i18n();
-        let Some(report) = &self.report else {
+        let Some(report) = self.report.clone() else {
             cx.emit(ViewEvent::Toast {
                 is_error: true,
                 message: i18n
@@ -835,36 +947,24 @@ impl BinaryView {
             return;
         };
 
-        let (ext, filters, title, content_res) = match format {
+        let theme_id = self.rt.theme_id;
+        let locale = self.rt.locale;
+        let (ext, filters, title) = match format {
             ExportFormat::Html => (
                 "html",
                 HTML_SAVE_FILTERS,
                 i18n.pick("保存 HTML 二进制取证报告", "Save HTML Binary Forensic Report"),
-                Ok(export_binary_html(report, self.rt.theme_id, self.rt.locale)),
             ),
             ExportFormat::Markdown => (
                 "md",
                 MD_SAVE_FILTERS,
                 i18n.pick("保存 Markdown 二进制取证报告", "Save Markdown Binary Forensic Report"),
-                Ok(export_binary_markdown(report)),
             ),
             ExportFormat::Json => (
                 "json",
                 JSON_SAVE_FILTERS,
                 i18n.pick("保存 JSON 二进制取证报告", "Save JSON Binary Forensic Report"),
-                export_binary_json(report),
             ),
-        };
-
-        let content = match content_res {
-            Ok(c) => c,
-            Err(err) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: format!("Export serialization failed: {err}"),
-                });
-                return;
-            }
         };
 
         let slug = sanitize_filename_slug(&report.right.file_name);
@@ -879,33 +979,53 @@ impl BinaryView {
             filters,
             window,
             cx,
-            move |this, out_path, _window, cx| {
-                let i18n = this.rt.i18n();
-                match std::fs::write(&out_path, content) {
-                    Ok(()) => {
-                        let msg = format!(
-                            "{}: {}",
-                            i18n.pick("已导出二进制取证报告", "Exported binary forensic report"),
-                            out_path.display()
-                        );
-                        cx.emit(ViewEvent::LogOperation(msg.clone()));
-                        cx.emit(ViewEvent::Toast {
-                            is_error: false,
-                            message: msg,
-                        });
-                    }
-                    Err(err) => {
-                        let msg = format!(
-                            "{}: {err}",
-                            i18n.pick("导出写入失败", "Report export failed")
-                        );
-                        cx.emit(ViewEvent::LogOperation(msg.clone()));
-                        cx.emit(ViewEvent::Toast {
-                            is_error: true,
-                            message: msg,
-                        });
-                    }
-                }
+            move |_this, out_path, _window, cx| {
+                let bg = cx.background_executor().spawn(async move {
+                    let content_res: Result<String, String> = match format {
+                        ExportFormat::Html => Ok(export_binary_html(&report, theme_id, locale)),
+                        ExportFormat::Markdown => Ok(export_binary_markdown(&report)),
+                        ExportFormat::Json => {
+                            export_binary_json(&report).map_err(|e| format!("Export serialization failed: {e}"))
+                        }
+                    };
+                    content_res
+                        .and_then(|content| {
+                            std::fs::write(&out_path, content).map_err(|e| e.to_string())
+                        })
+                        .map(|()| out_path)
+                });
+                cx.spawn(async move |this, cx| {
+                    let res = bg.await;
+                    let _ = this.update(cx, |this, cx| {
+                        let i18n = this.rt.i18n();
+                        match res {
+                            Ok(out_path) => {
+                                let msg = format!(
+                                    "{}: {}",
+                                    i18n.pick("已导出二进制取证报告", "Exported binary forensic report"),
+                                    out_path.display()
+                                );
+                                cx.emit(ViewEvent::LogOperation(msg.clone()));
+                                cx.emit(ViewEvent::Toast {
+                                    is_error: false,
+                                    message: msg,
+                                });
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "{}: {err}",
+                                    i18n.pick("导出写入失败", "Report export failed")
+                                );
+                                cx.emit(ViewEvent::LogOperation(msg.clone()));
+                                cx.emit(ViewEvent::Toast {
+                                    is_error: true,
+                                    message: msg,
+                                });
+                            }
+                        }
+                    });
+                })
+                .detach();
             },
         );
     }
@@ -2369,28 +2489,6 @@ impl BinaryView {
                             .into_any_element()
                     } else {
                         let sec_count = self.filtered_section_indices.len();
-                        let mut sec_segments = segments_from_statuses(
-                            sec_count,
-                            self.filtered_section_indices.iter().map(|&idx| {
-                                report
-                                    .section_diffs
-                                    .get(idx)
-                                    .and_then(|s| DiffTrackKind::from_diff_kind(s.status))
-                            }),
-                        );
-                        for (pos, &idx) in self.filtered_section_indices.iter().enumerate() {
-                            if report
-                                .section_diffs
-                                .get(idx)
-                                .is_some_and(|s| s.packing_alert)
-                            {
-                                sec_segments.push(DiffTrackSegment::point_at(
-                                    pos,
-                                    sec_count,
-                                    DiffTrackKind::Warning,
-                                ));
-                            }
-                        }
                         h_flex()
                             .size_full()
                             .overflow_hidden()
@@ -2415,7 +2513,7 @@ impl BinaryView {
                                 &self.sections_scrollbar_state,
                                 sec_count,
                                 SECTION_ROW_HEIGHT_PX,
-                                sec_segments,
+                                self.cached_sections_segments.clone(),
                                 None,
                                 &c,
                                 cx,
@@ -2804,14 +2902,6 @@ impl BinaryView {
                             .into_any_element()
                     } else {
                         let sym_count = self.filtered_symbol_indices.len();
-                        let sym_segments = segments_from_statuses(
-                            sym_count,
-                            self.filtered_symbol_indices.iter().map(|&idx| {
-                                self.all_symbol_rows
-                                    .get(idx)
-                                    .and_then(|r| DiffTrackKind::from_diff_kind(r.status))
-                            }),
-                        );
                         h_flex()
                             .size_full()
                             .overflow_hidden()
@@ -2836,7 +2926,7 @@ impl BinaryView {
                                 &self.symbols_scrollbar_state,
                                 sym_count,
                                 SYMBOL_ROW_HEIGHT_PX,
-                                sym_segments,
+                                self.cached_symbols_segments.clone(),
                                 None,
                                 &c,
                                 cx,
@@ -3142,18 +3232,6 @@ impl BinaryView {
                             .into_any_element()
                     } else {
                         let str_count = self.filtered_string_indices.len();
-                        let str_segments = segments_from_statuses(
-                            str_count,
-                            self.filtered_string_indices.iter().map(|&idx| {
-                                self.all_string_rows.get(idx).and_then(|r| {
-                                    if r.entry.ioc_kind.is_some() && r.status == DiffKind::Unchanged {
-                                        Some(DiffTrackKind::Warning)
-                                    } else {
-                                        DiffTrackKind::from_diff_kind(r.status)
-                                    }
-                                })
-                            }),
-                        );
                         h_flex()
                             .size_full()
                             .overflow_hidden()
@@ -3178,7 +3256,7 @@ impl BinaryView {
                                 &self.strings_scrollbar_state,
                                 str_count,
                                 STRING_ROW_HEIGHT_PX,
-                                str_segments,
+                                self.cached_strings_segments.clone(),
                                 None,
                                 &c,
                                 cx,

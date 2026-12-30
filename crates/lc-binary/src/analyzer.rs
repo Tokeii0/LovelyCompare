@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::fs::File;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -15,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use zip::ZipArchive;
 
-use crate::ipa::{IpaMetadata, analyze_ipa_zip};
-use crate::jar::{JarMetadata, analyze_jar_zip};
+use crate::ipa::{IpaMetadata, analyze_ipa_zip_with_archive};
+use crate::jar::{JarMetadata, analyze_jar_zip_with_archive};
 use crate::strings::{StringsConfig, StringsSummary, extract_strings};
 use crate::{BinaryError, BinaryResult};
 
@@ -274,17 +275,33 @@ pub(crate) struct MachOParsedPart {
 }
 
 /// Compute Shannon entropy in bits per byte (`0.0..=8.0`) over `bytes`.
+///
+/// Uses a 4-way unrolled byte histogram to avoid CPU store-to-load forwarding stalls on
+/// zero-padded executable sections.
 pub fn shannon_entropy(bytes: &[u8]) -> f64 {
     if bytes.is_empty() {
         return 0.0;
     }
-    let mut counts = [0u64; 256];
-    for &b in bytes {
-        counts[usize::from(b)] += 1;
+    let mut c0 = [0u64; 256];
+    let mut c1 = [0u64; 256];
+    let mut c2 = [0u64; 256];
+    let mut c3 = [0u64; 256];
+
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for &[b0, b1, b2, b3] in chunks {
+        c0[usize::from(b0)] += 1;
+        c1[usize::from(b1)] += 1;
+        c2[usize::from(b2)] += 1;
+        c3[usize::from(b3)] += 1;
     }
+    for &b in rem {
+        c0[usize::from(b)] += 1;
+    }
+
     let len = bytes.len() as f64;
     let mut entropy = 0.0f64;
-    for &c in &counts {
+    for i in 0..256 {
+        let c = c0[i] + c1[i] + c2[i] + c3[i];
         if c > 0 {
             let p = c as f64 / len;
             entropy -= p * p.log2();
@@ -303,21 +320,40 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Compute lowercase hexadecimal BLAKE3 digest of `bytes`.
+/// Compute lowercase hexadecimal BLAKE3 digest of `bytes` (multi-threaded via rayon for >= 128 KiB).
 pub fn blake3_hex(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+    const PARALLEL_THRESHOLD: usize = 128 * 1024;
+    if bytes.len() >= PARALLEL_THRESHOLD {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(bytes);
+        hasher.finalize().to_hex().to_string()
+    } else {
+        blake3::hash(bytes).to_hex().to_string()
+    }
 }
 
 /// Read a binary or package file from disk and perform full multi-format forensic analysis.
+///
+/// Uses memory-mapped I/O (`memmap2::Mmap`) when available, falling back cleanly to `std::fs::read`.
 pub fn analyze_binary_file(path: impl AsRef<Path>) -> BinaryResult<BinaryAnalysis> {
     let path_ref = path.as_ref();
-    let bytes = std::fs::read(path_ref)?;
     let file_name = path_ref
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("binary")
         .to_string();
-    let mut analysis = analyze_binary_bytes(&file_name, &bytes)?;
+
+    let file = File::open(path_ref)?;
+    let meta = file.metadata()?;
+    let mut analysis = if meta.len() == 0 {
+        analyze_binary_bytes(&file_name, &[])?
+    } else if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+        // SAFETY: Read-only mapping held exclusively for this synchronous analysis call.
+        analyze_binary_bytes(&file_name, &mmap)?
+    } else {
+        let bytes = std::fs::read(path_ref)?;
+        analyze_binary_bytes(&file_name, &bytes)?
+    };
     analysis.file_path = Some(path_ref.display().to_string());
     Ok(analysis)
 }
@@ -339,12 +375,34 @@ pub fn analyze_binary_bytes_with_config(
         ));
     }
 
-    let sha256 = sha256_hex(bytes);
-    let blake3 = blake3_hex(bytes);
-    let overall_entropy = shannon_entropy(bytes);
     let file_size = bytes.len() as u64;
 
-    let detected = detect_format(file_name, bytes);
+    // Detect format first (opening any ZIP archive ONCE so JAR/WAR/IPA do not re-parse central dir).
+    let (detected, opened_zip) = detect_format_with_zip(file_name, bytes);
+    let is_zip_package = matches!(
+        detected,
+        BinaryFormat::Jar | BinaryFormat::War | BinaryFormat::Ipa
+    );
+
+    // Compute SHA-256, BLAKE3 (parallelized on large buffers), and Shannon entropy (skipped for
+    // compressed ZIP containers JAR/WAR/IPA where whole-archive entropy is always ~7.99 and unused).
+    const PARALLEL_HASH_THRESHOLD: usize = 128 * 1024;
+    let (sha256, blake3, overall_entropy) = if bytes.len() >= PARALLEL_HASH_THRESHOLD {
+        if is_zip_package {
+            let (s, b) = rayon::join(|| sha256_hex(bytes), || blake3_hex(bytes));
+            (s, b, 0.0)
+        } else {
+            let ((s, b), e) = rayon::join(
+                || rayon::join(|| sha256_hex(bytes), || blake3_hex(bytes)),
+                || shannon_entropy(bytes),
+            );
+            (s, b, e)
+        }
+    } else if is_zip_package {
+        (sha256_hex(bytes), blake3_hex(bytes), 0.0)
+    } else {
+        (sha256_hex(bytes), blake3_hex(bytes), shannon_entropy(bytes))
+    };
 
     match detected {
         BinaryFormat::Pe => analyze_pe(
@@ -393,7 +451,7 @@ pub fn analyze_binary_bytes_with_config(
             })
         }
         BinaryFormat::Ipa => {
-            let parsed = analyze_ipa_zip(bytes, strings_config)?;
+            let parsed = analyze_ipa_zip_with_archive(bytes, opened_zip, strings_config)?;
             let high_entropy_packed = parsed.sections.iter().any(|s| s.high_entropy_packed);
             let architectures = if parsed.architectures.is_empty() {
                 vec!["iOS".to_string()]
@@ -425,7 +483,7 @@ pub fn analyze_binary_bytes_with_config(
             })
         }
         BinaryFormat::Jar | BinaryFormat::War => {
-            let parsed = analyze_jar_zip(file_name, bytes, strings_config)?;
+            let parsed = analyze_jar_zip_with_archive(file_name, bytes, opened_zip, strings_config)?;
             let format = if parsed.metadata.is_war {
                 BinaryFormat::War
             } else {
@@ -509,15 +567,22 @@ pub fn analyze_binary_bytes_with_config(
 
 /// Auto-detect binary/package format from magic bytes and (for ZIP archives) internal layout.
 pub fn detect_format(file_name: &str, bytes: &[u8]) -> BinaryFormat {
+    detect_format_with_zip(file_name, bytes).0
+}
+
+fn detect_format_with_zip<'a>(
+    file_name: &str,
+    bytes: &'a [u8],
+) -> (BinaryFormat, Option<ZipArchive<Cursor<&'a [u8]>>>) {
     if bytes.len() >= 4 {
         // ELF magic: 0x7F 'E' 'L' 'F'
         if &bytes[0..4] == b"\x7fELF" {
-            return BinaryFormat::Elf;
+            return (BinaryFormat::Elf, None);
         }
         // ZIP archive (PK\x03\x04, PK\x05\x06, PK\x07\x08) -> distinguish IPA / WAR / JAR
         if &bytes[0..2] == b"PK" && matches!(bytes[2..4], [0x03, 0x04] | [0x05, 0x06] | [0x07, 0x08])
         {
-            return detect_zip_package_format(file_name, bytes);
+            return detect_zip_package_format_with_archive(file_name, bytes);
         }
         // Mach-O single & Universal Fat magics
         let be_magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -525,27 +590,30 @@ pub fn detect_format(file_name: &str, bytes: &[u8]) -> BinaryFormat {
             be_magic,
             0xFEED_FACE | 0xCEFA_EDFE | 0xFEED_FACF | 0xCFFA_EDFE
         ) {
-            return BinaryFormat::MachO;
+            return (BinaryFormat::MachO, None);
         }
         if be_magic == 0xCAFE_BABE && bytes.len() >= 8 {
             // Disambiguate Mach-O Universal Fat (`nfat_arch` small, typically 1..=20) vs Java `.class`
             // (bytes 6..8 = major version >= 45).
             let second_u32 = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
             if (1..=32).contains(&second_u32) {
-                return BinaryFormat::MachO;
+                return (BinaryFormat::MachO, None);
             }
         }
     }
 
     // Windows PE: starts with "MZ"
     if bytes.len() >= 2 && &bytes[0..2] == b"MZ" {
-        return BinaryFormat::Pe;
+        return (BinaryFormat::Pe, None);
     }
 
-    BinaryFormat::Unknown
+    (BinaryFormat::Unknown, None)
 }
 
-fn detect_zip_package_format(file_name: &str, bytes: &[u8]) -> BinaryFormat {
+fn detect_zip_package_format_with_archive<'a>(
+    file_name: &str,
+    bytes: &'a [u8],
+) -> (BinaryFormat, Option<ZipArchive<Cursor<&'a [u8]>>>) {
     let lower = file_name.to_ascii_lowercase();
     if let Ok(archive) = ZipArchive::new(Cursor::new(bytes)) {
         let mut has_ipa_payload = false;
@@ -569,17 +637,17 @@ fn detect_zip_package_format(file_name: &str, bytes: &[u8]) -> BinaryFormat {
         }
 
         if has_ipa_payload {
-            return BinaryFormat::Ipa;
+            return (BinaryFormat::Ipa, Some(archive));
         }
         if has_web_inf || lower.ends_with(".war") {
-            return BinaryFormat::War;
+            return (BinaryFormat::War, Some(archive));
         }
         if has_jar_markers || lower.ends_with(".jar") {
-            return BinaryFormat::Jar;
+            return (BinaryFormat::Jar, Some(archive));
         }
     }
 
-    if lower.ends_with(".ipa") {
+    let fmt = if lower.ends_with(".ipa") {
         BinaryFormat::Ipa
     } else if lower.ends_with(".war") {
         BinaryFormat::War
@@ -587,7 +655,8 @@ fn detect_zip_package_format(file_name: &str, bytes: &[u8]) -> BinaryFormat {
         BinaryFormat::Jar
     } else {
         BinaryFormat::Unknown
-    }
+    };
+    (fmt, None)
 }
 
 // ============================================================================
@@ -1163,7 +1232,11 @@ fn parse_vs_version_info_blob(blob: &[u8]) -> Option<PeVersionInfo> {
         pv_ls & 0xFFFF
     );
 
-    let strings = scan_pe_version_strings(blob);
+    // Restrict version-string scan to a 4-byte-aligned ±16 KiB window around VS_FFI_SIG so
+    // fallback `.rsrc` scans never sweep multi-megabyte icon/resource sections 10× linearly.
+    let window_start = pos.saturating_sub(16 * 1024) & !3;
+    let window_end = pos.saturating_add(16 * 1024).min(blob.len());
+    let strings = scan_pe_version_strings(&blob[window_start..window_end]);
 
     Some(PeVersionInfo {
         file_version: Some(file_version),

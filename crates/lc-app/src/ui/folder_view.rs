@@ -37,8 +37,8 @@ use crate::i18n::I18n;
 use crate::state::TabKind;
 use crate::theme::DiffThemeColors;
 use crate::ui::diff_scrollbar::{
-    DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
-    segments_from_statuses,
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
+    render_diff_scrollbar, segments_from_statuses,
 };
 use crate::ui::file_picker;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -92,7 +92,7 @@ pub struct FolderView {
     pub rt: ViewRuntimeContext,
     pub is_sync_mode: bool,
     pub last_compare: Option<FolderCompareResult>,
-    pub pending_sync_plan: Option<SyncPlan>,
+    pub pending_sync_plan: Option<Arc<SyncPlan>>,
 
     // Persistent GPUI Kit input states
     left_input: Entity<InputState>,
@@ -110,8 +110,12 @@ pub struct FolderView {
 
     // Tree navigation & virtual list cache
     collapsed_dirs: HashSet<String>,
+    archive_rel_paths: HashSet<String>,
     visible_rows: Vec<VisibleTreeRow>,
+    cached_list_segments: Arc<[DiffTrackSegment]>,
+    cached_modal_segments: Arc<[DiffTrackSegment]>,
     selected_path: Option<String>,
+    selected_visible_ix: Option<usize>,
     list_scroll: UniformListScrollHandle,
     list_scrollbar_state: DiffScrollbarState,
     modal_scroll: UniformListScrollHandle,
@@ -209,8 +213,12 @@ impl FolderView {
             use_trash,
             show_sync_bar: is_sync_mode,
             collapsed_dirs: HashSet::new(),
+            archive_rel_paths: HashSet::new(),
             visible_rows: Vec::new(),
+            cached_list_segments: Arc::from([]),
+            cached_modal_segments: Arc::from([]),
             selected_path: None,
+            selected_visible_ix: None,
             list_scroll: UniformListScrollHandle::new(),
             list_scrollbar_state: DiffScrollbarState::new(),
             modal_scroll: UniformListScrollHandle::new(),
@@ -295,11 +303,7 @@ impl FolderView {
     }
 
     fn build_router(&self) -> VfsRouter {
-        let router = VfsRouter::new();
-        for profile in &self.rt.sftp_profiles {
-            router.sftp().register_profile(profile.clone());
-        }
-        router
+        self.rt.vfs_router.clone()
     }
 
     fn current_scan_options(&self, cx: &App) -> ScanOptions {
@@ -397,6 +401,7 @@ impl FolderView {
         self.is_scanning = true;
         self.last_error = None;
         self.pending_sync_plan = None;
+        self.cached_modal_segments = Arc::from([]);
 
         let i18n = self.rt.i18n();
         cx.emit(ViewEvent::UpdateStatus {
@@ -417,7 +422,19 @@ impl FolderView {
         let options = self.current_scan_options(cx);
 
         let bg = cx.background_executor().spawn(async move {
-            compare_folders_with_router(&left_uri, &right_uri, &router, &options, |_| {}, &cancel)
+            let compare = compare_folders_with_router(
+                &left_uri,
+                &right_uri,
+                &router,
+                &options,
+                |_| {},
+                &cancel,
+            )?;
+            // Precompute archive detection (including local magic-byte sniffing) ONCE off
+            // the UI thread so collapse/expand/filter never touches the filesystem.
+            let mut archive_rel_paths = HashSet::new();
+            collect_archive_rel_paths(&compare.root, &mut archive_rel_paths);
+            Ok::<_, lc_vfs::VfsError>((compare, archive_rel_paths))
         });
 
         cx.spawn(async move |this, cx| {
@@ -429,8 +446,8 @@ impl FolderView {
                 view.is_scanning = false;
                 let i18n = view.rt.i18n();
                 match result {
-                    Ok(compare) => {
-                        view.apply_compare_result(compare, None, cx);
+                    Ok((compare, archive_rel_paths)) => {
+                        view.apply_compare_result(compare, archive_rel_paths, None, cx);
                     }
                     Err(lc_vfs::VfsError::Cancelled) => {
                         let msg = i18n.pick("已取消目录扫描", "Folder scan cancelled").to_string();
@@ -545,6 +562,7 @@ impl FolderView {
     fn apply_compare_result(
         &mut self,
         compare: FolderCompareResult,
+        archive_rel_paths: HashSet<String>,
         watch_changed_count: Option<usize>,
         cx: &mut Context<Self>,
     ) {
@@ -607,6 +625,7 @@ impl FolderView {
         {
             self.collapsed_dirs.insert("_oci_rootfs".to_string());
         }
+        self.archive_rel_paths = archive_rel_paths;
         self.last_compare = Some(compare);
         self.rebuild_visible_rows();
 
@@ -760,6 +779,7 @@ impl FolderView {
                     .timer(Duration::from_millis(180))
                     .await;
                 let mut keep_going = false;
+                let mut watch_event: Option<(WatchEvent, usize)> = None;
                 let updated = this.update(cx, |view, cx| {
                     if view.watch_generation != generation {
                         return;
@@ -780,11 +800,34 @@ impl FolderView {
                         latest = Some(ev);
                     }
                     if let Some(ev) = latest {
-                        view.watch_event_count += drained;
-                        view.apply_compare_result(ev.diff_tree, Some(ev.changed_paths.len()), cx);
-                        cx.notify();
+                        watch_event = Some((ev, drained));
                     }
                 });
+                if let Some((ev, drained)) = watch_event {
+                    let changed_len = ev.changed_paths.len();
+                    let diff_tree = ev.diff_tree;
+                    let (diff_tree, archive_rel_paths) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut archives = HashSet::new();
+                            collect_archive_rel_paths(&diff_tree.root, &mut archives);
+                            (diff_tree, archives)
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.watch_generation != generation {
+                            return;
+                        }
+                        view.watch_event_count += drained;
+                        view.apply_compare_result(
+                            diff_tree,
+                            archive_rel_paths,
+                            Some(changed_len),
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                }
                 if updated.is_err() || !keep_going {
                     break;
                 }
@@ -798,6 +841,8 @@ impl FolderView {
     fn rebuild_visible_rows(&mut self) {
         self.visible_rows.clear();
         let Some(compare) = &self.last_compare else {
+            self.cached_list_segments = Arc::from([]);
+            self.selected_visible_ix = None;
             return;
         };
         for child in &compare.root.children {
@@ -805,10 +850,17 @@ impl FolderView {
                 child,
                 0,
                 &self.collapsed_dirs,
+                &self.archive_rel_paths,
                 self.status_filter,
                 &mut self.visible_rows,
             );
         }
+        self.cached_list_segments = build_folder_list_segments(&self.visible_rows);
+        self.selected_visible_ix = self.selected_path.as_deref().and_then(|sel| {
+            self.visible_rows
+                .iter()
+                .position(|r| r.relative_path == sel)
+        });
     }
 
     fn toggle_dir_collapse(&mut self, rel_path: &str, cx: &mut Context<Self>) {
@@ -1009,6 +1061,12 @@ impl FolderView {
     }
 
     fn selected_row(&self) -> Option<&VisibleTreeRow> {
+        if let Some(ix) = self.selected_visible_ix
+            && let Some(row) = self.visible_rows.get(ix)
+            && self.selected_path.as_deref() == Some(row.relative_path.as_str())
+        {
+            return Some(row);
+        }
         let sel = self.selected_path.as_deref()?;
         self.visible_rows.iter().find(|r| r.relative_path == sel)
     }
@@ -1188,7 +1246,8 @@ impl FolderView {
             "[Dry-Run] {}",
             plan.format_preview()
         )));
-        self.pending_sync_plan = Some(plan);
+        self.cached_modal_segments = build_sync_modal_segments(&plan);
+        self.pending_sync_plan = Some(Arc::new(plan));
         self.show_sync_bar = true;
         cx.notify();
     }
@@ -1197,9 +1256,10 @@ impl FolderView {
         if self.is_syncing {
             return;
         }
-        let Some(mut plan) = self.pending_sync_plan.clone() else {
+        let Some(plan_arc) = self.pending_sync_plan.as_ref() else {
             return;
         };
+        let mut plan = (**plan_arc).clone();
         // Explicit user confirmation of the mandatory Dry-Run preview.
         plan.confirm_preview();
 
@@ -1224,6 +1284,7 @@ impl FolderView {
                         let summary = format_sync_report(&report, i18n);
                         view.last_sync_summary = Some(summary.clone());
                         view.pending_sync_plan = None;
+                        view.cached_modal_segments = Arc::from([]);
                         cx.emit(ViewEvent::LogOperation(summary.clone()));
                         cx.emit(ViewEvent::Toast {
                             is_error: report.failed > 0,
@@ -2172,28 +2233,9 @@ impl FolderView {
                 .into_any_element();
         }
 
-        let segments = segments_from_statuses(
-            row_count,
-            self.visible_rows.iter().map(|r| match r.status {
-                ItemStatus::LeftOnly => Some(DiffTrackKind::Removed),
-                ItemStatus::RightOnly => Some(DiffTrackKind::Added),
-                ItemStatus::LeftNewer
-                | ItemStatus::RightNewer
-                | ItemStatus::Different
-                | ItemStatus::BinaryDifferent => Some(DiffTrackKind::Modified),
-                ItemStatus::Error => Some(DiffTrackKind::Conflict),
-                ItemStatus::Equal
-                | ItemStatus::ContentEqual
-                | ItemStatus::Pending
-                | ItemStatus::Filtered => None,
-            }),
-        );
-        let cursor_ratio = self.selected_path.as_deref().and_then(|sel| {
-            self.visible_rows
-                .iter()
-                .position(|r| r.relative_path == sel)
-                .map(|ix| ((ix as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0))
-        });
+        let cursor_ratio = self
+            .selected_visible_ix
+            .map(|ix| ((ix as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0));
 
         h_flex()
             .flex_1()
@@ -2476,6 +2518,7 @@ impl FolderView {
                             MouseButton::Left,
                             cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
                                 view.selected_path = Some(row_for_click.relative_path.clone());
+                                view.selected_visible_ix = Some(idx);
                                 if ev.click_count >= 2 {
                                     view.open_row_compare(&row_for_click, cx);
                                 } else {
@@ -2568,7 +2611,7 @@ impl FolderView {
                 &self.list_scrollbar_state,
                 row_count,
                 28.0,
-                segments,
+                Arc::clone(&self.cached_list_segments),
                 cursor_ratio,
                 &c,
                 cx,
@@ -2669,6 +2712,7 @@ impl FolderView {
                                     .disabled(self.is_syncing)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pending_sync_plan = None;
+                                        this.cached_modal_segments = Arc::from([]);
                                         cx.notify();
                                     })),
                             ),
@@ -2760,22 +2804,6 @@ impl FolderView {
                             )
                             .into_any_element()
                     } else {
-                        let modal_segments = segments_from_statuses(
-                            action_count,
-                            plan.actions.iter().map(|a| match a.kind {
-                                SyncActionKind::CopyToRight
-                                | SyncActionKind::CopyToLeft
-                                | SyncActionKind::CreateDirRight
-                                | SyncActionKind::CreateDirLeft => Some(DiffTrackKind::Added),
-                                SyncActionKind::UpdateRight | SyncActionKind::UpdateLeft => {
-                                    Some(DiffTrackKind::Modified)
-                                }
-                                SyncActionKind::DeleteRight | SyncActionKind::DeleteLeft => {
-                                    Some(DiffTrackKind::Removed)
-                                }
-                                SyncActionKind::Conflict => Some(DiffTrackKind::Conflict),
-                            }),
-                        );
                         h_flex()
                             .h(px(240.))
                             .w_full()
@@ -2860,7 +2888,7 @@ impl FolderView {
                                 &self.modal_scrollbar_state,
                                 action_count,
                                 28.0,
-                                modal_segments,
+                                Arc::clone(&self.cached_modal_segments),
                                 None,
                                 &c,
                                 cx,
@@ -2903,6 +2931,7 @@ impl FolderView {
                                             .disabled(self.is_syncing)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pending_sync_plan = None;
+                                                this.cached_modal_segments = Arc::from([]);
                                                 cx.notify();
                                             })),
                                     )
@@ -3001,10 +3030,65 @@ impl Render for FolderView {
     }
 }
 
+fn build_folder_list_segments(rows: &[VisibleTreeRow]) -> Arc<[DiffTrackSegment]> {
+    Arc::from(segments_from_statuses(
+        rows.len(),
+        rows.iter().map(|r| match r.status {
+            ItemStatus::LeftOnly => Some(DiffTrackKind::Removed),
+            ItemStatus::RightOnly => Some(DiffTrackKind::Added),
+            ItemStatus::LeftNewer
+            | ItemStatus::RightNewer
+            | ItemStatus::Different
+            | ItemStatus::BinaryDifferent => Some(DiffTrackKind::Modified),
+            ItemStatus::Error => Some(DiffTrackKind::Conflict),
+            ItemStatus::Equal
+            | ItemStatus::ContentEqual
+            | ItemStatus::Pending
+            | ItemStatus::Filtered => None,
+        }),
+    ))
+}
+
+fn build_sync_modal_segments(plan: &SyncPlan) -> Arc<[DiffTrackSegment]> {
+    Arc::from(segments_from_statuses(
+        plan.actions.len(),
+        plan.actions.iter().map(|a| match a.kind {
+            SyncActionKind::CopyToRight
+            | SyncActionKind::CopyToLeft
+            | SyncActionKind::CreateDirRight
+            | SyncActionKind::CreateDirLeft => Some(DiffTrackKind::Added),
+            SyncActionKind::UpdateRight | SyncActionKind::UpdateLeft => {
+                Some(DiffTrackKind::Modified)
+            }
+            SyncActionKind::DeleteRight | SyncActionKind::DeleteLeft => {
+                Some(DiffTrackKind::Removed)
+            }
+            SyncActionKind::Conflict => Some(DiffTrackKind::Conflict),
+        }),
+    ))
+}
+
+fn collect_archive_rel_paths(node: &FolderDiffNode, out: &mut HashSet<String>) {
+    if !node.is_dir
+        && looks_like_archive(
+            &node.name,
+            &node.relative_path,
+            node.left.as_ref().map(|l| &l.uri),
+            node.right.as_ref().map(|r| &r.uri),
+        )
+    {
+        out.insert(node.relative_path.clone());
+    }
+    for child in &node.children {
+        collect_archive_rel_paths(child, out);
+    }
+}
+
 fn collect_visible_rows(
     node: &FolderDiffNode,
     depth: usize,
     collapsed: &HashSet<String>,
+    archive_rel_paths: &HashSet<String>,
     filter: StatusFilter,
     out: &mut Vec<VisibleTreeRow>,
 ) {
@@ -3013,13 +3097,7 @@ fn collect_visible_rows(
     }
 
     let is_collapsed = node.is_dir && collapsed.contains(&node.relative_path);
-    let is_archive = !node.is_dir
-        && looks_like_archive(
-            &node.name,
-            &node.relative_path,
-            node.left.as_ref().map(|l| &l.uri),
-            node.right.as_ref().map(|r| &r.uri),
-        );
+    let is_archive = !node.is_dir && archive_rel_paths.contains(&node.relative_path);
 
     out.push(VisibleTreeRow {
         depth,
@@ -3041,7 +3119,7 @@ fn collect_visible_rows(
 
     if node.is_dir && !is_collapsed {
         for child in &node.children {
-            collect_visible_rows(child, depth + 1, collapsed, filter, out);
+            collect_visible_rows(child, depth + 1, collapsed, archive_rel_paths, filter, out);
         }
     }
 }

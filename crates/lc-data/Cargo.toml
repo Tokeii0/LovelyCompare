@@ -8,6 +8,9 @@ description = "Table (CSV/TSV/Excel), Structured (JSON/YAML/TOML/XML), Hex/Binar
 
 [dependencies]
 lc-core.workspace = true
+lc-diff.workspace = true
+memchr.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

@@ -15,9 +15,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-rayon = "1"
+rayon = { workspace = true }
 sha2 = "0.11"
-blake3 = "1"
+blake3 = { workspace = true }
+memchr = { workspace = true }
 ignore = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate-flate2", "time"] }
 tar = "0.4"

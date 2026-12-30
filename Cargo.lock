@@ -934,6 +934,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq 0.6.2",
  "cpufeatures 0.3.2",
+ "rayon-core",
 ]
 
 [[package]]
@@ -5488,6 +5489,8 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "lc-core",
+ "memmap2",
+ "rayon",
  "roxmltree",
  "serde",
  "serde_json",
@@ -5504,6 +5507,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
+ "image",
  "lc-ai",
  "lc-apk",
  "lc-binary",
@@ -5516,6 +5520,7 @@ dependencies = [
  "lc-plagiarism",
  "lc-sqlite",
  "lc-vfs",
+ "mimalloc",
  "rfd",
  "uuid",
  "winresource",
@@ -5531,7 +5536,9 @@ dependencies = [
  "flate2",
  "goblin",
  "lc-core",
+ "memmap2",
  "plist",
+ "rayon",
  "serde",
  "serde_json",
  "sha2",
@@ -5584,8 +5591,11 @@ dependencies = [
  "image",
  "kamadak-exif",
  "lc-core",
+ "lc-diff",
+ "memchr",
  "memmap2",
  "parquet",
+ "rayon",
  "roxmltree",
  "serde",
  "serde_json",
@@ -5626,6 +5636,8 @@ dependencies = [
  "lc-core",
  "lc-diff",
  "lopdf",
+ "memmap2",
+ "rayon",
  "roxmltree",
  "serde",
  "serde_json",
@@ -5642,6 +5654,7 @@ dependencies = [
  "blake3",
  "chrono",
  "lc-core",
+ "rayon",
  "rustfft",
  "serde",
  "serde_json",
@@ -5665,6 +5678,7 @@ dependencies = [
  "lc-diff",
  "lc-docs",
  "lzma-rust2",
+ "memchr",
  "rayon",
  "ruzstd",
  "serde",
@@ -5686,6 +5700,7 @@ dependencies = [
  "blake3",
  "chrono",
  "lc-core",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5781,6 +5796,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5811,12 +5835,6 @@ name = "link-section"
 version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
-
-[[package]]
-name = "linked-hash-map"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0717cef1bc8b636c6e1c1bbdefc09e6322da8a9321966e8928ef80d20f7f770f"
 
 [[package]]
 name = "linktime-proc-macro"
@@ -6093,6 +6111,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -9594,14 +9621,11 @@ dependencies = [
  "flate2",
  "fnv",
  "once_cell",
- "plist",
  "regex-syntax",
  "serde",
  "serde_derive",
- "serde_json",
  "thiserror 2.0.27",
  "walkdir",
- "yaml-rust",
 ]
 
 [[package]]
@@ -11771,15 +11795,6 @@ name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
-
-[[package]]
-name = "yaml-rust"
-version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56c1936c4cc7a1c9ab21a1ebb602eb942ba868cbd44a99cb7cdc5892335e1c85"
-dependencies = [
- "linked-hash-map",
-]
 
 [[package]]
 name = "yazi"

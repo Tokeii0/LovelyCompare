@@ -11,6 +11,7 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -20,11 +21,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lc_core::{SessionKind, SessionProfile, VfsUri};
 use lc_data::{
-    CellDiffStatus, FlatStructuredRow, ParquetColumnChangeKind, ParquetLoadOptions,
-    ParquetSchemaDiff, RowDiffStatus, StructuredDiffOptions, StructuredDiffResult,
-    StructuredFormat, StructuredNodeStatus, TableCompareOptions, TableCompareSession,
-    TableDiffResult, TableFormat, TableSide, TableWorkbook, compare_parquet_files,
-    compare_parquet_schemas_bytes, compare_structured_str, is_parquet_extension,
+    CellDiffStatus, FlatStructuredRow, ParquetColumnChangeKind, ParquetSchemaDiff, RowDiffStatus,
+    StructuredDiffOptions, StructuredDiffResult, StructuredFormat, StructuredNodeStatus,
+    TableCompareOptions, TableCompareSession, TableDiffResult, TableFormat, TableSide,
+    TableWorkbook, compare_parquet_schemas_bytes, compare_parquet_schemas_only,
+    compare_structured_str, compare_tables, export_sheet_delimited, is_parquet_extension,
 };
 use lc_diff::{SyntaxSpan, highlight_lines};
 use lc_vfs::{VfsProvider as _, VfsRouter};
@@ -32,8 +33,8 @@ use uuid::Uuid;
 
 use crate::theme::DiffThemeColors;
 use crate::ui::diff_scrollbar::{
-    DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
-    segments_from_statuses,
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
+    render_diff_scrollbar, segments_from_statuses,
 };
 use crate::ui::file_picker::{FileFilter, pick_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
@@ -161,7 +162,9 @@ pub struct TableView {
     table_session: Option<TableCompareSession>,
     table_filter: DiffFilterMode,
     filtered_table_rows: Vec<usize>,
+    cached_table_segments: Arc<[DiffTrackSegment]>,
     selected_cell: Option<SelectedTableCell>,
+    selected_table_visible_ix: Option<usize>,
     table_scroll: UniformListScrollHandle,
     table_scrollbar_state: DiffScrollbarState,
     parquet_schema_diff: Option<ParquetSchemaDiff>,
@@ -176,14 +179,25 @@ pub struct TableView {
     structured_view_mode: StructuredViewMode,
     structured_filter: DiffFilterMode,
     filtered_structured_rows: Vec<usize>,
+    cached_structured_segments: Arc<[DiffTrackSegment]>,
+    raw_prepared: bool,
     raw_left_lines: Vec<String>,
     raw_right_lines: Vec<String>,
     raw_left_syntax: Vec<Vec<SyntaxSpan>>,
     raw_right_syntax: Vec<Vec<SyntaxSpan>>,
+    cached_raw_segments: Arc<[DiffTrackSegment]>,
     structured_scroll: UniformListScrollHandle,
     structured_scrollbar_state: DiffScrollbarState,
     raw_scroll: UniformListScrollHandle,
     raw_scrollbar_state: DiffScrollbarState,
+
+    // Async execution guards
+    load_generation: u64,
+    table_diff_generation: u64,
+    structured_diff_generation: u64,
+    raw_highlight_generation: u64,
+    is_loading: bool,
+    is_exporting: bool,
 
     status_error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -267,6 +281,7 @@ impl TableView {
             },
         );
 
+        let has_real_paths = profile.left.is_some() || profile.right.is_some();
         let initial_fmt = profile
             .left
             .as_ref()
@@ -287,15 +302,17 @@ impl TableView {
             table_session: None,
             table_filter: DiffFilterMode::All,
             filtered_table_rows: Vec::new(),
+            cached_table_segments: Arc::from([]),
             selected_cell: None,
+            selected_table_visible_ix: None,
             table_scroll: UniformListScrollHandle::new(),
             table_scrollbar_state: DiffScrollbarState::new(),
             parquet_schema_diff: None,
             parquet_schema_expanded: true,
             parquet_truncated: (false, false),
             structured_format: initial_fmt,
-            structured_left_raw: SAMPLE_LEFT_JSON.to_string(),
-            structured_right_raw: SAMPLE_RIGHT_JSON.to_string(),
+            structured_left_raw: String::new(),
+            structured_right_raw: String::new(),
             structured_options: StructuredDiffOptions {
                 ignore_key_order: true,
                 float_tolerance: None,
@@ -304,26 +321,38 @@ impl TableView {
             structured_view_mode: StructuredViewMode::Tree,
             structured_filter: DiffFilterMode::All,
             filtered_structured_rows: Vec::new(),
+            cached_structured_segments: Arc::from([]),
+            raw_prepared: false,
             raw_left_lines: Vec::new(),
             raw_right_lines: Vec::new(),
             raw_left_syntax: Vec::new(),
             raw_right_syntax: Vec::new(),
+            cached_raw_segments: Arc::from([]),
             structured_scroll: UniformListScrollHandle::new(),
             structured_scrollbar_state: DiffScrollbarState::new(),
             raw_scroll: UniformListScrollHandle::new(),
             raw_scrollbar_state: DiffScrollbarState::new(),
+            load_generation: 0,
+            table_diff_generation: 0,
+            structured_diff_generation: 0,
+            raw_highlight_generation: 0,
+            is_loading: false,
+            is_exporting: false,
             status_error: None,
             _subscriptions: vec![sub_left, sub_right, sub_cell],
         };
 
-        // Preload built-in samples for both modes first so toggling modes is always instant,
-        // then load real paths from `profile` if present.
-        view.init_table_sample();
-        view.recompute_structured_diff(cx);
-        if view.profile.left.is_some() || view.profile.right.is_some() {
+        // Skip eager sample CSV/JSON parsing and syntax highlighting when real paths exist.
+        // Only initialize the active mode's sample when opened empty (with lazy Raw highlight).
+        if has_real_paths {
             view.load_from_inputs(window, cx);
+        } else if view.is_structured {
+            view.structured_left_raw = SAMPLE_LEFT_JSON.to_string();
+            view.structured_right_raw = SAMPLE_RIGHT_JSON.to_string();
+            view.recompute_structured_diff_async(cx);
         } else {
-            view.recompute_table_diff(cx);
+            view.init_table_sample();
+            view.recompute_table_diff_async(cx);
         }
 
         // Defer initial status & AI context emission until after shell subscribes to `ViewEvent`.
@@ -419,6 +448,8 @@ impl TableView {
     }
 
     fn load_sample(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.is_loading = false;
         self.status_error = None;
         self.parquet_schema_diff = None;
         self.parquet_truncated = (false, false);
@@ -430,17 +461,17 @@ impl TableView {
                 .update(cx, |s, cx| s.set_value("config.prod.json (sample)", window, cx));
             self.right_path_input
                 .update(cx, |s, cx| s.set_value("config.staging.json (sample)", window, cx));
-            self.recompute_structured_diff(cx);
+            self.recompute_structured_diff_async(cx);
         } else {
             self.init_table_sample();
             self.selected_cell = None;
+            self.selected_table_visible_ix = None;
             self.left_path_input
                 .update(cx, |s, cx| s.set_value("inventory_q3.csv (sample)", window, cx));
             self.right_path_input
                 .update(cx, |s, cx| s.set_value("inventory_q4.csv (sample)", window, cx));
-            self.recompute_table_diff(cx);
+            self.recompute_table_diff_async(cx);
         }
-        self.emit_active_status(cx);
         cx.emit(ViewEvent::Toast {
             is_error: false,
             message: self
@@ -501,7 +532,7 @@ impl TableView {
 
         if self.is_structured {
             std::mem::swap(&mut self.structured_left_raw, &mut self.structured_right_raw);
-            self.recompute_structured_diff(cx);
+            self.recompute_structured_diff_async(cx);
         } else if let Some(sess) = &mut self.table_session {
             std::mem::swap(&mut sess.left, &mut sess.right);
             if let Some(prev) = &self.parquet_schema_diff {
@@ -512,9 +543,9 @@ impl TableView {
                 self.parquet_truncated = (self.parquet_truncated.1, self.parquet_truncated.0);
             }
             self.selected_cell = None;
-            self.recompute_table_diff(cx);
+            self.selected_table_visible_ix = None;
+            self.recompute_table_diff_async(cx);
         }
-        self.emit_active_status(cx);
         cx.notify();
     }
 
@@ -575,156 +606,354 @@ impl TableView {
         self.parquet_schema_diff = None;
         self.parquet_truncated = (false, false);
 
-        let router = VfsRouter::new();
-        if self.is_structured {
-            let left_res = read_uri_text(&router, left_uri.as_ref());
-            let right_res = read_uri_text(&router, right_uri.as_ref());
-            match (left_res, right_res) {
-                (Ok(lt), Ok(rt_text)) => {
-                    self.structured_left_raw = lt;
-                    self.structured_right_raw = rt_text;
-                    self.recompute_structured_diff(cx);
-                    self.emit_active_status(cx);
-                    cx.emit(ViewEvent::LogOperation(format!(
-                        "Loaded structured diff: {left_str} <-> {right_str}"
-                    )));
-                }
-                (Err(e), _) | (_, Err(e)) => {
-                    self.status_error = Some(e.clone());
-                    cx.emit(ViewEvent::Toast {
-                        is_error: true,
-                        message: e,
-                    });
-                }
-            }
-        } else {
-            let left_wb = load_workbook_uri(&router, left_uri.as_ref());
-            let right_wb = load_workbook_uri(&router, right_uri.as_ref());
-            match (left_wb, right_wb) {
-                (Ok(l), Ok(r)) => {
-                    let prev_opts = self
-                        .table_session
-                        .as_ref()
-                        .map(|s| s.options.clone())
-                        .unwrap_or_default();
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.table_diff_generation = self.table_diff_generation.wrapping_add(1);
+        self.structured_diff_generation = self.structured_diff_generation.wrapping_add(1);
+        self.raw_highlight_generation = self.raw_highlight_generation.wrapping_add(1);
+        let load_gen = self.load_generation;
+        self.is_loading = true;
+        cx.notify();
 
-                    let both_parquet =
-                        l.format == TableFormat::Parquet && r.format == TableFormat::Parquet;
-                    if both_parquet {
-                        if let (Some(lp), Some(rp)) = (
-                            left_uri.as_ref().and_then(|u| u.local_path()),
-                            right_uri.as_ref().and_then(|u| u.local_path()),
-                        ) && let Ok(cmp) = compare_parquet_files(
-                            lp,
-                            rp,
-                            &ParquetLoadOptions::default(),
-                            &prev_opts,
-                        ) {
-                            self.parquet_schema_expanded = !cmp.schema_diff.is_schema_identical;
-                            self.parquet_truncated = (cmp.left_truncated, cmp.right_truncated);
-                            self.parquet_schema_diff = Some(cmp.schema_diff);
-                        } else if let (Some(lu), Some(ru)) =
-                            (left_uri.as_ref(), right_uri.as_ref())
-                            && let (Ok(lb), Ok(rb)) =
-                                (router.read_bytes(lu), router.read_bytes(ru))
-                            && let Ok(sdiff) = compare_parquet_schemas_bytes(&lb, &rb)
-                        {
-                            self.parquet_schema_expanded = !sdiff.is_schema_identical;
-                            self.parquet_schema_diff = Some(sdiff);
+        let router = self.rt.vfs_router.clone();
+        let is_structured = self.is_structured;
+
+        if is_structured {
+            let fmt = self.structured_format;
+            let opts = self.structured_options.clone();
+            let filter = self.structured_filter;
+            let need_raw = self.structured_view_mode == StructuredViewMode::Raw;
+
+            let bg = cx.background_executor().spawn(async move {
+                let lt = read_uri_text(&router, left_uri.as_ref())?;
+                let rt_text = read_uri_text(&router, right_uri.as_ref())?;
+                let res = compare_structured_str(&lt, &rt_text, fmt, &opts)
+                    .map_err(|e| e.to_string())?;
+                let (filtered, segs) = build_structured_filter_and_segments(&res, filter);
+                let raw_bundle = if need_raw {
+                    Some(build_raw_syntax_bundle(&res.left_pretty, &res.right_pretty, fmt))
+                } else {
+                    None
+                };
+                Ok::<_, String>((lt, rt_text, res, filtered, segs, raw_bundle))
+            });
+
+            cx.spawn(async move |this, cx| {
+                let outcome = bg.await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.load_generation != load_gen {
+                        return;
+                    }
+                    view.is_loading = false;
+                    match outcome {
+                        Ok((lt, rt_text, res, filtered, segs, raw_bundle)) => {
+                            view.status_error = None;
+                            view.structured_left_raw = lt;
+                            view.structured_right_raw = rt_text;
+                            view.filtered_structured_rows = filtered;
+                            view.cached_structured_segments = segs;
+                            if let Some((rl, rr, rls, rrs, rsegs)) = raw_bundle {
+                                view.raw_left_lines = rl;
+                                view.raw_right_lines = rr;
+                                view.raw_left_syntax = rls;
+                                view.raw_right_syntax = rrs;
+                                view.cached_raw_segments = rsegs;
+                                view.raw_prepared = true;
+                            } else {
+                                view.raw_left_lines.clear();
+                                view.raw_right_lines.clear();
+                                view.raw_left_syntax.clear();
+                                view.raw_right_syntax.clear();
+                                view.cached_raw_segments = Arc::from([]);
+                                view.raw_prepared = false;
+                            }
+                            view.last_structured_diff = Some(res);
+                            view.emit_active_status(cx);
+                            cx.emit(ViewEvent::LogOperation(format!(
+                                "Loaded structured diff: {left_str} <-> {right_str}"
+                            )));
+                        }
+                        Err(e) => {
+                            view.status_error = Some(e.clone());
+                            cx.emit(ViewEvent::Toast {
+                                is_error: true,
+                                message: e,
+                            });
                         }
                     }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            let prev_opts = self
+                .table_session
+                .as_ref()
+                .map(|s| s.options.clone())
+                .unwrap_or_default();
+            let filter = self.table_filter;
 
-                    self.table_session = Some(TableCompareSession::new(l, r, prev_opts));
-                    self.selected_cell = None;
-                    self.recompute_table_diff(cx);
-                    self.emit_active_status(cx);
-                    cx.emit(ViewEvent::LogOperation(format!(
-                        "Loaded table diff: {left_str} <-> {right_str}"
-                    )));
+            let bg = cx.background_executor().spawn(async move {
+                let (l, l_bytes) = load_workbook_uri_with_bytes(&router, left_uri.as_ref())?;
+                let (r, r_bytes) = load_workbook_uri_with_bytes(&router, right_uri.as_ref())?;
+
+                let both_parquet =
+                    l.format == TableFormat::Parquet && r.format == TableFormat::Parquet;
+                let mut parquet_schema: Option<ParquetSchemaDiff> = None;
+                let mut parquet_truncated = (false, false);
+
+                if both_parquet {
+                    // Footer-only schema diff (ZERO row-group re-decoding or duplicate row diff!).
+                    let sdiff_opt = if let (Some(lp), Some(rp)) = (
+                        left_uri.as_ref().and_then(|u| u.local_path()),
+                        right_uri.as_ref().and_then(|u| u.local_path()),
+                    ) {
+                        compare_parquet_schemas_only(lp, rp).ok()
+                    } else if let (Some(lb), Some(rb)) = (l_bytes.as_deref(), r_bytes.as_deref()) {
+                        compare_parquet_schemas_bytes(lb, rb).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(sdiff) = sdiff_opt {
+                        let l_loaded = l.active_sheet().map_or(0, |s| s.rows.len());
+                        let r_loaded = r.active_sheet().map_or(0, |s| s.rows.len());
+                        parquet_truncated = (
+                            sdiff.left_summary.total_rows.max(0) as usize > l_loaded,
+                            sdiff.right_summary.total_rows.max(0) as usize > r_loaded,
+                        );
+                        parquet_schema = Some(sdiff);
+                    }
                 }
-                (Err(e), _) | (_, Err(e)) => {
-                    self.status_error = Some(e.clone());
-                    cx.emit(ViewEvent::Toast {
-                        is_error: true,
-                        message: e,
-                    });
-                }
-            }
+
+                let session = TableCompareSession::new(l, r, prev_opts);
+                let diff = session.diff().map_err(|e| e.to_string())?;
+                let (filtered, segs) = build_table_filter_and_segments(&diff, filter);
+                Ok::<_, String>((session, diff, filtered, segs, parquet_schema, parquet_truncated))
+            });
+
+            cx.spawn(async move |this, cx| {
+                let outcome = bg.await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.load_generation != load_gen {
+                        return;
+                    }
+                    view.is_loading = false;
+                    match outcome {
+                        Ok((session, diff, filtered, segs, parquet_schema, parquet_truncated)) => {
+                            view.status_error = None;
+                            view.parquet_schema_expanded = parquet_schema
+                                .as_ref()
+                                .is_some_and(|s| !s.is_schema_identical);
+                            view.parquet_schema_diff = parquet_schema;
+                            view.parquet_truncated = parquet_truncated;
+                            view.table_session = Some(session);
+                            view.selected_cell = None;
+                            view.selected_table_visible_ix = None;
+                            view.filtered_table_rows = filtered;
+                            view.cached_table_segments = segs;
+                            view.last_table_diff = Some(diff);
+                            view.emit_active_status(cx);
+                            cx.emit(ViewEvent::LogOperation(format!(
+                                "Loaded table diff: {left_str} <-> {right_str}"
+                            )));
+                        }
+                        Err(e) => {
+                            view.status_error = Some(e.clone());
+                            cx.emit(ViewEvent::Toast {
+                                is_error: true,
+                                message: e,
+                            });
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
-        cx.notify();
     }
 
-    fn recompute_table_diff(&mut self, cx: &mut Context<Self>) {
+    fn refilter_table_rows(&mut self) {
+        let Some(diff) = &self.last_table_diff else {
+            self.filtered_table_rows.clear();
+            self.cached_table_segments = Arc::from([]);
+            self.selected_table_visible_ix = None;
+            return;
+        };
+        let (filtered, segs) = build_table_filter_and_segments(diff, self.table_filter);
+        self.filtered_table_rows = filtered;
+        self.cached_table_segments = segs;
+        self.selected_table_visible_ix = self.selected_cell.and_then(|sel| {
+            self.filtered_table_rows
+                .iter()
+                .position(|&r| r == sel.aligned_row_idx)
+        });
+    }
+
+    fn refilter_structured_rows(&mut self) {
+        let Some(res) = &self.last_structured_diff else {
+            self.filtered_structured_rows.clear();
+            self.cached_structured_segments = Arc::from([]);
+            return;
+        };
+        let (filtered, segs) = build_structured_filter_and_segments(res, self.structured_filter);
+        self.filtered_structured_rows = filtered;
+        self.cached_structured_segments = segs;
+    }
+
+    fn recompute_table_diff_async(&mut self, cx: &mut Context<Self>) {
         let Some(sess) = &self.table_session else {
             self.last_table_diff = None;
             self.filtered_table_rows.clear();
+            self.cached_table_segments = Arc::from([]);
+            self.selected_table_visible_ix = None;
             return;
         };
-        match sess.diff() {
-            Ok(diff) => {
-                self.status_error = None;
-                self.filtered_table_rows = diff
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| match self.table_filter {
-                        DiffFilterMode::All => true,
-                        DiffFilterMode::DiffsOnly => r.status != RowDiffStatus::Equal,
-                        DiffFilterMode::SameOnly => r.status == RowDiffStatus::Equal,
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                self.last_table_diff = Some(diff);
-                if !self.is_structured {
-                    self.emit_active_status(cx);
+        let (Some(left_sheet), Some(right_sheet)) =
+            (sess.left.active_sheet().cloned(), sess.right.active_sheet().cloned())
+        else {
+            self.status_error = Some("Active sheet missing".into());
+            return;
+        };
+
+        self.table_diff_generation = self.table_diff_generation.wrapping_add(1);
+        let diff_gen = self.table_diff_generation;
+        let load_gen = self.load_generation;
+        let options = sess.options.clone();
+        let filter = self.table_filter;
+
+        let bg = cx.background_executor().spawn(async move {
+            let diff = compare_tables(&left_sheet, &right_sheet, &options);
+            let (filtered, segs) = build_table_filter_and_segments(&diff, filter);
+            (diff, filtered, segs)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (diff, filtered, segs) = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.table_diff_generation != diff_gen || view.load_generation != load_gen {
+                    return;
                 }
-            }
-            Err(err) => {
-                self.status_error = Some(err.to_string());
-            }
-        }
+                view.status_error = None;
+                view.filtered_table_rows = filtered;
+                view.cached_table_segments = segs;
+                view.selected_table_visible_ix = view.selected_cell.and_then(|sel| {
+                    view.filtered_table_rows
+                        .iter()
+                        .position(|&r| r == sel.aligned_row_idx)
+                });
+                view.last_table_diff = Some(diff);
+                if !view.is_structured {
+                    view.emit_active_status(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn recompute_structured_diff(&mut self, cx: &mut Context<Self>) {
-        match compare_structured_str(
-            &self.structured_left_raw,
-            &self.structured_right_raw,
-            self.structured_format,
-            &self.structured_options,
-        ) {
-            Ok(res) => {
-                self.status_error = None;
-                self.filtered_structured_rows = res
-                    .flat_rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| {
-                        !r.path.is_empty()
-                            && match self.structured_filter {
-                                DiffFilterMode::All => true,
-                                DiffFilterMode::DiffsOnly => r.status != StructuredNodeStatus::Equal,
-                                DiffFilterMode::SameOnly => r.status == StructuredNodeStatus::Equal,
-                            }
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                self.raw_left_lines = res.left_pretty.lines().map(str::to_string).collect();
-                self.raw_right_lines = res.right_pretty.lines().map(str::to_string).collect();
-                let lang_id = structured_format_lang_id(self.structured_format);
-                let left_refs: Vec<&str> = self.raw_left_lines.iter().map(String::as_str).collect();
-                let right_refs: Vec<&str> =
-                    self.raw_right_lines.iter().map(String::as_str).collect();
-                self.raw_left_syntax = highlight_lines(lang_id, &left_refs);
-                self.raw_right_syntax = highlight_lines(lang_id, &right_refs);
-                self.last_structured_diff = Some(res);
-                if self.is_structured {
-                    self.emit_active_status(cx);
+    fn recompute_structured_diff_async(&mut self, cx: &mut Context<Self>) {
+        self.structured_diff_generation = self.structured_diff_generation.wrapping_add(1);
+        self.raw_highlight_generation = self.raw_highlight_generation.wrapping_add(1);
+        let diff_gen = self.structured_diff_generation;
+        let load_gen = self.load_generation;
+
+        let left_raw = self.structured_left_raw.clone();
+        let right_raw = self.structured_right_raw.clone();
+        let fmt = self.structured_format;
+        let opts = self.structured_options.clone();
+        let filter = self.structured_filter;
+        let need_raw = self.structured_view_mode == StructuredViewMode::Raw;
+
+        let bg = cx.background_executor().spawn(async move {
+            let res = compare_structured_str(&left_raw, &right_raw, fmt, &opts)
+                .map_err(|e| e.to_string())?;
+            let (filtered, segs) = build_structured_filter_and_segments(&res, filter);
+            let raw_bundle = if need_raw {
+                Some(build_raw_syntax_bundle(&res.left_pretty, &res.right_pretty, fmt))
+            } else {
+                None
+            };
+            Ok::<_, String>((res, filtered, segs, raw_bundle))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.structured_diff_generation != diff_gen || view.load_generation != load_gen {
+                    return;
                 }
-            }
-            Err(err) => {
-                self.status_error = Some(err.to_string());
-            }
+                match outcome {
+                    Ok((res, filtered, segs, raw_bundle)) => {
+                        view.status_error = None;
+                        view.filtered_structured_rows = filtered;
+                        view.cached_structured_segments = segs;
+                        if let Some((rl, rr, rls, rrs, rsegs)) = raw_bundle {
+                            view.raw_left_lines = rl;
+                            view.raw_right_lines = rr;
+                            view.raw_left_syntax = rls;
+                            view.raw_right_syntax = rrs;
+                            view.cached_raw_segments = rsegs;
+                            view.raw_prepared = true;
+                        } else {
+                            view.raw_left_lines.clear();
+                            view.raw_right_lines.clear();
+                            view.raw_left_syntax.clear();
+                            view.raw_right_syntax.clear();
+                            view.cached_raw_segments = Arc::from([]);
+                            view.raw_prepared = false;
+                        }
+                        view.last_structured_diff = Some(res);
+                        if view.is_structured {
+                            view.emit_active_status(cx);
+                        }
+                    }
+                    Err(err) => {
+                        view.status_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn prepare_raw_view_async(&mut self, cx: &mut Context<Self>) {
+        if self.raw_prepared {
+            return;
         }
+        let Some(res) = &self.last_structured_diff else {
+            return;
+        };
+        self.raw_highlight_generation = self.raw_highlight_generation.wrapping_add(1);
+        let raw_gen = self.raw_highlight_generation;
+        let diff_gen = self.structured_diff_generation;
+        let load_gen = self.load_generation;
+        let left_pretty = res.left_pretty.clone();
+        let right_pretty = res.right_pretty.clone();
+        let fmt = self.structured_format;
+
+        let bg = cx
+            .background_executor()
+            .spawn(async move { build_raw_syntax_bundle(&left_pretty, &right_pretty, fmt) });
+
+        cx.spawn(async move |this, cx| {
+            let (rl, rr, rls, rrs, rsegs) = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.raw_highlight_generation != raw_gen
+                    || view.structured_diff_generation != diff_gen
+                    || view.load_generation != load_gen
+                {
+                    return;
+                }
+                view.raw_left_lines = rl;
+                view.raw_right_lines = rr;
+                view.raw_left_syntax = rls;
+                view.raw_right_syntax = rrs;
+                view.cached_raw_segments = rsegs;
+                view.raw_prepared = true;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn emit_active_status(&self, cx: &mut Context<Self>) {
@@ -866,7 +1095,7 @@ impl TableView {
                 sess.options.key_columns.push(col_idx);
             }
         }
-        self.recompute_table_diff(cx);
+        self.recompute_table_diff_async(cx);
         cx.notify();
     }
 
@@ -878,7 +1107,7 @@ impl TableView {
                 sess.options.hidden_columns.push(col_idx);
             }
         }
-        self.recompute_table_diff(cx);
+        self.recompute_table_diff_async(cx);
         cx.notify();
     }
 
@@ -886,7 +1115,7 @@ impl TableView {
         if let Some(sess) = &mut self.table_session {
             sess.options.hidden_columns.clear();
         }
-        self.recompute_table_diff(cx);
+        self.recompute_table_diff_async(cx);
         cx.notify();
     }
 
@@ -895,6 +1124,7 @@ impl TableView {
         aligned_row_idx: usize,
         col_index: usize,
         side: TableSide,
+        visible_idx_hint: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -902,6 +1132,11 @@ impl TableView {
             aligned_row_idx,
             col_index,
             side,
+        });
+        self.selected_table_visible_ix = visible_idx_hint.or_else(|| {
+            self.filtered_table_rows
+                .iter()
+                .position(|&r| r == aligned_row_idx)
         });
         let value = self
             .last_table_diff
@@ -961,7 +1196,7 @@ impl TableView {
                 sel.side, sheet_row, sel.col_index, new_val
             )));
         }
-        self.recompute_table_diff(cx);
+        self.recompute_table_diff_async(cx);
         cx.notify();
     }
 
@@ -986,7 +1221,7 @@ impl TableView {
                         from,
                         from.opposite()
                     )));
-                    self.recompute_table_diff(cx);
+                    self.recompute_table_diff_async(cx);
                 }
                 Err(e) => {
                     cx.emit(ViewEvent::Toast {
@@ -1017,7 +1252,7 @@ impl TableView {
                         from,
                         from.opposite()
                     )));
-                    self.recompute_table_diff(cx);
+                    self.recompute_table_diff_async(cx);
                 }
                 Err(e) => {
                     cx.emit(ViewEvent::Toast {
@@ -1031,42 +1266,73 @@ impl TableView {
     }
 
     fn export_csv_side(&mut self, side: TableSide, cx: &mut Context<Self>) {
-        let Some(sess) = &mut self.table_session else {
+        if self.is_exporting {
+            return;
+        }
+        let Some(sess) = &self.table_session else {
             return;
         };
-        let target_path: PathBuf = match side {
-            TableSide::Left => sess
-                .left
-                .source_path
-                .as_ref()
-                .map(|p| p.with_extension("exported.csv"))
-                .unwrap_or_else(|| std::env::temp_dir().join("lovelycompare_left_export.csv")),
-            TableSide::Right => sess
-                .right
-                .source_path
-                .as_ref()
-                .map(|p| p.with_extension("exported.csv"))
-                .unwrap_or_else(|| std::env::temp_dir().join("lovelycompare_right_export.csv")),
+        let (target_path, sheet_opt): (PathBuf, Option<lc_data::TableSheet>) = match side {
+            TableSide::Left => (
+                sess.left
+                    .source_path
+                    .as_ref()
+                    .map(|p| p.with_extension("exported.csv"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("lovelycompare_left_export.csv")),
+                sess.left.active_sheet().cloned(),
+            ),
+            TableSide::Right => (
+                sess.right
+                    .source_path
+                    .as_ref()
+                    .map(|p| p.with_extension("exported.csv"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("lovelycompare_right_export.csv")),
+                sess.right.active_sheet().cloned(),
+            ),
+        };
+        let Some(sheet) = sheet_opt else {
+            cx.emit(ViewEvent::Toast {
+                is_error: true,
+                message: "Active sheet missing".into(),
+            });
+            return;
         };
 
-        match sess.save_delimited(side, &target_path, b',') {
-            Ok(()) => {
-                let msg = format!("Exported CSV: {}", target_path.display());
-                cx.emit(ViewEvent::LogOperation(msg.clone()));
-                cx.emit(ViewEvent::Toast {
-                    is_error: false,
-                    message: msg,
-                });
-                self.emit_active_status(cx);
-            }
-            Err(e) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: e.to_string(),
-                });
-            }
-        }
+        self.is_exporting = true;
         cx.notify();
+
+        let path_clone = target_path.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let content = export_sheet_delimited(&sheet, b',').map_err(|e| e.to_string())?;
+            std::fs::write(&path_clone, content)
+                .map_err(|e| format!("{}: {e}", path_clone.display()))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_exporting = false;
+                match outcome {
+                    Ok(()) => {
+                        let msg = format!("Exported CSV: {}", target_path.display());
+                        cx.emit(ViewEvent::LogOperation(msg.clone()));
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: msg,
+                        });
+                        view.emit_active_status(cx);
+                    }
+                    Err(e) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: e,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1167,8 +1433,14 @@ impl TableView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.is_structured {
                                 this.is_structured = false;
-                                this.recompute_table_diff(cx);
-                                this.emit_active_status(cx);
+                                if this.table_session.is_none() {
+                                    this.init_table_sample();
+                                }
+                                if this.last_table_diff.is_none() {
+                                    this.recompute_table_diff_async(cx);
+                                } else {
+                                    this.emit_active_status(cx);
+                                }
                                 cx.notify();
                             }
                         })),
@@ -1184,8 +1456,17 @@ impl TableView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             if !this.is_structured {
                                 this.is_structured = true;
-                                this.recompute_structured_diff(cx);
-                                this.emit_active_status(cx);
+                                if this.structured_left_raw.is_empty()
+                                    && this.structured_right_raw.is_empty()
+                                {
+                                    this.structured_left_raw = SAMPLE_LEFT_JSON.to_string();
+                                    this.structured_right_raw = SAMPLE_RIGHT_JSON.to_string();
+                                }
+                                if this.last_structured_diff.is_none() {
+                                    this.recompute_structured_diff_async(cx);
+                                } else {
+                                    this.emit_active_status(cx);
+                                }
                                 cx.notify();
                             }
                         })),
@@ -1226,7 +1507,7 @@ impl TableView {
                         .label(i18n.pick("全部", "All"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.table_filter = DiffFilterMode::All;
-                            this.recompute_table_diff(cx);
+                            this.refilter_table_rows();
                             cx.notify();
                         })),
                 )
@@ -1238,7 +1519,7 @@ impl TableView {
                         .label(i18n.pick("仅差异", "Diffs"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.table_filter = DiffFilterMode::DiffsOnly;
-                            this.recompute_table_diff(cx);
+                            this.refilter_table_rows();
                             cx.notify();
                         })),
                 )
@@ -1250,7 +1531,7 @@ impl TableView {
                         .label(i18n.pick("仅相同", "Same"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.table_filter = DiffFilterMode::SameOnly;
-                            this.recompute_table_diff(cx);
+                            this.refilter_table_rows();
                             cx.notify();
                         })),
                 )
@@ -1274,7 +1555,7 @@ impl TableView {
                                     Some(_) => None,
                                 };
                             }
-                            this.recompute_table_diff(cx);
+                            this.recompute_table_diff_async(cx);
                             cx.notify();
                         })),
                 )
@@ -1289,7 +1570,7 @@ impl TableView {
                             if let Some(s) = &mut this.table_session {
                                 s.options.ignore_case = !s.options.ignore_case;
                             }
-                            this.recompute_table_diff(cx);
+                            this.recompute_table_diff_async(cx);
                             cx.notify();
                         })),
                 )
@@ -1303,7 +1584,7 @@ impl TableView {
                             if let Some(s) = &mut this.table_session {
                                 s.options.ignore_whitespace = !s.options.ignore_whitespace;
                             }
-                            this.recompute_table_diff(cx);
+                            this.recompute_table_diff_async(cx);
                             cx.notify();
                         })),
                 )
@@ -1318,7 +1599,7 @@ impl TableView {
                             if let Some(s) = &mut this.table_session {
                                 s.options.sort_before_compare = !s.options.sort_before_compare;
                             }
-                            this.recompute_table_diff(cx);
+                            this.recompute_table_diff_async(cx);
                             cx.notify();
                         })),
                 )
@@ -1347,7 +1628,7 @@ impl TableView {
                             if let Some(s) = &mut this.table_session
                                 && s.undo()
                             {
-                                this.recompute_table_diff(cx);
+                                this.recompute_table_diff_async(cx);
                                 cx.notify();
                             }
                         })),
@@ -1363,7 +1644,7 @@ impl TableView {
                             if let Some(s) = &mut this.table_session
                                 && s.redo()
                             {
-                                this.recompute_table_diff(cx);
+                                this.recompute_table_diff_async(cx);
                                 cx.notify();
                             }
                         })),
@@ -1372,8 +1653,13 @@ impl TableView {
                     Button::new("tbl-export-csv")
                         .lc_toolbar()
                         .secondary()
+                        .disabled(self.is_exporting || self.is_loading)
                         .icon(IconName::Download)
-                        .label(i18n.pick("导出 CSV", "Export CSV"))
+                        .label(if self.is_exporting {
+                            i18n.pick("导出中...", "Exporting...")
+                        } else {
+                            i18n.pick("导出 CSV", "Export CSV")
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.export_csv_side(TableSide::Right, cx);
                         })),
@@ -1416,6 +1702,7 @@ impl TableView {
                         .label(i18n.pick("原始文本", "Raw"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.structured_view_mode = StructuredViewMode::Raw;
+                            this.prepare_raw_view_async(cx);
                             cx.notify();
                         })),
                 )
@@ -1428,7 +1715,7 @@ impl TableView {
                         .label(i18n.pick("全部", "All"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.structured_filter = DiffFilterMode::All;
-                            this.recompute_structured_diff(cx);
+                            this.refilter_structured_rows();
                             cx.notify();
                         })),
                 )
@@ -1442,7 +1729,7 @@ impl TableView {
                         .label(i18n.pick("仅差异", "Diffs"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.structured_filter = DiffFilterMode::DiffsOnly;
-                            this.recompute_structured_diff(cx);
+                            this.refilter_structured_rows();
                             cx.notify();
                         })),
                 )
@@ -1456,7 +1743,7 @@ impl TableView {
                         .label(i18n.pick("仅相同", "Same"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.structured_filter = DiffFilterMode::SameOnly;
-                            this.recompute_structured_diff(cx);
+                            this.refilter_structured_rows();
                             cx.notify();
                         })),
                 )
@@ -1469,7 +1756,7 @@ impl TableView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.structured_options.ignore_key_order =
                                 !this.structured_options.ignore_key_order;
-                            this.recompute_structured_diff(cx);
+                            this.recompute_structured_diff_async(cx);
                             cx.notify();
                         })),
                 )
@@ -1492,7 +1779,7 @@ impl TableView {
                                 } else {
                                     Some(1e-6)
                                 };
-                            this.recompute_structured_diff(cx);
+                            this.recompute_structured_diff_async(cx);
                             cx.notify();
                         })),
                 )
@@ -1591,7 +1878,8 @@ impl TableView {
                                         let _ = s.set_active_sheet(TableSide::Left, ix);
                                     }
                                     this.selected_cell = None;
-                                    this.recompute_table_diff(cx);
+                                    this.selected_table_visible_ix = None;
+                                    this.recompute_table_diff_async(cx);
                                     cx.notify();
                                 }))
                         }))
@@ -1614,7 +1902,8 @@ impl TableView {
                                         let _ = s.set_active_sheet(TableSide::Right, ix);
                                     }
                                     this.selected_cell = None;
-                                    this.recompute_table_diff(cx);
+                                    this.selected_table_visible_ix = None;
+                                    this.recompute_table_diff_async(cx);
                                     cx.notify();
                                 }))
                         })),
@@ -1775,29 +2064,9 @@ impl TableView {
             .child(hairline_h(&c))
             // Virtualized rows via uniform_list + wide diff-overview scrollbar
             .child({
-                let table_segments = segments_from_statuses(
-                    row_count,
-                    self.filtered_table_rows.iter().map(|&aligned_idx| {
-                        self.last_table_diff
-                            .as_ref()
-                            .and_then(|d| d.rows.get(aligned_idx))
-                            .and_then(|r| match r.status {
-                                RowDiffStatus::LeftOnly => Some(DiffTrackKind::Removed),
-                                RowDiffStatus::RightOnly => Some(DiffTrackKind::Added),
-                                RowDiffStatus::Changed => Some(DiffTrackKind::Modified),
-                                RowDiffStatus::Equal => None,
-                            })
-                    }),
-                );
-                let cursor_ratio = self.selected_cell.as_ref().and_then(|sel| {
+                let cursor_ratio = self.selected_table_visible_ix.and_then(|pos| {
                     (row_count > 0)
-                        .then(|| {
-                            self.filtered_table_rows
-                                .iter()
-                                .position(|&r| r == sel.aligned_row_idx)
-                                .map(|pos| ((pos as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0))
-                        })
-                        .flatten()
+                        .then(|| ((pos as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0))
                 });
                 h_flex()
                     .flex_1()
@@ -1823,7 +2092,7 @@ impl TableView {
                         &self.table_scrollbar_state,
                         row_count,
                         28.0,
-                        table_segments,
+                        Arc::clone(&self.cached_table_segments),
                         cursor_ratio,
                         &c,
                         cx,
@@ -1860,10 +2129,12 @@ impl TableView {
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(sel) = this.selected_cell {
+                                        let hint = this.selected_table_visible_ix;
                                         this.select_table_cell(
                                             sel.aligned_row_idx,
                                             sel.col_index,
                                             sel.side.opposite(),
+                                            hint,
                                             window,
                                             cx,
                                         );
@@ -2133,7 +2404,14 @@ impl TableView {
                         .border_color(if is_selected { c.focus_ring } else { c.border_subtle })
                         .child(content)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_table_cell(aligned_idx, col_index, default_side, window, cx);
+                            this.select_table_cell(
+                                aligned_idx,
+                                col_index,
+                                default_side,
+                                Some(visible_idx),
+                                window,
+                                cx,
+                            );
                         }))
                 }))
                 .into_any_element();
@@ -2218,28 +2496,7 @@ impl TableView {
                             .child(diff_scrollbar_header_cap(&c)),
                     )
                     .child(hairline_h(&c))
-                    .child({
-                        let structured_segments = segments_from_statuses(
-                            count,
-                            self.filtered_structured_rows.iter().map(|&flat_ix| {
-                                self.last_structured_diff
-                                    .as_ref()
-                                    .and_then(|d| d.flat_rows.get(flat_ix))
-                                    .and_then(|r| match r.status {
-                                        StructuredNodeStatus::Removed => {
-                                            Some(DiffTrackKind::Removed)
-                                        }
-                                        StructuredNodeStatus::Added => Some(DiffTrackKind::Added),
-                                        StructuredNodeStatus::Modified => {
-                                            Some(DiffTrackKind::Modified)
-                                        }
-                                        StructuredNodeStatus::TypeChanged => {
-                                            Some(DiffTrackKind::Conflict)
-                                        }
-                                        StructuredNodeStatus::Equal => None,
-                                    })
-                            }),
-                        );
+                    .child(
                         h_flex()
                             .flex_1()
                             .w_full()
@@ -2264,30 +2521,16 @@ impl TableView {
                                 &self.structured_scrollbar_state,
                                 count,
                                 28.0,
-                                structured_segments,
+                                Arc::clone(&self.cached_structured_segments),
                                 None,
                                 &c,
                                 cx,
-                            ))
-                    })
+                            )),
+                    )
                     .into_any_element()
             }
             StructuredViewMode::Raw => {
                 let raw_count = self.raw_left_lines.len().max(self.raw_right_lines.len());
-                let raw_segments = segments_from_statuses(
-                    raw_count,
-                    (0..raw_count).map(|ix| {
-                        match (
-                            self.raw_left_lines.get(ix).map(String::as_str),
-                            self.raw_right_lines.get(ix).map(String::as_str),
-                        ) {
-                            (Some(a), Some(b)) if a != b => Some(DiffTrackKind::Modified),
-                            (Some(_), None) => Some(DiffTrackKind::Removed),
-                            (None, Some(_)) => Some(DiffTrackKind::Added),
-                            _ => None,
-                        }
-                    }),
-                );
                 v_flex()
                     .flex_1()
                     .w_full()
@@ -2365,7 +2608,7 @@ impl TableView {
                                 &self.raw_scrollbar_state,
                                 raw_count,
                                 22.0,
-                                raw_segments,
+                                Arc::clone(&self.cached_raw_segments),
                                 None,
                                 &c,
                                 cx,
@@ -3113,6 +3356,112 @@ fn structured_format_lang_id(fmt: StructuredFormat) -> &'static str {
     }
 }
 
+fn build_table_filter_and_segments(
+    diff: &TableDiffResult,
+    filter: DiffFilterMode,
+) -> (Vec<usize>, Arc<[DiffTrackSegment]>) {
+    let filtered: Vec<usize> = diff
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| match filter {
+            DiffFilterMode::All => true,
+            DiffFilterMode::DiffsOnly => r.status != RowDiffStatus::Equal,
+            DiffFilterMode::SameOnly => r.status == RowDiffStatus::Equal,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let segs = segments_from_statuses(
+        filtered.len(),
+        filtered.iter().map(|&aligned_idx| {
+            diff.rows.get(aligned_idx).and_then(|r| match r.status {
+                RowDiffStatus::LeftOnly => Some(DiffTrackKind::Removed),
+                RowDiffStatus::RightOnly => Some(DiffTrackKind::Added),
+                RowDiffStatus::Changed => Some(DiffTrackKind::Modified),
+                RowDiffStatus::Equal => None,
+            })
+        }),
+    );
+    (filtered, Arc::from(segs))
+}
+
+fn build_structured_filter_and_segments(
+    res: &StructuredDiffResult,
+    filter: DiffFilterMode,
+) -> (Vec<usize>, Arc<[DiffTrackSegment]>) {
+    let filtered: Vec<usize> = res
+        .flat_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            !r.path.is_empty()
+                && match filter {
+                    DiffFilterMode::All => true,
+                    DiffFilterMode::DiffsOnly => r.status != StructuredNodeStatus::Equal,
+                    DiffFilterMode::SameOnly => r.status == StructuredNodeStatus::Equal,
+                }
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let segs = segments_from_statuses(
+        filtered.len(),
+        filtered.iter().map(|&flat_ix| {
+            res.flat_rows.get(flat_ix).and_then(|r| match r.status {
+                StructuredNodeStatus::Removed => Some(DiffTrackKind::Removed),
+                StructuredNodeStatus::Added => Some(DiffTrackKind::Added),
+                StructuredNodeStatus::Modified => Some(DiffTrackKind::Modified),
+                StructuredNodeStatus::TypeChanged => Some(DiffTrackKind::Conflict),
+                StructuredNodeStatus::Equal => None,
+            })
+        }),
+    );
+    (filtered, Arc::from(segs))
+}
+
+type RawSyntaxBundle = (
+    Vec<String>,
+    Vec<String>,
+    Vec<Vec<SyntaxSpan>>,
+    Vec<Vec<SyntaxSpan>>,
+    Arc<[DiffTrackSegment]>,
+);
+
+fn build_raw_syntax_bundle(
+    left_pretty: &str,
+    right_pretty: &str,
+    fmt: StructuredFormat,
+) -> RawSyntaxBundle {
+    let raw_left_lines: Vec<String> = left_pretty.lines().map(str::to_string).collect();
+    let raw_right_lines: Vec<String> = right_pretty.lines().map(str::to_string).collect();
+    let lang_id = structured_format_lang_id(fmt);
+    let left_refs: Vec<&str> = raw_left_lines.iter().map(String::as_str).collect();
+    let right_refs: Vec<&str> = raw_right_lines.iter().map(String::as_str).collect();
+    let raw_left_syntax = highlight_lines(lang_id, &left_refs);
+    let raw_right_syntax = highlight_lines(lang_id, &right_refs);
+    let raw_count = raw_left_lines.len().max(raw_right_lines.len());
+    let raw_segments = segments_from_statuses(
+        raw_count,
+        (0..raw_count).map(|ix| {
+            match (
+                raw_left_lines.get(ix).map(String::as_str),
+                raw_right_lines.get(ix).map(String::as_str),
+            ) {
+                (Some(a), Some(b)) if a != b => Some(DiffTrackKind::Modified),
+                (Some(_), None) => Some(DiffTrackKind::Removed),
+                (None, Some(_)) => Some(DiffTrackKind::Added),
+                _ => None,
+            }
+        }),
+    );
+    (
+        raw_left_lines,
+        raw_right_lines,
+        raw_left_syntax,
+        raw_right_syntax,
+        Arc::from(raw_segments),
+    )
+}
+
 fn read_uri_text(router: &VfsRouter, uri: Option<&VfsUri>) -> Result<String, String> {
     let Some(u) = uri else {
         return Ok("{}".into());
@@ -3121,12 +3470,17 @@ fn read_uri_text(router: &VfsRouter, uri: Option<&VfsUri>) -> Result<String, Str
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn load_workbook_uri(router: &VfsRouter, uri: Option<&VfsUri>) -> Result<TableWorkbook, String> {
+fn load_workbook_uri_with_bytes(
+    router: &VfsRouter,
+    uri: Option<&VfsUri>,
+) -> Result<(TableWorkbook, Option<Vec<u8>>), String> {
     let Some(u) = uri else {
-        return TableWorkbook::from_delimited_str("", None, true).map_err(|e| e.to_string());
+        let wb = TableWorkbook::from_delimited_str("", None, true).map_err(|e| e.to_string())?;
+        return Ok((wb, None));
     };
     if let Some(local) = u.local_path() {
-        return TableWorkbook::load_file(local).map_err(|e| format!("{}: {e}", local.display()));
+        let wb = TableWorkbook::load_file(local).map_err(|e| format!("{}: {e}", local.display()))?;
+        return Ok((wb, None));
     }
     let bytes = router.read_bytes(u).map_err(|e| format!("{}: {e}", u.display_short()))?;
     let hint = u
@@ -3140,5 +3494,7 @@ fn load_workbook_uri(router: &VfsRouter, uri: Option<&VfsUri>) -> Result<TableWo
             }
         })
         .unwrap_or_default();
-    TableWorkbook::load_bytes(&hint, &bytes).map_err(|e| e.to_string())
+    let wb = TableWorkbook::load_bytes(&hint, &bytes).map_err(|e| e.to_string())?;
+    let keep_bytes = (wb.format == TableFormat::Parquet).then_some(bytes);
+    Ok((wb, keep_bytes))
 }

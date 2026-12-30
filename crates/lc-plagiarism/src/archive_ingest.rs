@@ -3,35 +3,38 @@
 //! Supports:
 //! - ZIP-family containers (`.zip`, `.jar`, `.war`, `.ear`, `.aar`, `.apk`, `.aab`, `.xapk`,
 //!   `.ipa`, `.whl`, `.nupkg`, `.xpi`, `.crx`, `.cbz`) with UTF-8 + GBK/GB18030 filename decoding
+//!   and parallel member decompression on multi-entry archives
 //! - TAR-family archives (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tbz`, `.tar.xz`,
 //!   `.txz`, `.tar.zst`, `.tzst`, `.tar.lzma`, `.tlz`)
 //! - 7z archives (`.7z`, pure-Rust `sevenz-rust2`)
 //! - RAR4 & RAR5 archives (`.rar`, pure-Rust `unrar-rs`)
 //! - Single-file compressed streams (`.gz`, `.bz2`, `.xz`, `.zst`) with inner extension inference
-//!   (e.g., `html/index.html.gz` -> `.html`, `html/static/js/*.js.gz` -> `.js`)
+//!   and automatic deduplication of identical pre-compressed siblings (`<path>.gz` alongside `<path>`)
 //! - Docker / OCI `.tar` archives AND extracted OCI directories (`blobs/sha256/<hex>`), streaming
-//!   through multi-hundred-MB uncompressed/gzip/zstd TAR layers in constant memory without counting
+//!   through multi-hundred-MB uncompressed/gzip/zstd TAR layers in parallel without counting
 //!   skipped OS binaries toward the extracted text byte cap.
 
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read, Seek, Write};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use flate2::read::MultiGzDecoder;
 use lc_core::{
     is_archive_file_path, is_single_compressed_path, is_tar_family_path, is_zip_family_path,
 };
+use rayon::prelude::*;
 use sevenz_rust2::{ArchiveReader, EntryDecision, Password};
 use unrar_rs::{MemberInfo, RarArchive};
 use zip::ZipArchive;
 
 use crate::batch::{
-    RawCollectedFile, check_cancelled, decode_text_bytes, is_office_doc_path, looks_binary,
+    RawCollectedFile, RawPayload, check_cancelled, is_office_doc_path, looks_binary,
     matches_extension_filter, sanitize_archive_entry_path,
 };
 use crate::engine::SimilarityConfig;
-use crate::hash::{EvidenceDigest, compute_digest_bytes, count_lines_bytes};
+use crate::hash::{EvidenceDigest, count_lines_bytes};
 use crate::tokenizer::SourceLanguage;
 use crate::{PlagiarismError, PlagiarismResult};
 
@@ -48,6 +51,8 @@ const MAX_ARCHIVE_ENTRIES: usize = 250_000;
 const XZ_MEM_LIMIT_KB: u32 = 128 * 1024;
 /// Memory limit (KiB) for 7z header + decoder models.
 const SEVENZ_MEM_LIMIT_KB: usize = 256 * 1024;
+/// Minimum ZIP entry count to kick in parallel member decompression.
+const PARALLEL_ZIP_THRESHOLD: usize = 32;
 
 /// Shared safety & zip-bomb budget threaded through an archive and all of its nested layers.
 #[derive(Debug, Default)]
@@ -76,6 +81,42 @@ impl ArchiveBudget {
         } else {
             true
         }
+    }
+}
+
+/// Atomic archive budget shared across Rayon workers during parallel ZIP or OCI-layer extraction.
+struct SharedArchiveBudget {
+    extracted_text_bytes: AtomicU64,
+    entries_visited: AtomicUsize,
+    limit_hit: AtomicBool,
+}
+
+impl SharedArchiveBudget {
+    fn from_budget(b: &ArchiveBudget) -> Self {
+        Self {
+            extracted_text_bytes: AtomicU64::new(b.extracted_text_bytes),
+            entries_visited: AtomicUsize::new(b.entries_visited),
+            limit_hit: AtomicBool::new(b.limit_hit),
+        }
+    }
+
+    fn charge_text_bytes(&self, bytes: u64) -> bool {
+        if self.limit_hit.load(Ordering::Relaxed) {
+            return false;
+        }
+        let prev = self.extracted_text_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if prev.saturating_add(bytes) > MAX_ARCHIVE_TOTAL_TEXT_BYTES {
+            self.limit_hit.store(true, Ordering::Relaxed);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn sync_back(&self, target: &mut ArchiveBudget) {
+        target.extracted_text_bytes = self.extracted_text_bytes.load(Ordering::Relaxed);
+        target.entries_visited = self.entries_visited.load(Ordering::Relaxed);
+        target.limit_hit = self.limit_hit.load(Ordering::Relaxed);
     }
 }
 
@@ -444,6 +485,95 @@ fn format_nested_prefix(prefix: &str, clean_name: &str) -> String {
 }
 
 // =============================================================================
+// Pre-Compressed Sibling Deduplication (`.js` + `.js.gz` 4× Match Blowup Fix)
+// =============================================================================
+
+/// If `id` represents a single-compressed archive sibling of the form `<base>.{gz,bz2,xz,zst}!<leaf>`
+/// where `<base>` ends with `<leaf>`, return `Some(base)` (the exact ID of its uncompressed sibling
+/// inside the same archive).
+fn precompressed_sibling_base_id(id: &str) -> Option<&str> {
+    let (outer, leaf) = id.rsplit_once('!')?;
+    if leaf.is_empty() {
+        return None;
+    }
+    let (_, base) = strip_single_compression_ext(outer)?;
+    if base == leaf || base.ends_with(&format!("/{leaf}")) || base.ends_with(&format!("!{leaf}")) {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// Remove pre-compressed siblings (`<path>.gz`/`.bz2`/`.xz`/`.zst`) extracted from the same archive
+/// (`out[start_len..]`) whenever `<path>` also exists in that archive with identical decompressed
+/// BLAKE3 digest. Standalone `.gz` entries (without an uncompressed sibling) and `.gz` entries whose
+/// decompressed bytes differ from `<path>` are always retained.
+fn dedup_precompressed_siblings(
+    out: &mut Vec<RawCollectedFile>,
+    start_len: usize,
+    skipped: &mut Vec<String>,
+) {
+    if out.len() <= start_len + 1 {
+        return;
+    }
+
+    // Collect indices of candidate pre-compressed siblings and index all plain entries by ID.
+    let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(out.len() - start_len);
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+
+    for (idx, item) in out.iter().enumerate().skip(start_len) {
+        if let Some(base) = precompressed_sibling_base_id(&item.id) {
+            candidates.push((idx, base.to_string()));
+        } else {
+            id_to_idx.insert(item.id.clone(), idx);
+        }
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut drop_flags = vec![false; out.len() - start_len];
+    let mut any_dropped = false;
+
+    for (comp_idx, base_id) in candidates {
+        let Some(&plain_idx) = id_to_idx.get(&base_id) else {
+            continue;
+        };
+        if out[comp_idx].payload.byte_len() != out[plain_idx].payload.byte_len() {
+            continue;
+        }
+        // Compute/cache BLAKE3 digests only for same-length sibling pairs.
+        let comp_b3 = out[comp_idx].payload.blake3_hex().to_string();
+        let plain_b3 = out[plain_idx].payload.blake3_hex().to_string();
+        if comp_b3 == plain_b3 {
+            drop_flags[comp_idx - start_len] = true;
+            any_dropped = true;
+            skipped.push(format!(
+                "{} (duplicate pre-compressed sibling skipped)",
+                out[comp_idx].id
+            ));
+        }
+    }
+
+    if any_dropped {
+        let mut rel = 0usize;
+        let mut cur = 0usize;
+        out.retain(|_| {
+            let keep = if cur < start_len {
+                true
+            } else {
+                let k = !drop_flags[rel];
+                rel += 1;
+                k
+            };
+            cur += 1;
+            keep
+        });
+    }
+}
+
+// =============================================================================
 // Top-Level Public Dispatch Entry Points
 // =============================================================================
 
@@ -466,7 +596,16 @@ pub(crate) fn collect_archive_file(
             path.display()
         )));
     };
-    collect_archive_file_with_kind(path, kind, prefix, config, explicit_source, out, skipped, cancel)
+    collect_archive_file_with_kind(
+        path,
+        kind,
+        prefix,
+        config,
+        explicit_source,
+        out,
+        skipped,
+        cancel,
+    )
 }
 
 /// Collect source/document files from an archive file on disk whose [`ArchiveKind`] is known.
@@ -561,6 +700,25 @@ pub(crate) fn collect_zip_bytes(
 // ZIP-Family Archives (.zip, .jar, .war, .ear, .aar, .apk, .whl, .nupkg, ...)
 // =============================================================================
 
+enum ZipWorkItem {
+    Plain {
+        idx: usize,
+        clean_name: String,
+        declared_size: u64,
+    },
+    Office {
+        idx: usize,
+        clean_name: String,
+        declared_size: u64,
+    },
+    SingleCompressed {
+        idx: usize,
+        clean_name: String,
+        comp: SingleCompression,
+        inner_path: String,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_zip_file_with_budget(
     path: &Path,
@@ -575,8 +733,24 @@ fn collect_zip_file_with_budget(
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let archive_name = path.to_string_lossy().into_owned();
-    let archive = ZipArchive::new(reader)
+    let mut archive = ZipArchive::new(reader)
         .map_err(|e| PlagiarismError::Archive(format!("{archive_name}: {e}")))?;
+
+    if depth == 0 && archive.len() >= PARALLEL_ZIP_THRESHOLD {
+        return extract_zip_file_parallel(
+            path,
+            &mut archive,
+            &archive_name,
+            prefix,
+            config,
+            out,
+            skipped,
+            cancel,
+            depth,
+            budget,
+        );
+    }
+
     extract_zip_archive(
         archive,
         &archive_name,
@@ -588,6 +762,308 @@ fn collect_zip_file_with_budget(
         depth,
         budget,
     )
+}
+
+/// Fast parallel ZIP extractor for top-level ZIPs with >= 32 entries: scans Central Directory
+/// metadata once, decompresses all regular/office/single-compressed entries concurrently across
+/// Rayon workers (each opening one `ZipArchive` handle), handles any nested multi-file archives,
+/// and deduplicates identical pre-compressed siblings (`.js` + `.js.gz`).
+#[allow(clippy::too_many_arguments)]
+fn extract_zip_file_parallel(
+    path: &Path,
+    archive: &mut ZipArchive<BufReader<File>>,
+    archive_name: &str,
+    prefix: &str,
+    config: &SimilarityConfig,
+    out: &mut Vec<RawCollectedFile>,
+    skipped: &mut Vec<String>,
+    cancel: Option<&AtomicBool>,
+    depth: usize,
+    budget: &mut ArchiveBudget,
+) -> PlagiarismResult<()> {
+    let start_len = out.len();
+    let entry_count = archive.len();
+    let mut parallel_items: Vec<ZipWorkItem> = Vec::new();
+    let mut nested_indices: Vec<(usize, ArchiveKind, String, u64)> = Vec::new();
+
+    for idx in 0..entry_count {
+        check_cancelled(cancel)?;
+        if budget.limit_hit {
+            break;
+        }
+        if !budget.record_entry() {
+            skipped.push(format!("{archive_name} (archive entry count limit reached)"));
+            break;
+        }
+
+        let entry = match archive.by_index_raw(idx) {
+            Ok(e) => e,
+            Err(err) => {
+                skipped.push(format!("{archive_name}!#{idx} (zip entry error: {err})"));
+                continue;
+            }
+        };
+
+        let raw_name = decode_archive_entry_name(entry.name_raw());
+        if raw_name.ends_with('/') || (entry.is_dir() && entry.size() == 0) {
+            continue;
+        }
+        let Some(clean_name) = sanitize_archive_entry_path(&raw_name) else {
+            skipped.push(format!(
+                "{archive_name}!{raw_name} (rejected unsafe archive path)"
+            ));
+            continue;
+        };
+
+        let declared_size = entry.size();
+        let entry_path = Path::new(&clean_name);
+
+        if is_office_doc_path(entry_path) {
+            if !matches_extension_filter(entry_path, config) {
+                continue;
+            }
+            if declared_size > config.max_file_bytes {
+                skipped.push(format!("{archive_name}!{clean_name} (exceeds max_file_bytes)"));
+                continue;
+            }
+            parallel_items.push(ZipWorkItem::Office {
+                idx,
+                clean_name,
+                declared_size,
+            });
+            continue;
+        }
+
+        if let Some((comp, inner_path)) = strip_single_compression_ext(&clean_name)
+            && !is_tar_family_path(entry_path)
+        {
+            let inner_p = Path::new(inner_path);
+            let inner_is_archive = archive_kind_from_path(inner_p);
+            if inner_is_archive.is_some() {
+                // Compressed nested multi-file archive (e.g. `.zip.gz`): handle via sequential path.
+                nested_indices.push((
+                    idx,
+                    ArchiveKind::SingleCompressed(comp),
+                    clean_name,
+                    declared_size,
+                ));
+            } else if is_office_doc_path(inner_p) || matches_extension_filter(inner_p, config) {
+                parallel_items.push(ZipWorkItem::SingleCompressed {
+                    idx,
+                    clean_name: clean_name.clone(),
+                    comp,
+                    inner_path: inner_path.to_string(),
+                });
+            }
+            continue;
+        }
+
+        if let Some(nested_kind) = archive_kind_from_path(entry_path) {
+            nested_indices.push((idx, nested_kind, clean_name, declared_size));
+            continue;
+        }
+
+        if !matches_extension_filter(entry_path, config) {
+            continue;
+        }
+        if declared_size > config.max_file_bytes {
+            skipped.push(format!("{archive_name}!{clean_name} (exceeds max_file_bytes)"));
+            continue;
+        }
+        parallel_items.push(ZipWorkItem::Plain {
+            idx,
+            clean_name,
+            declared_size,
+        });
+    }
+
+    // Parallel decompression of regular, office, and single-compressed entries.
+    let shared_budget = SharedArchiveBudget::from_budget(budget);
+    let par_results: PlagiarismResult<Vec<(Option<RawCollectedFile>, Vec<String>)>> = parallel_items
+        .into_par_iter()
+        .map_init(
+            || {
+                File::open(path)
+                    .ok()
+                    .and_then(|f| ZipArchive::new(BufReader::new(f)).ok())
+            },
+            |worker_zip, item| -> PlagiarismResult<(Option<RawCollectedFile>, Vec<String>)> {
+                check_cancelled(cancel)?;
+                if shared_budget.limit_hit.load(Ordering::Relaxed) {
+                    return Ok((None, Vec::new()));
+                }
+                let mut local_skipped = Vec::new();
+                let Some(zip_arch) = worker_zip.as_mut() else {
+                    return Ok((None, local_skipped));
+                };
+
+                match item {
+                    ZipWorkItem::Plain {
+                        idx,
+                        clean_name,
+                        declared_size,
+                    } => {
+                        let mut entry = match zip_arch.by_index(idx) {
+                            Ok(e) => e,
+                            Err(err) => {
+                                local_skipped.push(format!(
+                                    "{archive_name}!{clean_name} (zip read error: {err})"
+                                ));
+                                return Ok((None, local_skipped));
+                            }
+                        };
+                        let Some(buf) = read_bounded_entry(
+                            &mut entry,
+                            config.max_file_bytes,
+                            declared_size,
+                            archive_name,
+                            &clean_name,
+                            &mut local_skipped,
+                        ) else {
+                            return Ok((None, local_skipped));
+                        };
+                        let id = format_entry_id(prefix, archive_name, &clean_name);
+                        let origin = format!("zip://{archive_name}!{clean_name}");
+                        let file = build_plain_collected(
+                            &clean_name,
+                            id,
+                            origin,
+                            buf,
+                            &mut local_skipped,
+                            &shared_budget,
+                        );
+                        Ok((file, local_skipped))
+                    }
+                    ZipWorkItem::Office {
+                        idx,
+                        clean_name,
+                        declared_size,
+                    } => {
+                        let mut entry = match zip_arch.by_index(idx) {
+                            Ok(e) => e,
+                            Err(err) => {
+                                local_skipped.push(format!(
+                                    "{archive_name}!{clean_name} (zip read error: {err})"
+                                ));
+                                return Ok((None, local_skipped));
+                            }
+                        };
+                        let Some(buf) = read_bounded_entry(
+                            &mut entry,
+                            config.max_file_bytes,
+                            declared_size,
+                            archive_name,
+                            &clean_name,
+                            &mut local_skipped,
+                        ) else {
+                            return Ok((None, local_skipped));
+                        };
+                        let id = format_entry_id(prefix, archive_name, &clean_name);
+                        let origin = format!("zip://{archive_name}!{clean_name}");
+                        let file = build_office_collected(
+                            &clean_name,
+                            id,
+                            origin,
+                            &buf,
+                            &mut local_skipped,
+                            &shared_budget,
+                        );
+                        Ok((file, local_skipped))
+                    }
+                    ZipWorkItem::SingleCompressed {
+                        idx,
+                        clean_name,
+                        comp,
+                        inner_path,
+                    } => {
+                        let mut entry = match zip_arch.by_index(idx) {
+                            Ok(e) => e,
+                            Err(err) => {
+                                local_skipped.push(format!(
+                                    "{archive_name}!{clean_name} (zip read error: {err})"
+                                ));
+                                return Ok((None, local_skipped));
+                            }
+                        };
+                        let Some(buf) = decompress_single_stream_bounded(
+                            &mut entry,
+                            comp,
+                            config.max_file_bytes,
+                            archive_name,
+                            &clean_name,
+                            &mut local_skipped,
+                        ) else {
+                            return Ok((None, local_skipped));
+                        };
+                        let inner_leaf = leaf_name(&inner_path);
+                        let entry_id = format_entry_id(prefix, archive_name, &clean_name);
+                        let id = format!("{entry_id}!{inner_leaf}");
+                        let origin = format!("zip://{archive_name}!{clean_name}!{inner_leaf}");
+                        let file = if is_office_doc_path(Path::new(&inner_path)) {
+                            build_office_collected(
+                                &inner_path,
+                                id,
+                                origin,
+                                &buf,
+                                &mut local_skipped,
+                                &shared_budget,
+                            )
+                        } else {
+                            build_plain_collected(
+                                &inner_path,
+                                id,
+                                origin,
+                                buf,
+                                &mut local_skipped,
+                                &shared_budget,
+                            )
+                        };
+                        Ok((file, local_skipped))
+                    }
+                }
+            },
+        )
+        .collect();
+
+    shared_budget.sync_back(budget);
+    for (maybe_file, mut local_skipped) in par_results? {
+        if let Some(f) = maybe_file {
+            out.push(f);
+        }
+        skipped.append(&mut local_skipped);
+    }
+
+    // Handle any nested multi-file archives sequentially via the already-open handle.
+    for (idx, nested_kind, clean_name, declared_size) in nested_indices {
+        check_cancelled(cancel)?;
+        if budget.limit_hit {
+            break;
+        }
+        let mut entry = match archive.by_index(idx) {
+            Ok(e) => e,
+            Err(err) => {
+                skipped.push(format!("{archive_name}!{clean_name} (zip entry error: {err})"));
+                continue;
+            }
+        };
+        handle_nested_archive_from_reader(
+            &mut entry,
+            nested_kind,
+            declared_size,
+            archive_name,
+            &clean_name,
+            prefix,
+            config,
+            out,
+            skipped,
+            cancel,
+            depth,
+            budget,
+        )?;
+    }
+
+    dedup_precompressed_siblings(out, start_len, skipped);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,6 +1106,7 @@ fn extract_zip_archive<R: Read + Seek>(
     depth: usize,
     budget: &mut ArchiveBudget,
 ) -> PlagiarismResult<()> {
+    let start_len = out.len();
     let entry_count = archive.len();
 
     for idx in 0..entry_count {
@@ -757,15 +1234,23 @@ fn extract_zip_archive<R: Read + Seek>(
 
         let id = format_entry_id(prefix, archive_name, &clean_name);
         let origin = format!("zip://{archive_name}!{clean_name}");
-        ingest_plain_bytes(&clean_name, id, origin, &buf, out, skipped, budget);
+        ingest_plain_bytes(&clean_name, id, origin, buf, out, skipped, budget);
     }
 
+    dedup_precompressed_siblings(out, start_len, skipped);
     Ok(())
 }
 
 // =============================================================================
-// TAR-Family Archives & Streaming Docker/OCI Layer Extraction
+// TAR-Family Archives & Parallel Streaming Docker/OCI Layer Extraction
 // =============================================================================
+
+struct PlainTarEntrySlice {
+    offset: u64,
+    size: u64,
+    clean_name: String,
+    is_layer_candidate: bool,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn collect_tar_file_with_budget(
@@ -779,9 +1264,28 @@ fn collect_tar_file_with_budget(
     depth: usize,
     budget: &mut ArchiveBudget,
 ) -> PlagiarismResult<()> {
+    let archive_name = path.to_string_lossy().into_owned();
+
+    // Fast parallel layer extraction for top-level uncompressed TAR / Docker-OCI archives:
+    // jump through headers via `entries_with_seek()` in O(entries) and stream all OCI layers in parallel!
+    if comp == TarCompression::Plain
+        && depth == 0
+        && let Some(()) = try_collect_plain_tar_parallel(
+            path,
+            &archive_name,
+            prefix,
+            config,
+            out,
+            skipped,
+            cancel,
+            budget,
+        )?
+    {
+        return Ok(());
+    }
+
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let archive_name = path.to_string_lossy().into_owned();
     extract_tar_from_reader(
         &mut reader,
         comp,
@@ -794,6 +1298,234 @@ fn collect_tar_file_with_budget(
         depth,
         budget,
     )
+}
+
+/// Inspect a top-level uncompressed `.tar` using `entries_with_seek()`. If it contains >= 2 nested
+/// layer/archive blobs (e.g. a Docker/OCI image tar), extract all entries/layers in parallel across
+/// Rayon workers and return `Ok(Some(()))`; otherwise return `Ok(None)` to use standard streaming.
+#[allow(clippy::too_many_arguments)]
+fn try_collect_plain_tar_parallel(
+    path: &Path,
+    archive_name: &str,
+    prefix: &str,
+    config: &SimilarityConfig,
+    out: &mut Vec<RawCollectedFile>,
+    skipped: &mut Vec<String>,
+    cancel: Option<&AtomicBool>,
+    budget: &mut ArchiveBudget,
+) -> PlagiarismResult<Option<()>> {
+    let file = File::open(path)?;
+    let mut archive = tar::Archive::new(file);
+    let entries = match archive.entries_with_seek() {
+        Ok(e) => e,
+        Err(_) => return Ok(None),
+    };
+
+    let mut slices: Vec<PlainTarEntrySlice> = Vec::new();
+    let mut layer_count: usize = 0;
+
+    for entry_res in entries {
+        check_cancelled(cancel)?;
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => return Ok(None),
+        };
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let raw_name = decode_archive_entry_name(&entry.path_bytes());
+        let Some(clean_name) = sanitize_archive_entry_path(&raw_name) else {
+            continue;
+        };
+        let size = entry.size();
+        let offset = entry.raw_file_position();
+        let entry_path = Path::new(&clean_name);
+
+        let is_layer_candidate = (entry_path.extension().is_none() && size >= 263)
+            || archive_kind_from_path(entry_path).is_some();
+        if is_layer_candidate {
+            layer_count += 1;
+        }
+        slices.push(PlainTarEntrySlice {
+            offset,
+            size,
+            clean_name,
+            is_layer_candidate,
+        });
+        if slices.len() > MAX_ARCHIVE_ENTRIES {
+            return Ok(None);
+        }
+    }
+
+    if layer_count < 2 {
+        return Ok(None);
+    }
+
+    let start_len = out.len();
+    let shared_budget = SharedArchiveBudget::from_budget(budget);
+    // Keep only entries we might extract (layers, nested archives, single-compressed, or matching ext).
+    let filtered: Vec<PlainTarEntrySlice> = slices
+        .into_iter()
+        .filter(|s| {
+            let p = Path::new(&s.clean_name);
+            s.is_layer_candidate
+                || is_office_doc_path(p)
+                || strip_single_compression_ext(&s.clean_name).is_some()
+                || matches_extension_filter(p, config)
+        })
+        .collect();
+
+    let chunk_results: PlagiarismResult<Vec<(Vec<RawCollectedFile>, Vec<String>)>> = filtered
+        .into_par_iter()
+        .map(|slice| -> PlagiarismResult<(Vec<RawCollectedFile>, Vec<String>)> {
+            check_cancelled(cancel)?;
+            if shared_budget.limit_hit.load(Ordering::Relaxed) {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let mut local_out = Vec::new();
+            let mut local_skipped = Vec::new();
+            let mut local_budget = ArchiveBudget {
+                extracted_text_bytes: shared_budget.extracted_text_bytes.load(Ordering::Relaxed),
+                entries_visited: 0,
+                limit_hit: false,
+            };
+
+            let mut f = File::open(path)?;
+            f.seek(SeekFrom::Start(slice.offset))?;
+            let mut limited = BufReader::with_capacity(64 * 1024, f).take(slice.size);
+            let entry_path = Path::new(&slice.clean_name);
+
+            if is_office_doc_path(entry_path) {
+                if matches_extension_filter(entry_path, config)
+                    && slice.size <= config.max_file_bytes
+                    && let Some(buf) = read_bounded_entry(
+                        &mut limited,
+                        config.max_file_bytes,
+                        slice.size,
+                        archive_name,
+                        &slice.clean_name,
+                        &mut local_skipped,
+                    )
+                {
+                    let id = format_entry_id(prefix, archive_name, &slice.clean_name);
+                    let origin = format!("tar://{archive_name}!{}", slice.clean_name);
+                    if let Some(collected) = build_office_collected(
+                        &slice.clean_name,
+                        id,
+                        origin,
+                        &buf,
+                        &mut local_skipped,
+                        &shared_budget,
+                    ) {
+                        local_out.push(collected);
+                    }
+                }
+                return Ok((local_out, local_skipped));
+            }
+
+            if let Some((comp, inner_path)) = strip_single_compression_ext(&slice.clean_name)
+                && !is_tar_family_path(entry_path)
+            {
+                let before = local_budget.extracted_text_bytes;
+                handle_nested_single_compressed(
+                    &mut limited,
+                    comp,
+                    inner_path,
+                    archive_name,
+                    &slice.clean_name,
+                    prefix,
+                    "tar",
+                    config,
+                    &mut local_out,
+                    &mut local_skipped,
+                    cancel,
+                    0,
+                    &mut local_budget,
+                )?;
+                let delta = local_budget.extracted_text_bytes.saturating_sub(before);
+                let _ = shared_budget.charge_text_bytes(delta);
+                return Ok((local_out, local_skipped));
+            }
+
+            if let Some(nested_kind) = archive_kind_from_path(entry_path) {
+                let before = local_budget.extracted_text_bytes;
+                handle_nested_archive_from_reader(
+                    &mut limited,
+                    nested_kind,
+                    slice.size,
+                    archive_name,
+                    &slice.clean_name,
+                    prefix,
+                    config,
+                    &mut local_out,
+                    &mut local_skipped,
+                    cancel,
+                    0,
+                    &mut local_budget,
+                )?;
+                let delta = local_budget.extracted_text_bytes.saturating_sub(before);
+                let _ = shared_budget.charge_text_bytes(delta);
+                return Ok((local_out, local_skipped));
+            }
+
+            if entry_path.extension().is_none() && slice.size >= 263 {
+                let before = local_budget.extracted_text_bytes;
+                probe_and_stream_extensionless_tar_entry(
+                    &mut limited,
+                    archive_name,
+                    &slice.clean_name,
+                    slice.size,
+                    prefix,
+                    true,
+                    config,
+                    &mut local_out,
+                    &mut local_skipped,
+                    cancel,
+                    0,
+                    &mut local_budget,
+                )?;
+                let delta = local_budget.extracted_text_bytes.saturating_sub(before);
+                let _ = shared_budget.charge_text_bytes(delta);
+                return Ok((local_out, local_skipped));
+            }
+
+            if matches_extension_filter(entry_path, config)
+                && slice.size <= config.max_file_bytes
+                && let Some(buf) = read_bounded_entry(
+                    &mut limited,
+                    config.max_file_bytes,
+                    slice.size,
+                    archive_name,
+                    &slice.clean_name,
+                    &mut local_skipped,
+                )
+            {
+                let id = format_entry_id(prefix, archive_name, &slice.clean_name);
+                let origin = format!("tar://{archive_name}!{}", slice.clean_name);
+                if let Some(collected) = build_plain_collected(
+                    &slice.clean_name,
+                    id,
+                    origin,
+                    buf,
+                    &mut local_skipped,
+                    &shared_budget,
+                ) {
+                    local_out.push(collected);
+                }
+            }
+
+            Ok((local_out, local_skipped))
+        })
+        .collect();
+
+    shared_budget.sync_back(budget);
+    for (mut lo, mut ls) in chunk_results? {
+        out.append(&mut lo);
+        skipped.append(&mut ls);
+    }
+
+    dedup_precompressed_siblings(out, start_len, skipped);
+    Ok(Some(()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -908,6 +1640,7 @@ fn extract_tar_archive(
     depth: usize,
     budget: &mut ArchiveBudget,
 ) -> PlagiarismResult<()> {
+    let start_len = out.len();
     let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries()
@@ -1062,9 +1795,10 @@ fn extract_tar_archive(
 
         let id = format_entry_id(prefix, archive_name, &clean_name);
         let origin = format!("tar://{archive_name}!{clean_name}");
-        ingest_plain_bytes(&clean_name, id, origin, &buf, out, skipped, budget);
+        ingest_plain_bytes(&clean_name, id, origin, buf, out, skipped, budget);
     }
 
+    dedup_precompressed_siblings(out, start_len, skipped);
     Ok(())
 }
 
@@ -1316,6 +2050,7 @@ fn extract_7z_archive<R: Read + Seek>(
     depth: usize,
     budget: &mut ArchiveBudget,
 ) -> PlagiarismResult<()> {
+    let start_len = out.len();
     let mut cancelled = false;
 
     let res = reader.for_each_entries_with_decision(|entry, data_reader| {
@@ -1452,7 +2187,7 @@ fn extract_7z_archive<R: Read + Seek>(
         ) {
             let id = format_entry_id(prefix, archive_name, &clean_name);
             let origin = format!("7z://{archive_name}!{clean_name}");
-            ingest_plain_bytes(&clean_name, id, origin, &buf, out, skipped, budget);
+            ingest_plain_bytes(&clean_name, id, origin, buf, out, skipped, budget);
         }
 
         Ok(if budget.limit_hit {
@@ -1465,7 +2200,9 @@ fn extract_7z_archive<R: Read + Seek>(
     if cancelled {
         return Err(PlagiarismError::Cancelled);
     }
-    res.map_err(|e| PlagiarismError::Archive(format!("{archive_name}: {e}")))
+    res.map_err(|e| PlagiarismError::Archive(format!("{archive_name}: {e}")))?;
+    dedup_precompressed_siblings(out, start_len, skipped);
+    Ok(())
 }
 
 // =============================================================================
@@ -1576,6 +2313,7 @@ fn extract_rar_archive(
     depth: usize,
     budget: &mut ArchiveBudget,
 ) -> PlagiarismResult<()> {
+    let start_len = out.len();
     let members: Vec<MemberInfo> = archive.entries().collect();
 
     for (idx, member) in members.into_iter().enumerate() {
@@ -1691,7 +2429,9 @@ fn extract_rar_archive(
                     "{archive_name}!{clean_name} (uncompressed size exceeds limit)"
                 ));
             } else {
-                skipped.push(format!("{archive_name}!{clean_name} (rar extract error: {err})"));
+                skipped.push(format!(
+                    "{archive_name}!{clean_name} (rar extract error: {err})"
+                ));
             }
             continue;
         }
@@ -1737,10 +2477,11 @@ fn extract_rar_archive(
         } else {
             let id = format_entry_id(prefix, archive_name, &clean_name);
             let origin = format!("rar://{archive_name}!{clean_name}");
-            ingest_plain_bytes(&clean_name, id, origin, &buf, out, skipped, budget);
+            ingest_plain_bytes(&clean_name, id, origin, buf, out, skipped, budget);
         }
     }
 
+    dedup_precompressed_siblings(out, start_len, skipped);
     Ok(())
 }
 
@@ -1835,7 +2576,7 @@ fn collect_single_compressed_file_with_budget(
     if inner_is_office {
         ingest_office_bytes(inner_name, id, origin, &buf, out, skipped, budget);
     } else {
-        ingest_plain_bytes(inner_name, id, origin, &buf, out, skipped, budget);
+        ingest_plain_bytes(inner_name, id, origin, buf, out, skipped, budget);
     }
     Ok(())
 }
@@ -1910,7 +2651,7 @@ fn handle_nested_single_compressed(
     if inner_is_office {
         ingest_office_bytes(inner_path, id, origin, &buf, out, skipped, budget);
     } else {
-        ingest_plain_bytes(inner_path, id, origin, &buf, out, skipped, budget);
+        ingest_plain_bytes(inner_path, id, origin, buf, out, skipped, budget);
     }
     Ok(())
 }
@@ -2189,16 +2930,82 @@ fn read_bounded_entry<R: Read + ?Sized>(
     Some(buf)
 }
 
+fn build_plain_collected(
+    lang_hint_path: &str,
+    id: String,
+    origin: String,
+    buf: Vec<u8>,
+    skipped: &mut Vec<String>,
+    budget: &SharedArchiveBudget,
+) -> Option<RawCollectedFile> {
+    if looks_binary(&buf) {
+        skipped.push(format!("{id} (binary skipped)"));
+        return None;
+    }
+    if !budget.charge_text_bytes(buf.len() as u64) {
+        skipped.push(format!("{id} (archive cumulative text size limit reached)"));
+        return None;
+    }
+    let language = SourceLanguage::from_path(lang_hint_path);
+    Some(RawCollectedFile {
+        id,
+        origin,
+        language,
+        payload: RawPayload::RawBytes {
+            bytes: buf,
+            precomputed_blake3: None,
+        },
+    })
+}
+
+fn build_office_collected(
+    doc_name: &str,
+    id: String,
+    origin: String,
+    buf: &[u8],
+    skipped: &mut Vec<String>,
+    budget: &SharedArchiveBudget,
+) -> Option<RawCollectedFile> {
+    let extracted = match lc_docs::extract_document_bytes(doc_name, buf) {
+        Ok(doc) => doc,
+        Err(err) => {
+            skipped.push(format!("{id} (office/PDF extract error: {err})"));
+            return None;
+        }
+    };
+    let content = extracted.plain_text_for_plagiarism();
+    if content.trim().is_empty() {
+        skipped.push(format!("{id} (no extractable document text)"));
+        return None;
+    }
+    if !budget.charge_text_bytes(content.len() as u64) {
+        skipped.push(format!("{id} (archive cumulative text size limit reached)"));
+        return None;
+    }
+    let digest = EvidenceDigest {
+        sha256: extracted.sha256,
+        blake3: extracted.blake3,
+        byte_len: extracted.file_size,
+        line_count: count_lines_bytes(content.as_bytes()),
+    };
+    Some(RawCollectedFile {
+        id,
+        origin,
+        language: SourceLanguage::PlainText,
+        payload: RawPayload::Decoded { content, digest },
+    })
+}
+
 fn ingest_plain_bytes(
     lang_hint_path: &str,
     id: String,
     origin: String,
-    buf: &[u8],
+    buf: Vec<u8>,
     out: &mut Vec<RawCollectedFile>,
     skipped: &mut Vec<String>,
     budget: &mut ArchiveBudget,
 ) {
-    if looks_binary(buf) {
+    if looks_binary(&buf) {
         skipped.push(format!("{id} (binary skipped)"));
         return;
     }
@@ -2206,15 +3013,15 @@ fn ingest_plain_bytes(
         skipped.push(format!("{id} (archive cumulative text size limit reached)"));
         return;
     }
-    let digest = compute_digest_bytes(buf);
-    let content = decode_text_bytes(buf);
     let language = SourceLanguage::from_path(lang_hint_path);
     out.push(RawCollectedFile {
         id,
         origin,
         language,
-        content,
-        digest,
+        payload: RawPayload::RawBytes {
+            bytes: buf,
+            precomputed_blake3: None,
+        },
     });
 }
 
@@ -2253,8 +3060,7 @@ fn ingest_office_bytes(
         id,
         origin,
         language: SourceLanguage::PlainText,
-        content,
-        digest,
+        payload: RawPayload::Decoded { content, digest },
     });
 }
 

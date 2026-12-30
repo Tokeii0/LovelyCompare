@@ -1,6 +1,6 @@
 //! Structural binary & package comparison engine and forensic risk verdict synthesizer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -171,9 +171,13 @@ pub fn compare_binary_files(
     left: impl AsRef<Path>,
     right: impl AsRef<Path>,
 ) -> BinaryResult<BinaryCompareReport> {
-    let left_analysis = analyze_binary_file(left)?;
-    let right_analysis = analyze_binary_file(right)?;
-    Ok(compare_binary_analyses(left_analysis, right_analysis))
+    let left_ref = left.as_ref();
+    let right_ref = right.as_ref();
+    let (left_res, right_res) = rayon::join(
+        || analyze_binary_file(left_ref),
+        || analyze_binary_file(right_ref),
+    );
+    Ok(compare_binary_analyses(left_res?, right_res?))
 }
 
 /// Forensically compare two binary or package byte buffers in memory.
@@ -183,9 +187,11 @@ pub fn compare_binary_bytes(
     right_name: &str,
     right_bytes: &[u8],
 ) -> BinaryResult<BinaryCompareReport> {
-    let left_analysis = analyze_binary_bytes(left_name, left_bytes)?;
-    let right_analysis = analyze_binary_bytes(right_name, right_bytes)?;
-    Ok(compare_binary_analyses(left_analysis, right_analysis))
+    let (left_res, right_res) = rayon::join(
+        || analyze_binary_bytes(left_name, left_bytes),
+        || analyze_binary_bytes(right_name, right_bytes),
+    );
+    Ok(compare_binary_analyses(left_res?, right_res?))
 }
 
 /// Compare two already-analyzed [`BinaryAnalysis`] snapshots into a [`BinaryCompareReport`].
@@ -406,30 +412,44 @@ fn diff_symbols(left: &BinaryAnalysis, right: &BinaryAnalysis) -> SymbolsDiff {
     }
 
     // Combined symbol Jaccard across exports + imports (plus dependencies when symbol tables are empty)
-    let mut l_all: BTreeSet<String> = BTreeSet::new();
-    let mut r_all: BTreeSet<String> = BTreeSet::new();
+    // using borrowed zero-allocation composite keys.
+    #[derive(Hash, PartialEq, Eq)]
+    enum SymbolKey<'a> {
+        Export(&'a str),
+        Import(&'a str, &'a str),
+        Dep(&'a str),
+    }
+
+    let mut l_all: HashSet<SymbolKey<'_>> =
+        HashSet::with_capacity(left.exports.len() + left.imports.len());
+    let mut r_all: HashSet<SymbolKey<'_>> =
+        HashSet::with_capacity(right.exports.len() + right.imports.len());
     for s in &left.exports {
-        l_all.insert(format!("exp:{}", s.name));
+        l_all.insert(SymbolKey::Export(s.name.as_str()));
     }
     for s in &right.exports {
-        r_all.insert(format!("exp:{}", s.name));
+        r_all.insert(SymbolKey::Export(s.name.as_str()));
     }
     for i in &left.imports {
-        l_all.insert(format!("imp:{}:{}", i.library, i.symbol));
+        l_all.insert(SymbolKey::Import(i.library.as_str(), i.symbol.as_str()));
     }
     for i in &right.imports {
-        r_all.insert(format!("imp:{}:{}", i.library, i.symbol));
+        r_all.insert(SymbolKey::Import(i.library.as_str(), i.symbol.as_str()));
     }
     if l_all.is_empty() && r_all.is_empty() {
         for d in &left.dependencies {
-            l_all.insert(format!("dep:{d}"));
+            l_all.insert(SymbolKey::Dep(d.as_str()));
         }
         for d in &right.dependencies {
-            r_all.insert(format!("dep:{d}"));
+            r_all.insert(SymbolKey::Dep(d.as_str()));
         }
     }
 
-    let shared_all = l_all.intersection(&r_all).count();
+    let shared_all = if l_all.len() <= r_all.len() {
+        l_all.iter().filter(|k| r_all.contains(*k)).count()
+    } else {
+        r_all.iter().filter(|k| l_all.contains(*k)).count()
+    };
     let union_all = l_all.len() + r_all.len() - shared_all;
     let jaccard_similarity = if union_all == 0 {
         1.0

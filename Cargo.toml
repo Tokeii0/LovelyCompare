@@ -46,6 +46,13 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 directories = "6"
 
+# Performance primitives, SIMD search, mmap, parallelism, hashing & allocator
+memchr = "2"
+memmap2 = "0.9"
+rayon = "1"
+blake3 = { version = "1", features = ["rayon"] }
+mimalloc = { version = "0.1", default-features = false }
+
 # Universal pure-Rust archive decompression & filename encoding
 bzip2-rs = "0.1"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["xz", "std"] }
@@ -57,6 +64,31 @@ encoding_rs = "0.8"
 gpui-kit = { version = "1.1", default-features = false, features = ["component", "assets", "x11", "web-threads"] }
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
+
+[profile.release.package.lc-diff]
+opt-level = 3
+[profile.release.package.lc-vfs]
+opt-level = 3
+[profile.release.package.lc-data]
+opt-level = 3
+[profile.release.package.lc-plagiarism]
+opt-level = 3
+[profile.release.package.lc-apk]
+opt-level = 3
+[profile.release.package.lc-binary]
+opt-level = 3
+[profile.release.package.lc-sqlite]
+opt-level = 3
+[profile.release.package.lc-docs]
+opt-level = 3
+[profile.release.package.lc-media]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3

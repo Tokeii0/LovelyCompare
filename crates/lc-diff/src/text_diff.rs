@@ -818,6 +818,8 @@ fn emit_replace_rows(
 }
 
 fn fast_line_similarity(a: &str, b: &str) -> f32 {
+    const MAX_SIMILARITY_BYTES: usize = 512;
+
     let at = a.trim();
     let bt = b.trim();
     if at == bt {
@@ -826,27 +828,48 @@ fn fast_line_similarity(a: &str, b: &str) -> f32 {
     if at.is_empty() || bt.is_empty() {
         return 0.0;
     }
-    // Lightweight bigram Dice coefficient in O(len) for fast intra-hunk pairing.
+    // Lightweight stack-allocated bigram Dice coefficient capped at 512 bytes (zero heap allocs).
     let ab = at.as_bytes();
     let bb = bt.as_bytes();
+    let ab = &ab[..ab.len().min(MAX_SIMILARITY_BYTES)];
+    let bb = &bb[..bb.len().min(MAX_SIMILARITY_BYTES)];
     if ab.len() < 2 || bb.len() < 2 {
         return if ab[0] == bb[0] { 0.5 } else { 0.0 };
     }
-    let mut counts: std::collections::HashMap<[u8; 2], usize> =
-        std::collections::HashMap::with_capacity(ab.len());
-    for pair in ab.windows(2) {
-        *counts.entry([pair[0], pair[1]]).or_insert(0) += 1;
+
+    let a_len = ab.len() - 1;
+    let b_len = bb.len() - 1;
+    let mut a_bigrams = [0u16; MAX_SIMILARITY_BYTES - 1];
+    let mut b_bigrams = [0u16; MAX_SIMILARITY_BYTES - 1];
+
+    for (dst, pair) in a_bigrams[..a_len].iter_mut().zip(ab.windows(2)) {
+        *dst = u16::from_ne_bytes([pair[0], pair[1]]);
     }
+    for (dst, pair) in b_bigrams[..b_len].iter_mut().zip(bb.windows(2)) {
+        *dst = u16::from_ne_bytes([pair[0], pair[1]]);
+    }
+
+    let a_slice = &mut a_bigrams[..a_len];
+    let b_slice = &mut b_bigrams[..b_len];
+    a_slice.sort_unstable();
+    b_slice.sort_unstable();
+
     let mut inter = 0usize;
-    for pair in bb.windows(2) {
-        if let Some(c) = counts.get_mut(&[pair[0], pair[1]])
-            && *c > 0
-        {
-            *c -= 1;
-            inter += 1;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a_len && j < b_len {
+        match a_slice[i].cmp(&b_slice[j]) {
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
         }
     }
-    (2.0 * inter as f32) / ((ab.len() - 1) + (bb.len() - 1)) as f32
+
+    (2.0 * inter as f32) / (a_len + b_len) as f32
 }
 
 fn build_hunks(rows: &mut [AlignedRow]) -> Vec<DiffHunk> {
@@ -946,26 +969,48 @@ fn apply_moves_to_rows_and_hunks(
     hunks: &mut [DiffHunk],
     moves: &[MovedBlock],
 ) {
+    if moves.is_empty() {
+        return;
+    }
+
+    // `moves` has non-overlapping source_ranges sorted ascending by `source_range.start`.
+    // Build a second sorted index over non-overlapping `dest_range`s for O(log M) row lookup.
+    let mut by_dest: Vec<(Range<usize>, MoveId)> = moves
+        .iter()
+        .map(|mv| (mv.dest_range.clone(), mv.id))
+        .collect();
+    by_dest.sort_by_key(|(r, _)| r.start);
+
+    let find_left_move = |line: usize| -> Option<MoveId> {
+        let idx = moves.partition_point(|mv| mv.source_range.end <= line);
+        moves
+            .get(idx)
+            .filter(|mv| mv.source_range.contains(&line))
+            .map(|mv| mv.id)
+    };
+    let find_right_move = |line: usize| -> Option<MoveId> {
+        let idx = by_dest.partition_point(|(r, _)| r.end <= line);
+        by_dest
+            .get(idx)
+            .filter(|(r, _)| r.contains(&line))
+            .map(|(_, id)| *id)
+    };
+
     for row in rows.iter_mut() {
         if row.kind == DiffKind::Unchanged {
             continue;
         }
-        for mv in moves {
-            let left_in = row
-                .left_line
-                .is_some_and(|l| mv.source_range.contains(&l));
-            let right_in = row
-                .right_line
-                .is_some_and(|r| mv.dest_range.contains(&r));
-            if left_in || right_in {
-                row.move_id = Some(mv.id);
-                if matches!(row.kind, DiffKind::Added | DiffKind::Removed)
-                    || (left_in && row.right_line.is_none())
-                    || (right_in && row.left_line.is_none())
-                {
-                    row.kind = DiffKind::Moved;
-                }
-                break;
+        let left_mv = row.left_line.and_then(find_left_move);
+        let right_mv = row.right_line.and_then(find_right_move);
+        if let Some(mid) = left_mv.or(right_mv) {
+            row.move_id = Some(mid);
+            let left_in = left_mv.is_some();
+            let right_in = right_mv.is_some();
+            if matches!(row.kind, DiffKind::Added | DiffKind::Removed)
+                || (left_in && row.right_line.is_none())
+                || (right_in && row.left_line.is_none())
+            {
+                row.kind = DiffKind::Moved;
             }
         }
     }

@@ -1,17 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::SystemTime;
 
 use bzip2_rs::DecoderReader as Bz2DecoderReader;
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+use flate2::bufread::DeflateDecoder;
 use flate2::read::GzDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use lc_core::{VfsScheme, VfsUri};
 use lzma_rust2::XzReader;
 use rayon::prelude::*;
@@ -35,8 +39,12 @@ const MAX_TAR_SINGLE_READ_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_OCI_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// Safety cap on total merged virtual rootfs entries indexed under `_oci_rootfs/`.
 const MAX_OCI_ROOTFS_ENTRIES: usize = 200_000;
-/// Maximum number of archive TOCs retained in each provider's in-memory cache.
-const MAX_ARCHIVE_CACHE_ENTRIES: usize = 32;
+/// Default maximum number of archive TOCs retained in each provider's byte-weighted LRU cache.
+const DEFAULT_ARCHIVE_CACHE_MAX_ENTRIES: usize = 16;
+/// Default maximum estimated memory footprint (256 MiB) per archive provider LRU cache.
+const DEFAULT_ARCHIVE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Sentinel marking a lazily resolved ZIP entry `data_start` offset.
+const UNRESOLVED_DATA_START: u64 = u64::MAX;
 /// Virtual directory root used to expose merged Docker/OCI image layers inside `.tar` archives.
 pub const OCI_ROOTFS_DIR: &str = "_oci_rootfs";
 
@@ -61,14 +69,11 @@ impl Hasher for FastPathHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h = self.hash;
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_ne_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_ne_bytes(chunk);
             h = (h.rotate_left(5) ^ word).wrapping_mul(K);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut tail = 0u64;
             for &b in rem {
@@ -86,6 +91,492 @@ impl Hasher for FastPathHasher {
 }
 
 type FastPathMap<V> = HashMap<String, V, BuildHasherDefault<FastPathHasher>>;
+type FastPathSet<'a> = HashSet<&'a str, BuildHasherDefault<FastPathHasher>>;
+
+/// Positioned raw read from a shared `File` without mutating any shared stream state.
+#[cfg(windows)]
+#[inline]
+fn read_raw_at(file: &File, abs_offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    file.seek_read(dst, abs_offset)
+}
+
+#[cfg(unix)]
+#[inline]
+fn read_raw_at(file: &File, abs_offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    file.read_at(dst, abs_offset)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn read_raw_at(_file: &File, _abs_offset: u64, _dst: &mut [u8]) -> io::Result<usize> {
+    Err(io::Error::other("positioned file reads are unsupported on this platform"))
+}
+
+/// Read an exact byte slice from `file` starting at `abs_offset`.
+fn read_exact_at(file: &File, mut abs_offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
+    while !dst.is_empty() {
+        match read_raw_at(file, abs_offset, dst) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during positioned archive read",
+                ));
+            }
+            Ok(n) => {
+                abs_offset = abs_offset.saturating_add(n as u64);
+                dst = &mut dst[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Lock-free (on Unix) / single-syscall positioned streaming reader over `[start .. start + len)`
+/// of a shared `Arc<File>`. Eliminates per-file `CreateFileW`/`open` syscalls when streaming or
+/// hashing thousands of archive members concurrently across Rayon threads.
+pub(crate) struct SectionReader {
+    file: Arc<File>,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl SectionReader {
+    pub(crate) fn new(file: Arc<File>, start: u64, len: u64) -> Self {
+        Self {
+            file,
+            start,
+            len,
+            pos: 0,
+        }
+    }
+}
+
+impl Read for SectionReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = self.len.saturating_sub(self.pos);
+        if rem == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let to_read = (rem as usize).min(buf.len());
+        let abs_off = self.start.saturating_add(self.pos);
+        let n = read_raw_at(&self.file, abs_off, &mut buf[..to_read])?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for SectionReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next: i128 = match style {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::End(delta) => (self.len as i128) + (delta as i128),
+            SeekFrom::Current(delta) => (self.pos as i128) + (delta as i128),
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position in archive section",
+            ));
+        }
+        self.pos = (next as u64).min(self.len);
+        Ok(self.pos)
+    }
+}
+
+/// Hash `[offset .. offset + size)` of a shared `File` using BLAKE3 with zero per-file heap
+/// allocation for small/medium payloads and `blake3::Hasher::update_rayon` for large (`>= 2 MiB`)
+/// payloads (such as 500 MB OCI layer blobs).
+fn hash_file_section_blake3(
+    file: &File,
+    offset: u64,
+    size: u64,
+    scratch: &mut [u8],
+    cancel: &Arc<AtomicBool>,
+) -> VfsResult<Option<[u8; 32]>> {
+    const RAYON_THRESHOLD: u64 = 2 * 1024 * 1024;
+    const RAYON_CHUNK: usize = 2 * 1024 * 1024;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VfsError::Cancelled);
+    }
+    if size == 0 {
+        return Ok(Some(*blake3::hash(&[]).as_bytes()));
+    }
+    if size <= scratch.len() as u64 {
+        let len = size as usize;
+        if read_exact_at(file, offset, &mut scratch[..len]).is_err() {
+            return Ok(None);
+        }
+        return Ok(Some(*blake3::hash(&scratch[..len]).as_bytes()));
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    let mut pos = 0u64;
+
+    if size >= RAYON_THRESHOLD {
+        let mut big_buf = vec![0u8; RAYON_CHUNK];
+        while pos < size {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(VfsError::Cancelled);
+            }
+            let want = (size - pos).min(big_buf.len() as u64) as usize;
+            if read_exact_at(file, offset + pos, &mut big_buf[..want]).is_err() {
+                return Ok(None);
+            }
+            if want >= 256 * 1024 {
+                hasher.update_rayon(&big_buf[..want]);
+            } else {
+                hasher.update(&big_buf[..want]);
+            }
+            pos += want as u64;
+        }
+        return Ok(Some(*hasher.finalize().as_bytes()));
+    }
+
+    while pos < size {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VfsError::Cancelled);
+        }
+        let want = (size - pos).min(scratch.len() as u64) as usize;
+        if read_exact_at(file, offset + pos, &mut scratch[..want]).is_err() {
+            return Ok(None);
+        }
+        hasher.update(&scratch[..want]);
+        pos += want as u64;
+    }
+    Ok(Some(*hasher.finalize().as_bytes()))
+}
+
+/// Stream-decompress and BLAKE3-hash a `CompressionMethod::Deflated` ZIP section reusing the
+/// caller's `flate2::Decompress` state and scratch buffers (zero per-entry heap allocations!).
+#[allow(clippy::too_many_arguments)]
+fn hash_deflated_zip_section_blake3(
+    file: &File,
+    data_start: u64,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    decomp: &mut Decompress,
+    in_buf: &mut [u8],
+    out_buf: &mut [u8],
+    cancel: &Arc<AtomicBool>,
+) -> VfsResult<Option<[u8; 32]>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VfsError::Cancelled);
+    }
+    if uncompressed_size == 0 && compressed_size == 0 {
+        return Ok(Some(*blake3::hash(&[]).as_bytes()));
+    }
+
+    decomp.reset(false);
+    let mut hasher = blake3::Hasher::new();
+    let mut in_off = 0u64;
+    let mut total_out = 0u64;
+    let mut in_len = 0usize;
+    let mut in_pos = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VfsError::Cancelled);
+        }
+        if in_pos == in_len && in_off < compressed_size {
+            let want = (compressed_size - in_off).min(in_buf.len() as u64) as usize;
+            if read_exact_at(file, data_start + in_off, &mut in_buf[..want]).is_err() {
+                return Ok(None);
+            }
+            in_off += want as u64;
+            in_len = want;
+            in_pos = 0;
+        }
+
+        let input_eof = in_pos == in_len && in_off >= compressed_size;
+        let flush = if input_eof {
+            FlushDecompress::Finish
+        } else {
+            FlushDecompress::None
+        };
+
+        let before_in = decomp.total_in();
+        let before_out = decomp.total_out();
+        let status = match decomp.decompress(&in_buf[in_pos..in_len], out_buf, flush) {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let consumed = (decomp.total_in() - before_in) as usize;
+        let produced = (decomp.total_out() - before_out) as usize;
+        in_pos += consumed;
+
+        if produced > 0 {
+            let remaining_allowed = uncompressed_size.saturating_sub(total_out) as usize;
+            let take = produced.min(remaining_allowed);
+            if take > 0 {
+                hasher.update(&out_buf[..take]);
+                total_out += take as u64;
+            }
+            if total_out >= uncompressed_size {
+                break;
+            }
+        }
+
+        match status {
+            Status::StreamEnd => break,
+            Status::Ok => {
+                if consumed == 0 && produced == 0 && input_eof {
+                    break;
+                }
+            }
+            Status::BufError => {
+                if input_eof && produced == 0 {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    if total_out != uncompressed_size {
+        return Ok(None);
+    }
+    Ok(Some(*hasher.finalize().as_bytes()))
+}
+
+struct CachedIndexEntry<T> {
+    value: Arc<T>,
+    archive_mtime: Option<SystemTime>,
+    archive_len: u64,
+    weight_bytes: usize,
+    last_used_tick: AtomicU64,
+}
+
+struct LruCacheState<T> {
+    entries: HashMap<PathBuf, CachedIndexEntry<T>>,
+    total_bytes: usize,
+}
+
+impl<T> Default for LruCacheState<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+/// Byte-weighted LRU cache with per-path single-flight deduplication and lock-free read-side hits
+/// (`RwLock` + `AtomicU64` LRU ticks) shared across `TarFs`, `ZipFs`, `SevenZFs`, and `RarFs`.
+///
+/// Guarantees:
+/// - Concurrent misses on the same archive path serialize on a per-path single-flight mutex so
+///   large 800 MB TARs / compressed streams are indexed only once.
+/// - Evicts only the least-recently-used entries when either `max_entries` or `max_bytes` would
+///   be exceeded (eliminating the `guard.clear()` eviction cliff).
+/// - Stale `Weak<Mutex<()>>` single-flight entries are automatically pruned.
+pub(crate) struct ArchiveIndexCache<T> {
+    state: Arc<RwLock<LruCacheState<T>>>,
+    tick: Arc<AtomicU64>,
+    in_flight: Arc<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<T> Clone for ArchiveIndexCache<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            tick: Arc::clone(&self.tick),
+            in_flight: Arc::clone(&self.in_flight),
+            max_entries: self.max_entries,
+            max_bytes: self.max_bytes,
+        }
+    }
+}
+
+impl<T> Default for ArchiveIndexCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> std::fmt::Debug for ArchiveIndexCache<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveIndexCache")
+            .field("max_entries", &self.max_entries)
+            .field("max_bytes", &self.max_bytes)
+            .finish()
+    }
+}
+
+impl<T> ArchiveIndexCache<T> {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_ARCHIVE_CACHE_MAX_ENTRIES,
+            DEFAULT_ARCHIVE_CACHE_MAX_BYTES,
+        )
+    }
+
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(LruCacheState::default())),
+            tick: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    fn flight_lock_for(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() > 32 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        if let Some(weak) = map.get(path)
+            && let Some(lock) = weak.upgrade()
+        {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) fn get_or_load<F>(
+        &self,
+        path: &Path,
+        archive_mtime: Option<SystemTime>,
+        archive_len: u64,
+        build: F,
+    ) -> VfsResult<Arc<T>>
+    where
+        F: FnOnce() -> VfsResult<(T, usize)>,
+    {
+        // Fast path: shared read-lock cache hit without blocking concurrent readers.
+        {
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = state.entries.get(path)
+                && entry.archive_mtime == archive_mtime
+                && entry.archive_len == archive_len
+            {
+                entry
+                    .last_used_tick
+                    .store(self.next_tick(), Ordering::Relaxed);
+                return Ok(Arc::clone(&entry.value));
+            }
+        }
+
+        // Single-flight dedup: only one thread indexes `path` at a time.
+        let flight = self.flight_lock_for(path);
+        let _flight_guard = flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Double-check cache after acquiring single-flight lock.
+        {
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = state.entries.get(path)
+                && entry.archive_mtime == archive_mtime
+                && entry.archive_len == archive_len
+            {
+                entry
+                    .last_used_tick
+                    .store(self.next_tick(), Ordering::Relaxed);
+                return Ok(Arc::clone(&entry.value));
+            }
+        }
+
+        let (built, raw_weight) = build()?;
+        let weight_bytes = raw_weight.max(1);
+        let arc = Arc::new(built);
+
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(old) = state.entries.remove(path) {
+            state.total_bytes = state.total_bytes.saturating_sub(old.weight_bytes);
+        }
+
+        // Evict least-recently-used entries until both entry count and byte budget fit.
+        while !state.entries.is_empty()
+            && (state.entries.len() >= self.max_entries
+                || state.total_bytes.saturating_add(weight_bytes) > self.max_bytes)
+        {
+            let victim_key = state
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_tick.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            if let Some(key) = victim_key {
+                if let Some(removed) = state.entries.remove(&key) {
+                    state.total_bytes = state.total_bytes.saturating_sub(removed.weight_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let tick = self.next_tick();
+        state.total_bytes = state.total_bytes.saturating_add(weight_bytes);
+        state.entries.insert(
+            path.to_path_buf(),
+            CachedIndexEntry {
+                value: Arc::clone(&arc),
+                archive_mtime,
+                archive_len,
+                weight_bytes,
+                last_used_tick: AtomicU64::new(tick),
+            },
+        );
+        Ok(arc)
+    }
+
+    pub(crate) fn invalidate(&self, path: &Path) {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(old) = state.entries.remove(path) {
+            state.total_bytes = state.total_bytes.saturating_sub(old.weight_bytes);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .len()
+    }
+
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .total_bytes
+    }
+
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .contains_key(path)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct TreeNode {
@@ -341,10 +832,125 @@ impl VirtualTreeIndex {
             symlink_target: None,
         })
     }
+
+    /// Flat recursive walk over all descendants of `target_dir` in DFS pre-order.
+    ///
+    /// Relative paths returned in the tuple are relative to `target_dir`, while URIs passed to
+    /// `make_uri` receive the full normalized archive inner path.
+    pub(crate) fn walk_flat(
+        &self,
+        target_dir: &str,
+        make_uri: impl Fn(&str) -> VfsUri,
+        readonly: bool,
+    ) -> VfsResult<Vec<(String, VfsDirEntry)>> {
+        let target = normalize_archive_path(target_dir)?;
+
+        let start_idx = if target.is_empty() {
+            if self.nodes.is_empty() {
+                return Ok(Vec::new());
+            }
+            0
+        } else {
+            match self.path_to_node.get(target.as_str()) {
+                None => return Err(VfsError::NotFound(target)),
+                Some(&idx) if !self.nodes[idx].is_dir => return Err(VfsError::NotADirectory(target)),
+                Some(&idx) => idx,
+            }
+        };
+
+        let cap = if start_idx == 0 {
+            self.nodes.len().saturating_sub(1)
+        } else {
+            self.nodes[start_idx].children.len()
+        };
+        let mut out = Vec::with_capacity(cap);
+        self.push_subtree_preorder(start_idx, "", &target, &make_uri, readonly, &mut out);
+        Ok(out)
+    }
+
+    fn push_subtree_preorder(
+        &self,
+        dir_idx: usize,
+        rel_prefix: &str,
+        root_prefix: &str,
+        make_uri: &impl Fn(&str) -> VfsUri,
+        readonly: bool,
+        out: &mut Vec<(String, VfsDirEntry)>,
+    ) {
+        for &child_idx in &self.nodes[dir_idx].children {
+            let entry = &self.nodes[child_idx];
+            let child_rel = if rel_prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                let mut s = String::with_capacity(rel_prefix.len() + 1 + entry.name.len());
+                s.push_str(rel_prefix);
+                s.push('/');
+                s.push_str(&entry.name);
+                s
+            };
+            let uri = if root_prefix.is_empty() {
+                make_uri(&child_rel)
+            } else {
+                let mut full = String::with_capacity(root_prefix.len() + 1 + child_rel.len());
+                full.push_str(root_prefix);
+                full.push('/');
+                full.push_str(&child_rel);
+                make_uri(&full)
+            };
+            let metadata = VfsMetadata {
+                kind: if entry.is_dir {
+                    VfsEntryKind::Directory
+                } else {
+                    VfsEntryKind::File
+                },
+                size: if entry.is_dir { 0 } else { entry.size },
+                modified: entry.modified,
+                created: None,
+                readonly,
+                permissions: entry.permissions,
+                is_hidden: entry.name.starts_with('.'),
+                symlink_target: None,
+            };
+            let is_dir = entry.is_dir;
+            let next_prefix = if is_dir { Some(child_rel.clone()) } else { None };
+            out.push((
+                child_rel,
+                VfsDirEntry {
+                    name: entry.name.clone(),
+                    uri,
+                    metadata,
+                },
+            ));
+            if let Some(sub_rel) = next_prefix {
+                self.push_subtree_preorder(
+                    child_idx,
+                    &sub_rel,
+                    root_prefix,
+                    make_uri,
+                    readonly,
+                    out,
+                );
+            }
+        }
+    }
+
+    /// Estimate the heap memory footprint (in bytes) of this indexed virtual tree.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let nodes_vec = self.nodes.capacity() * std::mem::size_of::<TreeNode>();
+        let nodes_inner: usize = self
+            .nodes
+            .iter()
+            .map(|n| n.name.capacity() + n.children.capacity() * std::mem::size_of::<usize>())
+            .sum();
+        let map_table = self.path_to_node.capacity()
+            * (std::mem::size_of::<String>() + std::mem::size_of::<usize>() + 8);
+        let map_keys: usize = self.path_to_node.keys().map(|k| k.capacity()).sum();
+        nodes_vec + nodes_inner + map_table + map_keys + 64
+    }
 }
 
 /// Zero-allocation case-insensitive comparison for ASCII filenames, with full Unicode fallback.
-fn cmp_name_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn cmp_name_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     if a.is_ascii() && b.is_ascii() {
@@ -661,19 +1267,72 @@ fn detect_tar_compression(archive_path: &Path) -> VfsResult<TarCompression> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+struct ZipEntryLocator {
+    header_start: u64,
+    /// Lazily resolved offset of compressed payload (`UNRESOLVED_DATA_START` until first read).
+    data_start: AtomicU64,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    compression: CompressionMethod,
+    encrypted: bool,
+    zip_index: usize,
+}
+
+impl ZipEntryLocator {
+    fn resolve_data_start(&self, file: &File, archive_len: u64) -> VfsResult<u64> {
+        let cached = self.data_start.load(Ordering::Acquire);
+        if cached != UNRESOLVED_DATA_START {
+            return Ok(cached);
+        }
+        // ZIP Local File Header (30 bytes):
+        //   [0..4]   signature = 0x04034b50 ("PK\x03\x04")
+        //   [26..28] file name length (u16 LE)
+        //   [28..30] extra field length (u16 LE)
+        let mut hdr = [0u8; 30];
+        read_exact_at(file, self.header_start, &mut hdr)
+            .map_err(|e| VfsError::Archive(format!("failed reading ZIP local header: {e}")))?;
+        if u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) != 0x0403_4b50 {
+            return Err(VfsError::Archive(
+                "invalid ZIP local file header signature".into(),
+            ));
+        }
+        let name_len = u16::from_le_bytes([hdr[26], hdr[27]]) as u64;
+        let extra_len = u16::from_le_bytes([hdr[28], hdr[29]]) as u64;
+        let data_start = self
+            .header_start
+            .checked_add(30)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(extra_len))
+            .ok_or_else(|| VfsError::Archive("ZIP local header offset overflow".into()))?;
+        let data_end = data_start
+            .checked_add(self.compressed_size)
+            .ok_or_else(|| VfsError::Archive("ZIP entry compressed data range overflow".into()))?;
+        if data_end > archive_len {
+            return Err(VfsError::Archive(
+                "ZIP entry compressed data extends beyond end of archive".into(),
+            ));
+        }
+        self.data_start.store(data_start, Ordering::Release);
+        Ok(data_start)
+    }
+}
+
+#[derive(Debug)]
 struct CachedZipIndex {
     archive_mtime: Option<SystemTime>,
     archive_len: u64,
+    file: Arc<File>,
     tree: VirtualTreeIndex,
+    locators: Vec<ZipEntryLocator>,
 }
 
 /// Transparent ZIP virtual filesystem supporting nested browsing, UTF-8/GB18030 filename decoding,
-/// cached central-directory indexing for O(1) member reads, and safe atomic repack write-back
-/// (`write_bytes`, `create_dir_all`, `delete`, `rename`).
+/// cached central-directory indexing with O(1) direct-seek streaming reads (`Stored` & `Deflated`),
+/// byte-weighted LRU caching, and safe atomic single-repack batch write-back.
 pub struct ZipFs {
-    archive_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
-    cache: Arc<Mutex<HashMap<PathBuf, Arc<CachedZipIndex>>>>,
+    archive_locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+    cache: ArchiveIndexCache<CachedZipIndex>,
 }
 
 impl Default for ZipFs {
@@ -688,7 +1347,9 @@ impl std::fmt::Debug for ZipFs {
     }
 }
 
-enum ZipMutation {
+/// Single mutation operation executed atomically by [`ZipFs::apply_batch`].
+#[derive(Debug, Clone)]
+pub enum ZipMutation {
     UpsertFile {
         path: String,
         data: Vec<u8>,
@@ -711,15 +1372,64 @@ enum ZipMutation {
     },
 }
 
+enum BatchEntryState {
+    Existing {
+        zip_idx: usize,
+        is_dir: bool,
+        original_norm: String,
+        override_mtime: Option<DateTime<Utc>>,
+    },
+    NewFile {
+        data: Vec<u8>,
+        mtime: DateTime<Utc>,
+    },
+    NewDir {
+        mtime: DateTime<Utc>,
+    },
+}
+
+impl BatchEntryState {
+    fn is_dir(&self) -> bool {
+        match self {
+            Self::Existing { is_dir, .. } => *is_dir,
+            Self::NewFile { .. } => false,
+            Self::NewDir { .. } => true,
+        }
+    }
+}
+
 impl ZipFs {
     pub fn new() -> Self {
         Self {
             archive_locks: Mutex::new(HashMap::new()),
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: ArchiveIndexCache::new(),
         }
     }
 
-    fn extract<'a>(uri: &'a VfsUri) -> VfsResult<(&'a Path, &'a str)> {
+    /// Construct a `ZipFs` with explicit LRU cache limits (entry count and estimated memory bytes).
+    pub fn with_cache_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            archive_locks: Mutex::new(HashMap::new()),
+            cache: ArchiveIndexCache::with_limits(max_entries, max_bytes),
+        }
+    }
+
+    /// Number of ZIP archive TOCs currently retained in this provider's LRU cache.
+    pub fn cached_archive_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Estimated memory footprint (in bytes) of cached ZIP TOCs.
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.total_bytes()
+    }
+
+    /// Return `true` if `archive_path` currently has a cached TOC.
+    pub fn is_cached(&self, archive_path: &Path) -> bool {
+        self.cache.contains(archive_path)
+    }
+
+    fn extract(uri: &VfsUri) -> VfsResult<(&Path, &str)> {
         match uri {
             VfsUri::Zip { archive, inner } => Ok((archive.as_path(), inner.as_str())),
             other => Err(VfsError::InvalidUri(format!(
@@ -729,20 +1439,25 @@ impl ZipFs {
     }
 
     fn lock_for(&self, archive: &Path) -> Arc<Mutex<()>> {
-        let key = archive.to_path_buf();
         let mut map = self
             .archive_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        if map.len() > 32 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        if let Some(weak) = map.get(archive)
+            && let Some(lock) = weak.upgrade()
+        {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(archive.to_path_buf(), Arc::downgrade(&lock));
+        lock
     }
 
     fn invalidate_cache(&self, archive_path: &Path) {
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.remove(archive_path);
-        }
+        self.cache.invalidate(archive_path);
     }
 
     fn load_index(&self, archive_path: &Path) -> VfsResult<Arc<CachedZipIndex>> {
@@ -751,60 +1466,99 @@ impl ZipFs {
         let mtime = meta.modified().ok();
         let len = meta.len();
 
-        if let Ok(guard) = self.cache.lock()
-            && let Some(cached) = guard.get(archive_path)
-            && cached.archive_mtime == mtime
-            && cached.archive_len == len
-        {
-            return Ok(Arc::clone(cached));
-        }
-
-        let file = File::open(archive_path)
-            .map_err(|e| VfsError::from_io(archive_path.display().to_string(), e))?;
-        let zip = ZipArchive::new(BufReader::new(file))
+        self.cache.get_or_load(archive_path, mtime, len, || {
+            let file = File::open(archive_path)
+                .map_err(|e| VfsError::from_io(archive_path.display().to_string(), e))?;
+            let file_arc = Arc::new(file);
+            let zip = ZipArchive::new(BufReader::new(SectionReader::new(
+                Arc::clone(&file_arc),
+                0,
+                len,
+            )))
             .map_err(|e| VfsError::Archive(format!("{}: {e}", archive_path.display())))?;
 
-        let mut entries = Vec::with_capacity(zip.len());
-        for idx in 0..zip.len() {
-            let entry = zip
-                .by_index_data(idx)
-                .map_err(|e| VfsError::Archive(format!("{}: {e}", archive_path.display())))?;
-            let decoded_name = decode_zip_entry_name(entry.name_raw());
-            let is_dir =
-                entry.is_dir() || decoded_name.ends_with('/') || decoded_name.ends_with('\\');
-            let normalized = normalize_archive_path(&decoded_name)?;
-            if normalized.is_empty() {
-                continue;
+            let mut entries = Vec::with_capacity(zip.len());
+            let mut locators = Vec::with_capacity(zip.len());
+            for idx in 0..zip.len() {
+                let entry = zip
+                    .by_index_data(idx)
+                    .map_err(|e| VfsError::Archive(format!("{}: {e}", archive_path.display())))?;
+                let decoded_name = decode_zip_entry_name(entry.name_raw());
+                let is_dir =
+                    entry.is_dir() || decoded_name.ends_with('/') || decoded_name.ends_with('\\');
+                let normalized = normalize_archive_path(&decoded_name)?;
+                if normalized.is_empty() {
+                    continue;
+                }
+                let loc_id = locators.len();
+                locators.push(ZipEntryLocator {
+                    header_start: entry.header_start(),
+                    data_start: AtomicU64::new(UNRESOLVED_DATA_START),
+                    compressed_size: entry.compressed_size(),
+                    uncompressed_size: entry.size(),
+                    compression: entry.compression(),
+                    encrypted: entry.encrypted(),
+                    zip_index: idx,
+                });
+                entries.push((
+                    ArchiveEntryInfo {
+                        path: normalized,
+                        is_dir,
+                        size: entry.size(),
+                        modified: entry.last_modified().and_then(zip_datetime_to_utc),
+                        permissions: entry.unix_mode(),
+                    },
+                    loc_id,
+                ));
             }
-            entries.push((
-                ArchiveEntryInfo {
-                    path: normalized,
-                    is_dir,
-                    size: entry.size(),
-                    modified: entry.last_modified().and_then(zip_datetime_to_utc),
-                    permissions: entry.unix_mode(),
+
+            let tree = VirtualTreeIndex::from_entries(entries);
+            let weight = tree.estimated_bytes()
+                + locators.capacity() * std::mem::size_of::<ZipEntryLocator>()
+                + 256;
+            Ok((
+                CachedZipIndex {
+                    archive_mtime: mtime,
+                    archive_len: len,
+                    file: file_arc,
+                    tree,
+                    locators,
                 },
-                idx,
-            ));
-        }
-
-        let cached = Arc::new(CachedZipIndex {
-            archive_mtime: mtime,
-            archive_len: len,
-            tree: VirtualTreeIndex::from_entries(entries),
-        });
-
-        if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() >= MAX_ARCHIVE_CACHE_ENTRIES && !guard.contains_key(archive_path) {
-                guard.clear();
-            }
-            guard.insert(archive_path.to_path_buf(), Arc::clone(&cached));
-        }
-
-        Ok(cached)
+                weight,
+            ))
+        })
     }
 
-    fn mutate_zip(&self, archive_path: &Path, mutation: ZipMutation) -> VfsResult<()> {
+    fn read_via_zip_archive_fallback(
+        index: &CachedZipIndex,
+        archive: &Path,
+        zip_idx: usize,
+        uri_str: &str,
+    ) -> VfsResult<Vec<u8>> {
+        let mut zip = ZipArchive::new(BufReader::new(SectionReader::new(
+            Arc::clone(&index.file),
+            0,
+            index.archive_len,
+        )))
+        .map_err(|e| VfsError::Archive(format!("{}: {e}", archive.display())))?;
+        let mut entry = zip
+            .by_index(zip_idx)
+            .map_err(|e| VfsError::Archive(format!("{}: {e}", archive.display())))?;
+        let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| VfsError::from_io(uri_str.to_string(), e))?;
+        Ok(buf)
+    }
+
+    /// Apply a sequence of [`ZipMutation`] operations to `archive_path` in a **single** atomic
+    /// repack pass, preserving untouched entries via zero-recompression `raw_copy_file` and
+    /// validating the repacked archive before replacing the target file.
+    pub fn apply_batch(&self, archive_path: &Path, mutations: Vec<ZipMutation>) -> VfsResult<()> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+
         let lock = self.lock_for(archive_path);
         let _guard = lock
             .lock()
@@ -823,22 +1577,17 @@ impl ZipFs {
         let temp_path = sibling_temp_path(archive_path, &format!("lc_tmp_{pid}_{seq}.zip"));
 
         let res = (|| -> VfsResult<()> {
-            let temp_file = File::create(&temp_path)
-                .map_err(|e| VfsError::from_io(temp_path.display().to_string(), e))?;
-            let mut writer = ZipWriter::new(temp_file);
-
+            let mut entries: BTreeMap<String, BatchEntryState> = BTreeMap::new();
             let archive_exists = archive_path.exists();
-            let mut matched_existing = false;
 
-            if archive_exists {
+            let mut reader_opt = if archive_exists {
                 let src_file = File::open(archive_path)
                     .map_err(|e| VfsError::from_io(archive_path.display().to_string(), e))?;
-                let mut reader = ZipArchive::new(BufReader::new(src_file))
+                let reader = ZipArchive::new(BufReader::new(src_file))
                     .map_err(|e| VfsError::Archive(format!("{}: {e}", archive_path.display())))?;
-
                 for idx in 0..reader.len() {
-                    let mut entry = reader
-                        .by_index(idx)
+                    let entry = reader
+                        .by_index_data(idx)
                         .map_err(|e| VfsError::Archive(format!("{}: {e}", archive_path.display())))?;
                     let decoded_name = decode_zip_entry_name(entry.name_raw());
                     let is_dir = entry.is_dir()
@@ -848,113 +1597,233 @@ impl ZipFs {
                     if norm.is_empty() {
                         continue;
                     }
-
-                    match &mutation {
-                        ZipMutation::UpsertFile { path, .. } => {
-                            if norm == *path {
-                                matched_existing = true;
-                                continue;
-                            }
-                            copy_zip_entry(&mut entry, &norm, is_dir, &mut writer, None)?;
-                        }
-                        ZipMutation::EnsureDir { path, .. } => {
-                            if norm == *path {
-                                if !is_dir {
-                                    return Err(VfsError::AlreadyExists(norm));
-                                }
-                                matched_existing = true;
-                            }
-                            copy_zip_entry(&mut entry, &norm, is_dir, &mut writer, None)?;
-                        }
-                        ZipMutation::Delete { path } => {
-                            let prefix = format!("{path}/");
-                            if norm == *path || norm.starts_with(&prefix) {
-                                matched_existing = true;
-                                continue;
-                            }
-                            copy_zip_entry(&mut entry, &norm, is_dir, &mut writer, None)?;
-                        }
-                        ZipMutation::Rename { from, to } => {
-                            let from_prefix = format!("{from}/");
-                            let to_prefix = format!("{to}/");
-                            if norm == *from {
-                                matched_existing = true;
-                                copy_zip_entry(&mut entry, to, is_dir, &mut writer, None)?;
-                            } else if let Some(rest) = norm.strip_prefix(&from_prefix) {
-                                matched_existing = true;
-                                let renamed = format!("{to_prefix}{rest}");
-                                copy_zip_entry(&mut entry, &renamed, is_dir, &mut writer, None)?;
-                            } else if norm == *to || norm.starts_with(&to_prefix) {
-                                // Overwrite existing destination cleanly during rename.
-                                continue;
-                            } else {
-                                copy_zip_entry(&mut entry, &norm, is_dir, &mut writer, None)?;
-                            }
-                        }
-                        ZipMutation::SetMtime { path, mtime } => {
-                            if norm == *path {
-                                matched_existing = true;
-                                copy_zip_entry(&mut entry, &norm, is_dir, &mut writer, Some(*mtime))?;
-                            } else {
-                                copy_zip_entry(&mut entry, &norm, is_dir, &mut writer, None)?;
-                            }
-                        }
-                    }
+                    entries.insert(
+                        norm.clone(),
+                        BatchEntryState::Existing {
+                            zip_idx: idx,
+                            is_dir,
+                            original_norm: norm,
+                            override_mtime: None,
+                        },
+                    );
                 }
+                Some(reader)
             } else {
-                match &mutation {
-                    ZipMutation::Delete { path }
-                    | ZipMutation::Rename { from: path, .. }
-                    | ZipMutation::SetMtime { path, .. } => {
-                        return Err(VfsError::NotFound(format!(
-                            "{}!/{path}",
-                            archive_path.display()
-                        )));
+                None
+            };
+
+            // Replay all mutations in exact order against the lightweight metadata table.
+            for mutation in mutations {
+                match mutation {
+                    ZipMutation::UpsertFile { path, data, mtime } => {
+                        let norm = normalize_archive_path(&path)?;
+                        if norm.is_empty() {
+                            return Err(VfsError::NotAFile(format!(
+                                "{}!/{path}",
+                                archive_path.display()
+                            )));
+                        }
+                        entries.insert(norm, BatchEntryState::NewFile { data, mtime });
                     }
-                    ZipMutation::UpsertFile { .. } | ZipMutation::EnsureDir { .. } => {}
+                    ZipMutation::EnsureDir { path, mtime } => {
+                        let norm = normalize_archive_path(&path)?;
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        if let Some(existing) = entries.get(&norm) {
+                            if !existing.is_dir() {
+                                return Err(VfsError::AlreadyExists(norm));
+                            }
+                        } else {
+                            entries.insert(norm, BatchEntryState::NewDir { mtime });
+                        }
+                    }
+                    ZipMutation::Delete { path } => {
+                        let norm = normalize_archive_path(&path)?;
+                        if norm.is_empty() {
+                            return Err(VfsError::Archive(
+                                "cannot delete ZIP archive root".into(),
+                            ));
+                        }
+                        let prefix = format!("{norm}/");
+                        let before = entries.len();
+                        entries.retain(|k, _| k != &norm && !k.starts_with(&prefix));
+                        if entries.len() == before {
+                            return Err(VfsError::NotFound(if archive_exists {
+                                norm
+                            } else {
+                                format!("{}!/{norm}", archive_path.display())
+                            }));
+                        }
+                    }
+                    ZipMutation::Rename { from, to } => {
+                        let src = normalize_archive_path(&from)?;
+                        let dst = normalize_archive_path(&to)?;
+                        if src.is_empty() || dst.is_empty() {
+                            return Err(VfsError::Archive(
+                                "cannot rename to or from ZIP archive root".into(),
+                            ));
+                        }
+                        if dst.starts_with(&format!("{src}/")) {
+                            return Err(VfsError::Archive(format!(
+                                "cannot rename directory '{src}' into its own descendant '{dst}'"
+                            )));
+                        }
+                        let from_prefix = format!("{src}/");
+                        let mut moved: Vec<(String, BatchEntryState)> = Vec::new();
+                        let keys_to_move: Vec<String> = entries
+                            .keys()
+                            .filter(|k| k.as_str() == src || k.starts_with(&from_prefix))
+                            .cloned()
+                            .collect();
+                        if keys_to_move.is_empty() {
+                            return Err(VfsError::NotFound(if archive_exists {
+                                src
+                            } else {
+                                format!("{}!/{src}", archive_path.display())
+                            }));
+                        }
+                        if src == dst {
+                            continue;
+                        }
+                        for key in keys_to_move {
+                            if let Some(val) = entries.remove(&key) {
+                                let new_key = if key == src {
+                                    dst.clone()
+                                } else {
+                                    let rest = &key[from_prefix.len()..];
+                                    format!("{dst}/{rest}")
+                                };
+                                moved.push((new_key, val));
+                            }
+                        }
+                        // Overwrite any existing entries at destination cleanly.
+                        let to_prefix = format!("{dst}/");
+                        entries.retain(|k, _| k != &dst && !k.starts_with(&to_prefix));
+                        for (new_key, val) in moved {
+                            entries.insert(new_key, val);
+                        }
+                    }
+                    ZipMutation::SetMtime { path, mtime } => {
+                        let norm = normalize_archive_path(&path)?;
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        let Some(entry) = entries.get_mut(&norm) else {
+                            return Err(VfsError::NotFound(if archive_exists {
+                                norm
+                            } else {
+                                format!("{}!/{norm}", archive_path.display())
+                            }));
+                        };
+                        match entry {
+                            BatchEntryState::Existing { override_mtime, .. } => {
+                                *override_mtime = Some(mtime);
+                            }
+                            BatchEntryState::NewFile {
+                                mtime: entry_mtime, ..
+                            }
+                            | BatchEntryState::NewDir {
+                                mtime: entry_mtime,
+                            } => {
+                                *entry_mtime = mtime;
+                            }
+                        }
+                    }
                 }
             }
 
-            match &mutation {
-                ZipMutation::UpsertFile { path, data, mtime } => {
-                    let mut opts = SimpleFileOptions::default()
-                        .compression_method(CompressionMethod::Deflated);
-                    if let Some(zdt) = utc_to_zip_datetime(*mtime) {
-                        opts = opts.last_modified_time(zdt);
+            // Write the resulting archive in ONE pass.
+            let temp_file = File::create(&temp_path)
+                .map_err(|e| VfsError::from_io(temp_path.display().to_string(), e))?;
+            let mut writer = ZipWriter::new(temp_file);
+
+            for (path, state) in entries {
+                match state {
+                    BatchEntryState::Existing {
+                        zip_idx,
+                        is_dir,
+                        original_norm,
+                        override_mtime,
+                    } => {
+                        let reader = reader_opt.as_mut().ok_or_else(|| {
+                            VfsError::Archive("internal error: missing source ZIP reader".into())
+                        })?;
+                        if is_dir {
+                            let meta = reader.by_index_data(zip_idx).map_err(|e| {
+                                VfsError::Archive(format!("{}: {e}", archive_path.display()))
+                            })?;
+                            let mut opts = SimpleFileOptions::default()
+                                .compression_method(CompressionMethod::Stored);
+                            if let Some(mode) = meta.unix_mode() {
+                                opts = opts.unix_permissions(mode);
+                            }
+                            if let Some(mtime) = override_mtime {
+                                if let Some(zdt) = utc_to_zip_datetime(mtime) {
+                                    opts = opts.last_modified_time(zdt);
+                                }
+                            } else if let Some(zdt) = meta.last_modified() {
+                                opts = opts.last_modified_time(zdt);
+                            }
+                            let dir_name = format!("{path}/");
+                            writer
+                                .add_directory(dir_name, opts)
+                                .map_err(|e| VfsError::Archive(format!("zip copy directory: {e}")))?;
+                        } else if let Some(mtime) = override_mtime {
+                            let can_raw_touch = original_norm == path
+                                && reader
+                                    .by_index_data(zip_idx)
+                                    .ok()
+                                    .and_then(|m| m.name().ok().map(|n| n == path))
+                                    .unwrap_or(false);
+                            if can_raw_touch && let Some(zdt) = utc_to_zip_datetime(mtime) {
+                                let raw = reader.by_index_raw(zip_idx).map_err(|e| {
+                                    VfsError::Archive(format!("{}: {e}", archive_path.display()))
+                                })?;
+                                let mode = raw.unix_mode();
+                                writer
+                                    .raw_copy_file_touch(raw, zdt, mode)
+                                    .map_err(|e| {
+                                        VfsError::Archive(format!("zip raw touch copy: {e}"))
+                                    })?;
+                            } else {
+                                let mut entry = reader.by_index(zip_idx).map_err(|e| {
+                                    VfsError::Archive(format!("{}: {e}", archive_path.display()))
+                                })?;
+                                copy_zip_entry(&mut entry, &path, false, &mut writer, Some(mtime))?;
+                            }
+                        } else {
+                            let raw = reader.by_index_raw(zip_idx).map_err(|e| {
+                                VfsError::Archive(format!("{}: {e}", archive_path.display()))
+                            })?;
+                            writer
+                                .raw_copy_file_rename(raw, &path)
+                                .map_err(|e| VfsError::Archive(format!("zip raw copy: {e}")))?;
+                        }
                     }
-                    writer
-                        .start_file(path, opts)
-                        .map_err(|e| VfsError::Archive(format!("zip write start_file: {e}")))?;
-                    writer
-                        .write_all(data)
-                        .map_err(|e| VfsError::from_io(temp_path.display().to_string(), e))?;
-                }
-                ZipMutation::EnsureDir { path, mtime } => {
-                    if !matched_existing && !path.is_empty() {
+                    BatchEntryState::NewFile { data, mtime } => {
+                        let mut opts = SimpleFileOptions::default()
+                            .compression_method(CompressionMethod::Deflated);
+                        if let Some(zdt) = utc_to_zip_datetime(mtime) {
+                            opts = opts.last_modified_time(zdt);
+                        }
+                        writer
+                            .start_file(path, opts)
+                            .map_err(|e| VfsError::Archive(format!("zip write start_file: {e}")))?;
+                        writer
+                            .write_all(&data)
+                            .map_err(|e| VfsError::from_io(temp_path.display().to_string(), e))?;
+                    }
+                    BatchEntryState::NewDir { mtime } => {
                         let mut opts = SimpleFileOptions::default()
                             .compression_method(CompressionMethod::Stored);
-                        if let Some(zdt) = utc_to_zip_datetime(*mtime) {
+                        if let Some(zdt) = utc_to_zip_datetime(mtime) {
                             opts = opts.last_modified_time(zdt);
                         }
                         let dir_name = format!("{path}/");
                         writer
                             .add_directory(dir_name, opts)
                             .map_err(|e| VfsError::Archive(format!("zip add_directory: {e}")))?;
-                    }
-                }
-                ZipMutation::Delete { path } => {
-                    if !matched_existing {
-                        return Err(VfsError::NotFound(path.clone()));
-                    }
-                }
-                ZipMutation::Rename { from, .. } => {
-                    if !matched_existing {
-                        return Err(VfsError::NotFound(from.clone()));
-                    }
-                }
-                ZipMutation::SetMtime { path, .. } => {
-                    if !matched_existing {
-                        return Err(VfsError::NotFound(path.clone()));
                     }
                 }
             }
@@ -966,6 +1835,10 @@ impl ZipFs {
                 .flush()
                 .map_err(|e| VfsError::from_io(temp_path.display().to_string(), e))?;
             drop(out_file);
+
+            // Release all open handles on the original archive BEFORE atomic replacement (Windows).
+            drop(reader_opt);
+            self.invalidate_cache(archive_path);
 
             // Verify integrity of the repacked archive before replacing the original.
             {
@@ -986,6 +1859,10 @@ impl ZipFs {
         }
         res
     }
+
+    fn mutate_zip(&self, archive_path: &Path, mutation: ZipMutation) -> VfsResult<()> {
+        self.apply_batch(archive_path, vec![mutation])
+    }
 }
 
 impl VfsProvider for ZipFs {
@@ -1002,7 +1879,7 @@ impl VfsProvider for ZipFs {
             recycle_bin: false,
             rename: true,
             preserve_mtime: true,
-            supports_streaming_read: false,
+            supports_streaming_read: true,
         }
     }
 
@@ -1014,11 +1891,202 @@ impl VfsProvider for ZipFs {
             .list_dir(inner, |child| VfsUri::zip(archive, child), false)
     }
 
+    fn walk_flat(&self, root: &VfsUri) -> Option<VfsResult<Vec<(String, VfsDirEntry)>>> {
+        let (archive, inner) = match Self::extract(root) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let index = match self.load_index(archive) {
+            Ok(idx) => idx,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(
+            index
+                .tree
+                .walk_flat(inner, |child| VfsUri::zip(archive, child), false),
+        )
+    }
+
+    fn batch_hash_blake3(
+        &self,
+        root: &VfsUri,
+        rel_paths: &[String],
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<VfsResult<HashMap<String, [u8; 32]>>> {
+        let (archive, root_inner) = match Self::extract(root) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if rel_paths.is_empty() {
+            return Some(Ok(HashMap::new()));
+        }
+
+        let res = (|| -> VfsResult<HashMap<String, [u8; 32]>> {
+            let index = self.load_index(archive)?;
+            let root_prefix = normalize_archive_path(root_inner)?;
+            let mut targets: Vec<(&String, usize, u64)> = Vec::with_capacity(rel_paths.len());
+
+            for rel in rel_paths {
+                let rel_norm = normalize_archive_path(rel)?;
+                if rel_norm.is_empty() {
+                    continue;
+                }
+                let full_path = if root_prefix.is_empty() {
+                    rel_norm
+                } else {
+                    format!("{root_prefix}/{rel_norm}")
+                };
+                if index.tree.is_dir(&full_path) == Some(false)
+                    && let Some(loc_id) = index.tree.entry_id(&full_path)
+                {
+                    targets.push((rel, loc_id, index.locators[loc_id].uncompressed_size));
+                }
+            }
+            if targets.is_empty() {
+                return Ok(HashMap::new());
+            }
+
+            // LPT scheduling: start largest files first to eliminate tail stragglers.
+            targets.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+
+            let hashed: Vec<Option<(String, [u8; 32])>> = targets
+                .par_iter()
+                .map_init(
+                    || {
+                        let worker_file = File::open(archive).ok();
+                        (
+                            worker_file,
+                            Decompress::new(false),
+                            vec![0u8; 64 * 1024],
+                            vec![0u8; 64 * 1024],
+                        )
+                    },
+                    |(worker_file, decomp, in_buf, out_buf), &(rel_path, loc_id, _)| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(VfsError::Cancelled);
+                        }
+                        let loc = &index.locators[loc_id];
+                        if loc.encrypted {
+                            return Ok(None);
+                        }
+                        if loc.uncompressed_size == 0 && loc.compressed_size == 0 {
+                            return Ok(Some((
+                                rel_path.clone(),
+                                *blake3::hash(&[]).as_bytes(),
+                            )));
+                        }
+                        let file_ref = worker_file.as_ref().unwrap_or(&index.file);
+                        match loc.compression {
+                            CompressionMethod::Stored => {
+                                let Ok(data_start) =
+                                    loc.resolve_data_start(file_ref, index.archive_len)
+                                else {
+                                    return Ok(None);
+                                };
+                                let digest = hash_file_section_blake3(
+                                    file_ref,
+                                    data_start,
+                                    loc.compressed_size,
+                                    in_buf,
+                                    cancel,
+                                )?;
+                                Ok(digest.map(|h| (rel_path.clone(), h)))
+                            }
+                            CompressionMethod::Deflated => {
+                                let Ok(data_start) =
+                                    loc.resolve_data_start(file_ref, index.archive_len)
+                                else {
+                                    return Ok(None);
+                                };
+                                let digest = hash_deflated_zip_section_blake3(
+                                    file_ref,
+                                    data_start,
+                                    loc.compressed_size,
+                                    loc.uncompressed_size,
+                                    decomp,
+                                    in_buf,
+                                    out_buf,
+                                    cancel,
+                                )?;
+                                Ok(digest.map(|h| (rel_path.clone(), h)))
+                            }
+                            _ => Ok(None),
+                        }
+                    },
+                )
+                .collect::<VfsResult<Vec<_>>>()?;
+
+            let mut map = HashMap::with_capacity(targets.len());
+            for item in hashed.into_iter().flatten() {
+                map.insert(item.0, item.1);
+            }
+            Ok(map)
+        })();
+
+        Some(res)
+    }
+
     fn stat(&self, uri: &VfsUri) -> VfsResult<VfsMetadata> {
         let (archive, inner) = Self::extract(uri)?;
         let index = self.load_index(archive)?;
         let archive_mtime = index.archive_mtime.map(DateTime::<Utc>::from);
         index.tree.stat(inner, archive_mtime, false)
+    }
+
+    fn open_read(&self, uri: &VfsUri) -> VfsResult<Box<dyn Read + Send>> {
+        let (archive, inner) = Self::extract(uri)?;
+        let target = normalize_archive_path(inner)?;
+        if target.is_empty() {
+            return Err(VfsError::NotAFile(uri.to_string()));
+        }
+
+        let index = self.load_index(archive)?;
+        let Some(is_dir) = index.tree.is_dir(&target) else {
+            return Err(VfsError::NotFound(uri.to_string()));
+        };
+        if is_dir {
+            return Err(VfsError::NotAFile(uri.to_string()));
+        }
+        let Some(loc_id) = index.tree.entry_id(&target) else {
+            return Err(VfsError::NotFound(uri.to_string()));
+        };
+        let loc = &index.locators[loc_id];
+
+        if !loc.encrypted {
+            if loc.uncompressed_size == 0 && loc.compressed_size == 0 {
+                return Ok(Box::new(io::empty()));
+            }
+            match loc.compression {
+                CompressionMethod::Stored => {
+                    let data_start = loc.resolve_data_start(&index.file, index.archive_len)?;
+                    return Ok(Box::new(SectionReader::new(
+                        Arc::clone(&index.file),
+                        data_start,
+                        loc.compressed_size,
+                    )));
+                }
+                CompressionMethod::Deflated => {
+                    let data_start = loc.resolve_data_start(&index.file, index.archive_len)?;
+                    let section = SectionReader::new(
+                        Arc::clone(&index.file),
+                        data_start,
+                        loc.compressed_size,
+                    );
+                    let buf_cap = (loc.compressed_size as usize).clamp(1024, 64 * 1024);
+                    let decoder = DeflateDecoder::new(BufReader::with_capacity(buf_cap, section));
+                    return Ok(Box::new(decoder.take(loc.uncompressed_size)));
+                }
+                _ => {}
+            }
+        }
+
+        let bytes = Self::read_via_zip_archive_fallback(
+            &index,
+            archive,
+            loc.zip_index,
+            &uri.to_string(),
+        )?;
+        Ok(Box::new(Cursor::new(bytes)))
     }
 
     fn read_bytes(&self, uri: &VfsUri) -> VfsResult<Vec<u8>> {
@@ -1035,22 +2103,54 @@ impl VfsProvider for ZipFs {
         if is_dir {
             return Err(VfsError::NotAFile(uri.to_string()));
         }
-        let Some(zip_idx) = index.tree.entry_id(&target) else {
+        let Some(loc_id) = index.tree.entry_id(&target) else {
             return Err(VfsError::NotFound(uri.to_string()));
         };
+        let loc = &index.locators[loc_id];
 
-        let file =
-            File::open(archive).map_err(|e| VfsError::from_io(archive.display().to_string(), e))?;
-        let mut zip = ZipArchive::new(BufReader::new(file))
-            .map_err(|e| VfsError::Archive(format!("{}: {e}", archive.display())))?;
-        let mut entry = zip
-            .by_index(zip_idx)
-            .map_err(|e| VfsError::Archive(format!("{}: {e}", archive.display())))?;
-        let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| VfsError::from_io(uri.to_string(), e))?;
-        Ok(buf)
+        if !loc.encrypted {
+            if loc.uncompressed_size == 0 && loc.compressed_size == 0 {
+                return Ok(Vec::new());
+            }
+            match loc.compression {
+                CompressionMethod::Stored => {
+                    let data_start = loc.resolve_data_start(&index.file, index.archive_len)?;
+                    let mut buf = vec![0u8; loc.compressed_size as usize];
+                    read_exact_at(&index.file, data_start, &mut buf)
+                        .map_err(|e| VfsError::from_io(uri.to_string(), e))?;
+                    return Ok(buf);
+                }
+                CompressionMethod::Deflated => {
+                    let data_start = loc.resolve_data_start(&index.file, index.archive_len)?;
+                    let section = SectionReader::new(
+                        Arc::clone(&index.file),
+                        data_start,
+                        loc.compressed_size,
+                    );
+                    let buf_cap = (loc.compressed_size as usize).clamp(1024, 64 * 1024);
+                    let mut decoder =
+                        DeflateDecoder::new(BufReader::with_capacity(buf_cap, section))
+                            .take(loc.uncompressed_size);
+                    let mut buf =
+                        Vec::with_capacity(loc.uncompressed_size.min(16 * 1024 * 1024) as usize);
+                    decoder
+                        .read_to_end(&mut buf)
+                        .map_err(|e| VfsError::from_io(uri.to_string(), e))?;
+                    return Ok(buf);
+                }
+                _ => {}
+            }
+        }
+
+        Self::read_via_zip_archive_fallback(&index, archive, loc.zip_index, &uri.to_string())
+    }
+
+    fn apply_zip_batch(
+        &self,
+        archive: &Path,
+        mutations: Vec<ZipMutation>,
+    ) -> Option<VfsResult<()>> {
+        Some(self.apply_batch(archive, mutations))
     }
 
     fn write_bytes(&self, uri: &VfsUri, data: &[u8]) -> VfsResult<()> {
@@ -1227,9 +2327,8 @@ fn utc_to_zip_datetime(dt: DateTime<Utc>) -> Option<zip::DateTime> {
 }
 
 /// Sliding-window random-access slice reader over `[start .. start + len)` of a `File`.
-/// Uses single-syscall positioned reads (`seek_read` on Windows) with an adaptive read-ahead
-/// window: jumps across payloads read just 512 B (1 TAR block) so we never fault/copy unused
-/// pages from 800 MB archives, expanding to 4 KiB only during runs of adjacent small headers.
+/// Each parallel OCI layer holds its own `File` handle so Windows synchronous `FILE_OBJECT` locks
+/// never serialize concurrent layer indexing across CPU cores.
 struct LayerWindowReader {
     file: File,
     start: u64,
@@ -1284,7 +2383,7 @@ impl LayerWindowReader {
             };
             let max_fill = (self.len - rel_offset).min(fill_target as u64) as usize;
             let abs_off = self.start + rel_offset;
-            let got = Self::read_raw_at(&mut self.file, abs_off, &mut self.buf[..max_fill])?;
+            let got = read_raw_at(&self.file, abs_off, &mut self.buf[..max_fill])?;
             self.buf_start = rel_offset;
             self.buf_valid = got;
             if got < dst.len() {
@@ -1298,7 +2397,7 @@ impl LayerWindowReader {
         let mut done = 0usize;
         while done < dst.len() {
             let abs_off = self.start + rel_offset + done as u64;
-            let n = Self::read_raw_at(&mut self.file, abs_off, &mut dst[done..])?;
+            let n = read_raw_at(&self.file, abs_off, &mut dst[done..])?;
             if n == 0 {
                 return Ok(false);
             }
@@ -1306,17 +2405,6 @@ impl LayerWindowReader {
         }
         self.last_end = rel_offset + dst.len() as u64;
         Ok(true)
-    }
-
-    #[cfg(windows)]
-    fn read_raw_at(file: &mut File, abs_offset: u64, dst: &mut [u8]) -> io::Result<usize> {
-        file.seek_read(dst, abs_offset)
-    }
-
-    #[cfg(not(windows))]
-    fn read_raw_at(file: &mut File, abs_offset: u64, dst: &mut [u8]) -> io::Result<usize> {
-        file.seek(SeekFrom::Start(abs_offset))?;
-        file.read(dst)
     }
 }
 
@@ -1422,11 +2510,12 @@ struct TarPayloadLocator {
     single_file_fallback: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CachedTarIndex {
     archive_mtime: Option<SystemTime>,
-    archive_len: u64,
     compression: TarCompression,
+    /// Shared open handle for uncompressed `.tar` direct-seek reads via [`SectionReader`].
+    file: Option<Arc<File>>,
     tree: VirtualTreeIndex,
     locators: Vec<TarPayloadLocator>,
 }
@@ -1471,7 +2560,32 @@ fn remove_oci_prefixes_batch(
     if prefixes.is_empty() {
         return;
     }
-    merged.retain(|k, _| !prefixes.iter().any(|p| k.starts_with(p.as_str())));
+    if prefixes.len() == 1 {
+        let prefix = prefixes[0].as_str();
+        merged.retain(|k, _| !k.starts_with(prefix));
+        return;
+    }
+    let mut dir_set: FastPathSet<'_> =
+        FastPathSet::with_capacity_and_hasher(prefixes.len(), Default::default());
+    for p in prefixes {
+        let trimmed = p.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            dir_set.insert(trimmed);
+        }
+    }
+    if dir_set.is_empty() {
+        return;
+    }
+    // Check each `/` ancestor slice of `k` against `dir_set` in O(M * depth) instead of O(M * W).
+    merged.retain(|k, _| {
+        let bytes = k.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'/' && dir_set.contains(&k[..idx]) {
+                return false;
+            }
+        }
+        true
+    });
 }
 
 fn strip_compression_suffix(archive_path: &Path, compression: TarCompression) -> String {
@@ -1508,17 +2622,39 @@ fn strip_compression_suffix(archive_path: &Path, compression: TarCompression) ->
 /// layer overlay) virtual filesystem.
 #[derive(Debug, Default, Clone)]
 pub struct TarFs {
-    cache: Arc<Mutex<HashMap<PathBuf, Arc<CachedTarIndex>>>>,
+    cache: ArchiveIndexCache<CachedTarIndex>,
 }
 
 impl TarFs {
     pub fn new() -> Self {
         Self {
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: ArchiveIndexCache::new(),
         }
     }
 
-    fn extract<'a>(uri: &'a VfsUri) -> VfsResult<(&'a Path, &'a str)> {
+    /// Construct a `TarFs` with explicit LRU cache limits (entry count and estimated memory bytes).
+    pub fn with_cache_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            cache: ArchiveIndexCache::with_limits(max_entries, max_bytes),
+        }
+    }
+
+    /// Number of TAR archive TOCs currently retained in this provider's LRU cache.
+    pub fn cached_archive_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Estimated memory footprint (in bytes) of cached TAR TOCs.
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.total_bytes()
+    }
+
+    /// Return `true` if `archive_path` currently has a cached TOC.
+    pub fn is_cached(&self, archive_path: &Path) -> bool {
+        self.cache.contains(archive_path)
+    }
+
+    fn extract(uri: &VfsUri) -> VfsResult<(&Path, &str)> {
         match uri {
             VfsUri::Tar { archive, inner } => Ok((archive.as_path(), inner.as_str())),
             other => Err(VfsError::InvalidUri(format!(
@@ -1555,10 +2691,14 @@ impl TarFs {
         archive_path: &Path,
         archive_mtime: Option<SystemTime>,
         archive_len: u64,
-    ) -> VfsResult<CachedTarIndex> {
+    ) -> VfsResult<(CachedTarIndex, usize)> {
         let file = File::open(archive_path)
             .map_err(|e| VfsError::from_io(archive_path.display().to_string(), e))?;
-        let mut archive = tar::Archive::new(BufReader::with_capacity(4 * 1024, file));
+        let file_arc = Arc::new(file);
+        let mut archive = tar::Archive::new(BufReader::with_capacity(
+            4 * 1024,
+            SectionReader::new(Arc::clone(&file_arc), 0, archive_len),
+        ));
         let iter = archive
             .entries_with_seek()
             .map_err(|e| VfsError::Archive(format!("{}: {e}", archive_path.display())))?;
@@ -1626,6 +2766,7 @@ impl TarFs {
         if let Some((m_offset, m_size)) = manifest_span {
             Self::append_oci_rootfs_entries(
                 archive_path,
+                &file_arc,
                 m_offset,
                 m_size,
                 &outer_file_spans,
@@ -1634,13 +2775,20 @@ impl TarFs {
             );
         }
 
-        Ok(CachedTarIndex {
-            archive_mtime,
-            archive_len,
-            compression: TarCompression::None,
-            tree: VirtualTreeIndex::from_entries(tree_entries),
-            locators,
-        })
+        let tree = VirtualTreeIndex::from_entries(tree_entries);
+        let weight = tree.estimated_bytes()
+            + locators.capacity() * std::mem::size_of::<TarPayloadLocator>()
+            + 256;
+        Ok((
+            CachedTarIndex {
+                archive_mtime,
+                compression: TarCompression::None,
+                file: Some(file_arc),
+                tree,
+                locators,
+            },
+            weight,
+        ))
     }
 
     fn parse_single_oci_layer(
@@ -1866,24 +3014,15 @@ impl TarFs {
 
     fn append_oci_rootfs_entries(
         archive_path: &Path,
+        archive_file: &Arc<File>,
         manifest_offset: u64,
         manifest_size: u64,
         outer_file_spans: &HashMap<String, (u64, u64)>,
         tree_entries: &mut Vec<(ArchiveEntryInfo, usize)>,
         locators: &mut Vec<TarPayloadLocator>,
     ) {
-        let Ok(mut manifest_file) = File::open(archive_path) else {
-            return;
-        };
-        if manifest_file.seek(SeekFrom::Start(manifest_offset)).is_err() {
-            return;
-        }
-        let mut manifest_bytes = Vec::with_capacity(manifest_size as usize);
-        if manifest_file
-            .take(manifest_size)
-            .read_to_end(&mut manifest_bytes)
-            .is_err()
-        {
+        let mut manifest_bytes = vec![0u8; manifest_size as usize];
+        if read_exact_at(archive_file, manifest_offset, &mut manifest_bytes).is_err() {
             return;
         }
         let Ok(manifests) = serde_json::from_slice::<Vec<OciManifestRecord>>(&manifest_bytes)
@@ -1903,7 +3042,8 @@ impl TarFs {
             })
             .collect();
 
-        // Parse all independent uncompressed OCI layers in parallel across CPU cores, then merge
+        // Parse all independent uncompressed OCI layers in parallel across CPU cores (1 handle
+        // per layer to avoid Windows synchronous FILE_OBJECT lock contention), then merge
         // sequentially in exact bottom-to-top layer order.
         let parsed_layers: Vec<Option<(Vec<OciLayerOp>, Vec<OciLayerOp>)>> = layer_spans
             .par_iter()
@@ -2045,8 +3185,7 @@ impl TarFs {
         archive_path: &Path,
         compression: TarCompression,
         archive_mtime: Option<SystemTime>,
-        archive_len: u64,
-    ) -> VfsResult<CachedTarIndex> {
+    ) -> VfsResult<(CachedTarIndex, usize)> {
         let mut decompressor = Self::open_decompressor(archive_path, compression)?;
         let first_block = read_up_to(&mut decompressor, 512)
             .map_err(|e| VfsError::Archive(format!("{}: {e}", archive_path.display())))?;
@@ -2102,13 +3241,20 @@ impl TarFs {
                 ));
             }
 
-            return Ok(CachedTarIndex {
-                archive_mtime,
-                archive_len,
-                compression,
-                tree: VirtualTreeIndex::from_entries(tree_entries),
-                locators,
-            });
+            let tree = VirtualTreeIndex::from_entries(tree_entries);
+            let weight = tree.estimated_bytes()
+                + locators.capacity() * std::mem::size_of::<TarPayloadLocator>()
+                + 256;
+            return Ok((
+                CachedTarIndex {
+                    archive_mtime,
+                    compression,
+                    file: None,
+                    tree,
+                    locators,
+                },
+                weight,
+            ));
         }
 
         // Single-file compressed stream fallback (e.g. `index.html.gz`, `app.js.gz`, `dump.sql.gz`).
@@ -2141,17 +3287,21 @@ impl TarFs {
             permissions: None,
         };
         let tree = VirtualTreeIndex::from_entries(vec![(info, 0)]);
-        Ok(CachedTarIndex {
-            archive_mtime,
-            archive_len,
-            compression,
-            tree,
-            locators: vec![TarPayloadLocator {
-                size: total_size,
-                data_offset: None,
-                single_file_fallback: true,
-            }],
-        })
+        let weight = tree.estimated_bytes() + 256;
+        Ok((
+            CachedTarIndex {
+                archive_mtime,
+                compression,
+                file: None,
+                tree,
+                locators: vec![TarPayloadLocator {
+                    size: total_size,
+                    data_offset: None,
+                    single_file_fallback: true,
+                }],
+            },
+            weight,
+        ))
     }
 
     fn load_index(&self, archive_path: &Path) -> VfsResult<Arc<CachedTarIndex>> {
@@ -2160,31 +3310,13 @@ impl TarFs {
         let mtime = meta.modified().ok();
         let len = meta.len();
 
-        if let Ok(guard) = self.cache.lock()
-            && let Some(cached) = guard.get(archive_path)
-            && cached.archive_mtime == mtime
-            && cached.archive_len == len
-        {
-            return Ok(Arc::clone(cached));
-        }
-
-        let compression = detect_tar_compression(archive_path)?;
-        let built = match compression {
-            TarCompression::None => Self::index_uncompressed_tar(archive_path, mtime, len)?,
-            compressed => {
-                Self::index_compressed_stream(archive_path, compressed, mtime, len)?
+        self.cache.get_or_load(archive_path, mtime, len, || {
+            let compression = detect_tar_compression(archive_path)?;
+            match compression {
+                TarCompression::None => Self::index_uncompressed_tar(archive_path, mtime, len),
+                compressed => Self::index_compressed_stream(archive_path, compressed, mtime),
             }
-        };
-
-        let cached = Arc::new(built);
-        if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() >= MAX_ARCHIVE_CACHE_ENTRIES && !guard.contains_key(archive_path) {
-                guard.clear();
-            }
-            guard.insert(archive_path.to_path_buf(), Arc::clone(&cached));
-        }
-
-        Ok(cached)
+        })
     }
 }
 
@@ -2214,6 +3346,210 @@ impl VfsProvider for TarFs {
             .list_dir(inner, |child| VfsUri::tar(archive, child), false)
     }
 
+    fn walk_flat(&self, root: &VfsUri) -> Option<VfsResult<Vec<(String, VfsDirEntry)>>> {
+        let (archive, inner) = match Self::extract(root) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let index = match self.load_index(archive) {
+            Ok(idx) => idx,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(
+            index
+                .tree
+                .walk_flat(inner, |child| VfsUri::tar(archive, child), false),
+        )
+    }
+
+    fn batch_hash_blake3(
+        &self,
+        root: &VfsUri,
+        rel_paths: &[String],
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<VfsResult<HashMap<String, [u8; 32]>>> {
+        let (archive, root_inner) = match Self::extract(root) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let index = match self.load_index(archive) {
+            Ok(idx) => idx,
+            Err(e) => return Some(Err(e)),
+        };
+        // Uncompressed TAR: 1 index lookup, 0 per-file `fs::metadata` / `CreateFileW`,
+        // hardlink `(offset, size)` dedup, LPT size-descending scheduling, and Rayon parallelism!
+        if index.compression == TarCompression::None {
+            if rel_paths.is_empty() {
+                return Some(Ok(HashMap::new()));
+            }
+            let file = index.file.as_ref()?;
+            let res = (|| -> VfsResult<HashMap<String, [u8; 32]>> {
+                let root_prefix = normalize_archive_path(root_inner)?;
+                let mut rel_spans: Vec<(String, u64, u64)> = Vec::with_capacity(rel_paths.len());
+                let mut unique_set: HashSet<(u64, u64)> = HashSet::with_capacity(rel_paths.len());
+                let mut unique_spans: Vec<(u64, u64)> = Vec::with_capacity(rel_paths.len());
+
+                for rel in rel_paths {
+                    let rel_norm = normalize_archive_path(rel)?;
+                    if rel_norm.is_empty() {
+                        continue;
+                    }
+                    let full_path = if root_prefix.is_empty() {
+                        rel_norm
+                    } else {
+                        format!("{root_prefix}/{rel_norm}")
+                    };
+                    if index.tree.is_dir(&full_path) == Some(false)
+                        && let Some(entry_id) = index.tree.entry_id(&full_path)
+                    {
+                        let loc = index.locators[entry_id];
+                        if let Some(offset) = loc.data_offset {
+                            rel_spans.push((rel.clone(), offset, loc.size));
+                            if unique_set.insert((offset, loc.size)) {
+                                unique_spans.push((offset, loc.size));
+                            }
+                        }
+                    }
+                }
+                if unique_spans.is_empty() {
+                    return Ok(HashMap::new());
+                }
+
+                // LPT scheduling: start largest OCI blobs first so Rayon workers never stall on a tail straggler.
+                unique_spans.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+
+                let hashed_spans: Vec<((u64, u64), Option<[u8; 32]>)> = unique_spans
+                    .par_iter()
+                    .map_init(
+                        || (File::open(archive).ok(), vec![0u8; 256 * 1024]),
+                        |(worker_file, scratch), &(offset, size)| {
+                            let file_ref = worker_file.as_ref().unwrap_or(file);
+                            let digest =
+                                hash_file_section_blake3(file_ref, offset, size, scratch, cancel)?;
+                            Ok(((offset, size), digest))
+                        },
+                    )
+                    .collect::<VfsResult<Vec<_>>>()?;
+
+                let mut span_hashes: HashMap<(u64, u64), [u8; 32]> =
+                    HashMap::with_capacity(unique_spans.len());
+                for (span, digest_opt) in hashed_spans {
+                    if let Some(digest) = digest_opt {
+                        span_hashes.insert(span, digest);
+                    }
+                }
+
+                let mut results: HashMap<String, [u8; 32]> = HashMap::with_capacity(rel_spans.len());
+                for (rel, offset, size) in rel_spans {
+                    if let Some(&digest) = span_hashes.get(&(offset, size)) {
+                        results.insert(rel, digest);
+                    }
+                }
+                Ok(results)
+            })();
+            return Some(res);
+        }
+        if rel_paths.is_empty() {
+            return Some(Ok(HashMap::new()));
+        }
+
+        let res = (|| -> VfsResult<HashMap<String, [u8; 32]>> {
+            let root_prefix = normalize_archive_path(root_inner)?;
+            let mut wanted: FastPathMap<String> =
+                FastPathMap::with_capacity_and_hasher(rel_paths.len(), Default::default());
+            for rel in rel_paths {
+                let rel_norm = normalize_archive_path(rel)?;
+                if rel_norm.is_empty() {
+                    continue;
+                }
+                let full_path = if root_prefix.is_empty() {
+                    rel_norm
+                } else {
+                    format!("{root_prefix}/{rel_norm}")
+                };
+                wanted.insert(full_path, rel.clone());
+            }
+            if wanted.is_empty() {
+                return Ok(HashMap::new());
+            }
+
+            let mut results: HashMap<String, [u8; 32]> = HashMap::with_capacity(wanted.len());
+            let mut scratch = vec![0u8; 64 * 1024];
+
+            // Single-file compressed stream fallback (e.g., `dump.sql.gz`).
+            if index.locators.len() == 1 && index.locators[0].single_file_fallback {
+                let inner_name = strip_compression_suffix(archive, index.compression);
+                if let Some(rel_path) = wanted.remove(&inner_name) {
+                    let mut reader = Self::open_decompressor(archive, index.compression)?;
+                    let mut hasher = blake3::Hasher::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(VfsError::Cancelled);
+                        }
+                        let n = reader
+                            .read(&mut scratch)
+                            .map_err(|e| VfsError::from_io(archive.display().to_string(), e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&scratch[..n]);
+                    }
+                    results.insert(rel_path, *hasher.finalize().as_bytes());
+                }
+                return Ok(results);
+            }
+
+            // Single sequential decompression pass across the compressed TAR stream.
+            let decompressor = Self::open_decompressor(archive, index.compression)?;
+            let mut tar_archive = tar::Archive::new(decompressor);
+            let iter = tar_archive
+                .entries()
+                .map_err(|e| VfsError::Archive(format!("{}: {e}", archive.display())))?;
+
+            for entry_res in iter {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(VfsError::Cancelled);
+                }
+                let mut entry = entry_res
+                    .map_err(|e| VfsError::Archive(format!("{}: {e}", archive.display())))?;
+                let entry_type = entry.header().entry_type();
+                if entry_type.is_pax_global_extensions()
+                    || entry_type.is_pax_local_extensions()
+                    || entry_type.is_gnu_longname()
+                    || entry_type.is_gnu_longlink()
+                    || entry_type.is_dir()
+                {
+                    continue;
+                }
+                let raw_path = decode_zip_entry_name(entry.path_bytes().as_ref());
+                let norm = normalize_archive_path(&raw_path)?;
+                if let Some(rel_path) = wanted.remove(&norm) {
+                    let mut hasher = blake3::Hasher::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(VfsError::Cancelled);
+                        }
+                        let n = entry
+                            .read(&mut scratch)
+                            .map_err(|e| VfsError::from_io(archive.display().to_string(), e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&scratch[..n]);
+                    }
+                    results.insert(rel_path, *hasher.finalize().as_bytes());
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
+            }
+
+            Ok(results)
+        })();
+
+        Some(res)
+    }
+
     fn stat(&self, uri: &VfsUri) -> VfsResult<VfsMetadata> {
         let (archive, inner) = Self::extract(uri)?;
         let index = self.load_index(archive)?;
@@ -2241,12 +3577,12 @@ impl VfsProvider for TarFs {
             if loc.size == 0 && loc.data_offset.is_some() {
                 return Ok(Box::new(io::empty()));
             }
-            if let Some(offset) = loc.data_offset {
-                let mut file = File::open(archive)
-                    .map_err(|e| VfsError::from_io(archive.display().to_string(), e))?;
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(|e| VfsError::from_io(archive.display().to_string(), e))?;
-                return Ok(Box::new(BufReader::new(file.take(loc.size))));
+            if let (Some(offset), Some(file)) = (loc.data_offset, &index.file) {
+                return Ok(Box::new(SectionReader::new(
+                    Arc::clone(file),
+                    offset,
+                    loc.size,
+                )));
             }
             if loc.single_file_fallback {
                 return Self::open_decompressor(archive, index.compression);
@@ -2278,13 +3614,16 @@ impl VfsProvider for TarFs {
             if loc.size == 0 && loc.data_offset.is_some() {
                 return Ok(Vec::new());
             }
-            if let Some(offset) = loc.data_offset {
-                let mut file = File::open(archive)
-                    .map_err(|e| VfsError::from_io(archive.display().to_string(), e))?;
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(|e| VfsError::from_io(archive.display().to_string(), e))?;
-                let mut buf = Vec::with_capacity(loc.size.min(16 * 1024 * 1024) as usize);
-                file.take(loc.size)
+            if let (Some(offset), Some(file)) = (loc.data_offset, &index.file) {
+                if loc.size <= 16 * 1024 * 1024 {
+                    let mut buf = vec![0u8; loc.size as usize];
+                    read_exact_at(file, offset, &mut buf)
+                        .map_err(|e| VfsError::from_io(uri.to_string(), e))?;
+                    return Ok(buf);
+                }
+                let mut reader = SectionReader::new(Arc::clone(file), offset, loc.size);
+                let mut buf = Vec::with_capacity(16 * 1024 * 1024);
+                reader
                     .read_to_end(&mut buf)
                     .map_err(|e| VfsError::from_io(uri.to_string(), e))?;
                 return Ok(buf);
@@ -2307,7 +3646,7 @@ impl VfsProvider for TarFs {
             }
         }
 
-        // Compressed multi-entry TAR fallback: stream once to extract matching entry.
+        // Compressed multi-entry TAR fallback: stream once and stop immediately upon finding target.
         let decompressor = Self::open_decompressor(archive, index.compression)?;
         let mut tar_archive = tar::Archive::new(decompressor);
         let iter = tar_archive
@@ -2336,6 +3675,7 @@ impl VfsProvider for TarFs {
                     .read_to_end(&mut buf)
                     .map_err(|e| VfsError::from_io(uri.to_string(), e))?;
                 matched = Some(buf);
+                break;
             }
         }
         matched.ok_or_else(|| VfsError::NotFound(uri.to_string()))

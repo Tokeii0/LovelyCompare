@@ -175,7 +175,7 @@ pub fn load_ndjson_reader<R: BufRead>(
                             idx
                         }
                     };
-                    row_cells[col_idx] = format_json_cell(&val);
+                    row_cells[col_idx] = format_json_cell(val);
                 }
             }
             other => {
@@ -189,7 +189,7 @@ pub fn load_ndjson_reader<R: BufRead>(
                         idx
                     }
                 };
-                row_cells[col_idx] = format_json_cell(&other);
+                row_cells[col_idx] = format_json_cell(other);
             }
         }
 
@@ -202,15 +202,34 @@ pub fn load_ndjson_reader<R: BufRead>(
     let mut col_order: Vec<usize> = (0..col_count).collect();
     col_order.sort_by(|&a, &b| headers[a].cmp(&headers[b]));
 
-    let sorted_headers: Vec<String> = col_order.iter().map(|&idx| headers[idx].clone()).collect();
-    let mut sorted_rows: Vec<Vec<String>> = Vec::with_capacity(parsed_rows.len());
-    for row in &parsed_rows {
-        let mut aligned = Vec::with_capacity(col_count);
-        for &old_idx in &col_order {
-            aligned.push(row.get(old_idx).cloned().unwrap_or_default());
+    let sorted_headers: Vec<String> = col_order
+        .iter()
+        .map(|&idx| std::mem::take(&mut headers[idx]))
+        .collect();
+
+    let is_identity = col_order.iter().enumerate().all(|(i, &old)| i == old);
+    let sorted_rows: Vec<Vec<String>> = if is_identity {
+        for row in &mut parsed_rows {
+            if row.len() < col_count {
+                row.resize(col_count, String::new());
+            }
         }
-        sorted_rows.push(aligned);
-    }
+        parsed_rows
+    } else {
+        let mut out = Vec::with_capacity(parsed_rows.len());
+        for mut row in parsed_rows {
+            let mut aligned = Vec::with_capacity(col_count);
+            for &old_idx in &col_order {
+                aligned.push(
+                    row.get_mut(old_idx)
+                        .map(std::mem::take)
+                        .unwrap_or_default(),
+                );
+            }
+            out.push(aligned);
+        }
+        out
+    };
 
     let loaded_rows = sorted_rows.len();
     let sheet_name = if options.sheet_name.is_empty() {
@@ -236,14 +255,14 @@ pub fn load_ndjson_reader<R: BufRead>(
     })
 }
 
-fn format_json_cell(val: &Value) -> String {
+fn format_json_cell(val: Value) -> String {
     match val {
         Value::Null => String::new(),
-        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::Bool(b) => if b { "true" } else { "false" }.to_string(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(_) | Value::Object(_) => {
-            serde_json::to_string(val).unwrap_or_else(|_| val.to_string())
+        Value::String(s) => s,
+        other @ (Value::Array(_) | Value::Object(_)) => {
+            serde_json::to_string(&other).unwrap_or_else(|_| other.to_string())
         }
     }
 }

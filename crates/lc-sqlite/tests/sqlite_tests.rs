@@ -920,3 +920,75 @@ fn identical_empty_dbs_and_oversized_blob_warning_handled_gracefully() {
     let patch = export_sql_migration_patch(&report);
     assert!(patch.contains("WARNING: BLOB"));
 }
+
+#[test]
+fn streaming_merge_caps_retained_unchanged_rows_and_skips_unchanged_blobs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let left_path = dir.path().join("big_left.db");
+    let right_path = dir.path().join("big_right.db");
+
+    let build_db = |path: &std::path::Path, modify: bool| {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE attachments (id INTEGER PRIMARY KEY, label TEXT, payload BLOB);",
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO attachments (id, label, payload) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 1..=2_500i64 {
+                let mut blob = vec![(i & 0xFF) as u8; 32];
+                blob[0..8].copy_from_slice(&i.to_le_bytes());
+                let label = if modify && i == 1_234 {
+                    blob[8] ^= 0xFF;
+                    "modified_item".to_string()
+                } else {
+                    format!("item_{i}")
+                };
+                stmt.execute(params![i, label, blob]).unwrap();
+            }
+            if modify {
+                stmt.execute(params![2_501i64, "added_item", vec![0xDEu8, 0xAD, 0xBE, 0xEF]])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    };
+
+    build_db(&left_path, false);
+    build_db(&right_path, true);
+
+    let report =
+        compare_sqlite_files(&left_path, &right_path, &CompareOptions::default()).expect("compare");
+    let td = report.table_diff("attachments").expect("attachments diff");
+
+    // Exact unchanged count preserved, while retained unchanged rows in `td.rows` are bounded at 2,000.
+    assert_eq!(td.unchanged_rows, 2_499);
+    assert_eq!(td.modified_rows, 1);
+    assert_eq!(td.added_rows, 1);
+    assert_eq!(td.removed_rows, 0);
+    let retained_unchanged = td
+        .rows
+        .iter()
+        .filter(|r| r.status == RowDiffStatus::Unchanged)
+        .count();
+    assert_eq!(retained_unchanged, CompareOptions::default().max_retained_unchanged_rows);
+    assert_eq!(td.rows.len(), 2_000 + 1 + 1);
+
+    // `blob_store` must contain ONLY the Added + Modified BLOBs (NOT all 2,499 unchanged BLOBs!).
+    assert_eq!(report.blob_store.len(), 2);
+
+    // Generated SQL migration patch must still transform a copy of Left into an exact match with Right!
+    let patch = export_sql_migration_patch(&report);
+    let migrated_path = dir.path().join("migrated.db");
+    std::fs::copy(&left_path, &migrated_path).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&migrated_path).unwrap();
+        conn.execute_batch(&patch).expect("apply migration patch");
+    }
+    let verify = compare_sqlite_files(&migrated_path, &right_path, &CompareOptions::default())
+        .expect("verify");
+    assert!(verify.is_identical());
+}

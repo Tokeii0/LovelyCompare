@@ -298,7 +298,7 @@ impl client::Handler for SshClientHandler {
 pub struct SftpFs {
     profiles: RwLock<Vec<SftpProfile>>,
     explicit_auth: RwLock<HashMap<String, Vec<SftpAuth>>>,
-    ssh_config: RwLock<SshConfig>,
+    ssh_config: RwLock<Option<SshConfig>>,
     host_key_policy: RwLock<HostKeyPolicy>,
     connect_timeout: RwLock<Duration>,
     runtime: OnceLock<VfsResult<Arc<Runtime>>>,
@@ -318,9 +318,17 @@ impl std::fmt::Debug for SftpFs {
 }
 
 impl SftpFs {
-    /// Construct an `SftpFs` preloaded with `~/.ssh/config` (if present).
+    /// Construct an `SftpFs` that lazily loads `~/.ssh/config` on first SFTP use.
     pub fn new() -> Self {
-        Self::with_ssh_config(SshConfig::load_default())
+        Self {
+            profiles: RwLock::new(Vec::new()),
+            explicit_auth: RwLock::new(HashMap::new()),
+            ssh_config: RwLock::new(None),
+            host_key_policy: RwLock::new(HostKeyPolicy::default()),
+            connect_timeout: RwLock::new(Duration::from_secs(15)),
+            runtime: OnceLock::new(),
+            sessions: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Construct an `SftpFs` with an explicit [`SshConfig`] (useful for deterministic testing).
@@ -328,7 +336,7 @@ impl SftpFs {
         Self {
             profiles: RwLock::new(Vec::new()),
             explicit_auth: RwLock::new(HashMap::new()),
-            ssh_config: RwLock::new(ssh_config),
+            ssh_config: RwLock::new(Some(ssh_config)),
             host_key_policy: RwLock::new(HostKeyPolicy::default()),
             connect_timeout: RwLock::new(Duration::from_secs(15)),
             runtime: OnceLock::new(),
@@ -361,7 +369,7 @@ impl SftpFs {
             .ssh_config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = ssh_config;
+        *guard = Some(ssh_config);
     }
 
     /// Configure the SSH server host key verification policy.
@@ -424,11 +432,24 @@ impl SftpFs {
             .unwrap_or(uri_host);
 
         let ssh_resolved = if use_ssh_config {
-            let cfg = self
-                .ssh_config
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Some(cfg.resolve(lookup_alias))
+            let existing = {
+                let guard = self
+                    .ssh_config
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.as_ref().map(|cfg| cfg.resolve(lookup_alias))
+            };
+            if let Some(resolved) = existing {
+                Some(resolved)
+            } else {
+                let loaded = SshConfig::load_default();
+                let mut guard = self
+                    .ssh_config
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let cfg = guard.get_or_insert(loaded);
+                Some(cfg.resolve(lookup_alias))
+            }
         } else {
             None
         };

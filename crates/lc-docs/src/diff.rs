@@ -19,6 +19,7 @@ use crate::model::{
     DocBlock, DocBlockKind, DocComment, DocFormat, DocMetadata, ExtractedDocument, TrackedChange,
     normalize_text_for_plagiarism,
 };
+use crate::ooxml::with_mapped_file;
 use crate::pdf::extract_pdf_bytes;
 use crate::pptx::extract_pptx_bytes;
 
@@ -160,13 +161,12 @@ impl DocCompareReport {
 /// Auto-detect format (magic bytes + extension) and extract a document file from disk.
 pub fn extract_document_file(path: impl AsRef<Path>) -> DocsResult<ExtractedDocument> {
     let path_ref = path.as_ref();
-    let bytes = std::fs::read(path_ref)?;
     let file_name = path_ref
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("document")
         .to_string();
-    let mut doc = extract_document_bytes(&file_name, &bytes)?;
+    let mut doc = with_mapped_file(path_ref, |bytes| extract_document_bytes(&file_name, bytes))?;
     doc.file_path = Some(path_ref.to_string_lossy().into_owned());
     Ok(doc)
 }
@@ -184,6 +184,13 @@ pub fn extract_document_bytes(file_name: &str, bytes: &[u8]) -> DocsResult<Extra
 pub fn compare_documents(
     left: &ExtractedDocument,
     right: &ExtractedDocument,
+) -> DocsResult<DocCompareReport> {
+    compare_documents_owned(left.clone(), right.clone())
+}
+
+fn compare_documents_owned(
+    left: ExtractedDocument,
+    right: ExtractedDocument,
 ) -> DocsResult<DocCompareReport> {
     let metadata_diffs = diff_metadata(&left.metadata, &right.metadata);
     let block_diffs = diff_blocks(&left.blocks, &right.blocks);
@@ -239,8 +246,8 @@ pub fn compare_documents(
         left_blake3: left.blake3.clone(),
         right_sha256: right.sha256.clone(),
         right_blake3: right.blake3.clone(),
-        left: left.clone(),
-        right: right.clone(),
+        left,
+        right,
         identical_bytes,
         size_delta,
         metadata_diffs,
@@ -258,9 +265,11 @@ pub fn compare_document_bytes(
     right_name: &str,
     right_bytes: &[u8],
 ) -> DocsResult<DocCompareReport> {
-    let left = extract_document_bytes(left_name, left_bytes)?;
-    let right = extract_document_bytes(right_name, right_bytes)?;
-    compare_documents(&left, &right)
+    let (left_res, right_res) = rayon::join(
+        || extract_document_bytes(left_name, left_bytes),
+        || extract_document_bytes(right_name, right_bytes),
+    );
+    compare_documents_owned(left_res?, right_res?)
 }
 
 /// Extract and compare two document files on disk.
@@ -268,9 +277,13 @@ pub fn compare_document_files(
     left_path: impl AsRef<Path>,
     right_path: impl AsRef<Path>,
 ) -> DocsResult<DocCompareReport> {
-    let left = extract_document_file(left_path)?;
-    let right = extract_document_file(right_path)?;
-    compare_documents(&left, &right)
+    let left_ref = left_path.as_ref();
+    let right_ref = right_path.as_ref();
+    let (left_res, right_res) = rayon::join(
+        || extract_document_file(left_ref),
+        || extract_document_file(right_ref),
+    );
+    compare_documents_owned(left_res?, right_res?)
 }
 
 fn diff_metadata(left: &DocMetadata, right: &DocMetadata) -> Vec<DocMetadataDiff> {
@@ -396,6 +409,131 @@ fn align_replace_window(left_slice: &[DocBlock], right_slice: &[DocBlock], out: 
     }
 }
 
+/// Compact pre-tokenized word multiset (`(token_hash, total_char_weight)` sorted by hash)
+/// enabling zero-allocation O(|A| + |B|) Dice similarity scoring during replace-window DP.
+struct WordMultiset {
+    weights: Vec<(u64, u32)>,
+    total_weight: u32,
+}
+
+impl WordMultiset {
+    fn from_text(text: &str) -> Self {
+        let mut raw: Vec<(u64, u32)> = Vec::new();
+        let mut total_weight = 0u32;
+
+        let mut iter = text.char_indices().peekable();
+        while let Some((start, ch)) = iter.next() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if is_word_char(ch) {
+                let mut end = start + ch.len_utf8();
+                let mut chars = 1u32;
+                while let Some(&(next_idx, next_ch)) = iter.peek() {
+                    if is_word_char(next_ch) {
+                        end = next_idx + next_ch.len_utf8();
+                        chars += 1;
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                raw.push((fnv1a_64(&text.as_bytes()[start..end]), chars));
+                total_weight = total_weight.saturating_add(chars);
+            } else {
+                let end = start + ch.len_utf8();
+                raw.push((fnv1a_64(&text.as_bytes()[start..end]), 1));
+                total_weight = total_weight.saturating_add(1);
+            }
+        }
+
+        raw.sort_unstable_by_key(|&(h, _)| h);
+        let mut weights: Vec<(u64, u32)> = Vec::with_capacity(raw.len());
+        for (h, w) in raw {
+            if let Some(last) = weights.last_mut()
+                && last.0 == h
+            {
+                last.1 = last.1.saturating_add(w);
+            } else {
+                weights.push((h, w));
+            }
+        }
+        Self {
+            weights,
+            total_weight,
+        }
+    }
+
+    fn dice_similarity(&self, other: &Self) -> f32 {
+        if self.total_weight == 0 && other.total_weight == 0 {
+            return 1.0;
+        }
+        if self.total_weight == 0 || other.total_weight == 0 {
+            return 0.0;
+        }
+        let a = &self.weights;
+        let b = &other.weights;
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut overlap = 0u64;
+        while i < a.len() && j < b.len() {
+            match a[i].0.cmp(&b[j].0) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    overlap += u64::from(a[i].1.min(b[j].1));
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        let denom = u64::from(self.total_weight) + u64::from(other.total_weight);
+        ((2.0 * overlap as f64) / denom as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+struct BlockSignature {
+    kind: DocBlockKind,
+    text: WordMultiset,
+    notes: Option<WordMultiset>,
+}
+
+impl BlockSignature {
+    fn from_block(block: &DocBlock) -> Self {
+        Self {
+            kind: block.kind,
+            text: WordMultiset::from_text(&block.text),
+            notes: block.notes.as_deref().map(WordMultiset::from_text),
+        }
+    }
+}
+
+#[inline]
+fn is_word_char(ch: char) -> bool {
+    // Keep CJK ideographs as single-char tokens (matches lc_diff::diff_inline_words behavior)
+    if matches!(
+        ch as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xAC00..=0xD7AF
+    ) {
+        return false;
+    }
+    ch.is_alphanumeric() || ch == '_'
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn align_replace_window_dp(
     left_slice: &[DocBlock],
     right_slice: &[DocBlock],
@@ -404,11 +542,15 @@ fn align_replace_window_dp(
     let m = left_slice.len();
     let n = right_slice.len();
 
-    // Precompute pairing scores (`None` means pairing is disallowed).
+    // Pre-tokenize each block ONCE in O(M + N) instead of calling `diff_inline_words` O(M * N) times.
+    let left_sigs: Vec<BlockSignature> = left_slice.iter().map(BlockSignature::from_block).collect();
+    let right_sigs: Vec<BlockSignature> = right_slice.iter().map(BlockSignature::from_block).collect();
+
+    // Precompute pairing scores (`None` means pairing is disallowed) using zero-alloc multiset Dice.
     let mut pair_scores: Vec<Option<f32>> = vec![None; m * n];
     for i in 0..m {
         for j in 0..n {
-            pair_scores[i * n + j] = compute_pair_score(&left_slice[i], &right_slice[j]);
+            pair_scores[i * n + j] = compute_pair_score_fast(&left_sigs[i], &right_sigs[j]);
         }
     }
 
@@ -484,7 +626,9 @@ fn align_replace_window_linear(
 ) {
     let common = left_slice.len().min(right_slice.len());
     for k in 0..common {
-        if compute_pair_score(&left_slice[k], &right_slice[k]).is_some() {
+        let ls = BlockSignature::from_block(&left_slice[k]);
+        let rs = BlockSignature::from_block(&right_slice[k]);
+        if compute_pair_score_fast(&ls, &rs).is_some() {
             push_modified(out, &left_slice[k], &right_slice[k]);
         } else {
             push_removed(out, &left_slice[k]);
@@ -499,12 +643,12 @@ fn align_replace_window_linear(
     }
 }
 
-fn compute_pair_score(left: &DocBlock, right: &DocBlock) -> Option<f32> {
+fn compute_pair_score_fast(left: &BlockSignature, right: &BlockSignature) -> Option<f32> {
     let same_kind = left.kind == right.kind;
-    let text_sim = diff_inline_words(&left.text, &right.text).similarity;
+    let text_sim = left.text.dice_similarity(&right.text);
     let combined_sim = match (&left.notes, &right.notes) {
         (Some(ln), Some(rn)) => {
-            let notes_sim = diff_inline_words(ln, rn).similarity;
+            let notes_sim = ln.dice_similarity(rn);
             0.8 * text_sim + 0.2 * notes_sim
         }
         _ => text_sim,

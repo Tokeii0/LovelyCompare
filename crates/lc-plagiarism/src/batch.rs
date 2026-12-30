@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use lc_diff::encoding::decode_bytes;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -20,10 +21,18 @@ use crate::engine::{
     PairSimilarityMatch, PlagiarismRisk, PreparedDocument, ScoringMode, SimilarityConfig,
     compare_prepared_with_threshold, resolve_language,
 };
-use crate::hash::{EvidenceDigest, compute_digest_bytes, count_lines_bytes};
-use crate::tokenizer::SourceLanguage;
+use crate::hash::{
+    EvidenceDigest, compute_digest_bytes, compute_digest_bytes_with_blake3, count_lines_bytes,
+};
+use crate::tokenizer::{SourceLanguage, TokenKind};
 use crate::winnow::InvertedIndex;
 use crate::{ENGINE_VERSION, PlagiarismError, PlagiarismResult};
+
+/// Maximum non-exact candidates retained per left document (ranked by shared-hash Jaccard/containment).
+const TOP_K_NON_EXACT_CANDIDATES: usize = 200;
+/// Maximum exact-BLAKE3 matches emitted per left document when a corpus contains hundreds of
+/// byte-identical boilerplate files.
+const MAX_EXACT_MATCHES_PER_DOC: usize = 64;
 
 /// Input source accepted by batch plagiarism workflows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,13 +216,49 @@ pub struct BatchSimilarityReport {
 /// Progress callback alias for thread-safe rayon workflows.
 pub type ProgressCallback<'a> = &'a (dyn Fn(ScanProgress) + Send + Sync);
 
+/// Deferred payload carried from source discovery into `prepare_documents_parallel` so SHA-256,
+/// BLAKE3, and zero-copy UTF-8 decoding all run concurrently across Rayon workers.
+#[derive(Debug, Clone)]
+pub(crate) enum RawPayload {
+    RawBytes {
+        bytes: Vec<u8>,
+        precomputed_blake3: Option<String>,
+    },
+    Decoded {
+        content: String,
+        digest: EvidenceDigest,
+    },
+}
+
+impl RawPayload {
+    #[inline]
+    pub(crate) fn byte_len(&self) -> u64 {
+        match self {
+            Self::RawBytes { bytes, .. } => bytes.len() as u64,
+            Self::Decoded { digest, .. } => digest.byte_len,
+        }
+    }
+
+    /// Return (computing and caching on demand) the lowercase BLAKE3 hex digest for this payload.
+    pub(crate) fn blake3_hex(&mut self) -> &str {
+        match self {
+            Self::RawBytes {
+                bytes,
+                precomputed_blake3,
+            } => precomputed_blake3
+                .get_or_insert_with(|| blake3::hash(bytes).to_hex().to_string())
+                .as_str(),
+            Self::Decoded { digest, .. } => digest.blake3.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RawCollectedFile {
     pub(crate) id: String,
     pub(crate) origin: String,
     pub(crate) language: SourceLanguage,
-    pub(crate) content: String,
-    pub(crate) digest: EvidenceDigest,
+    pub(crate) payload: RawPayload,
 }
 
 /// Scan a single suspect snippet against all target folders, files, ZIP archives, or in-memory sources.
@@ -307,7 +352,8 @@ pub fn scan_snippet_against_corpus(
     );
     let profile_refs: Vec<&crate::winnow::WinnowProfile> =
         target_docs.iter().map(|d| &d.winnow).collect();
-    let index = InvertedIndex::build(&profile_refs);
+    // Single-query snippet search keeps full postings (no DF drop) for 100% snippet recall.
+    let index = InvertedIndex::build_with_max_df(&profile_refs, usize::MAX);
     check_cancelled(cancel)?;
 
     // Determine candidate target indices via inverted index + exact hash match.
@@ -318,11 +364,18 @@ pub fn scan_snippet_against_corpus(
             candidate_set.insert(idx);
         }
     } else {
-        for (doc_id, _) in index.query_candidates(&base_snippet.winnow.unique_hashes, 1) {
+        let mut scratch = index.new_scratch();
+        for (doc_id, _) in
+            index.query_candidates_with_scratch(&base_snippet.winnow.unique_hashes, 1, &mut scratch)
+        {
             candidate_set.insert(doc_id);
         }
         for doc_variant in snippet_by_lang.values() {
-            for (doc_id, _) in index.query_candidates(&doc_variant.winnow.unique_hashes, 1) {
+            for (doc_id, _) in index.query_candidates_with_scratch(
+                &doc_variant.winnow.unique_hashes,
+                1,
+                &mut scratch,
+            ) {
                 candidate_set.insert(doc_id);
             }
         }
@@ -346,31 +399,31 @@ pub fn scan_snippet_against_corpus(
         "Evaluating snippet containment candidates",
     );
 
-    let evaluated_results: PlagiarismResult<Vec<Option<PairSimilarityMatch>>> = candidates
+    let mut matches: Vec<PairSimilarityMatch> = candidates
         .par_iter()
-        .map(|&target_idx| {
-            check_cancelled(cancel)?;
-            let target = &target_docs[target_idx];
-            let query_doc = snippet_by_lang.get(&target.language).unwrap_or(&base_snippet);
-            let m = compare_prepared_with_threshold(
-                query_doc,
-                target,
-                &cfg,
-                ScoringMode::SnippetContainment,
-                Some(cfg.threshold),
-            );
-            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-            if done == total_candidates || done.is_multiple_of(32) {
-                emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &target.id);
-            }
-            Ok(m)
-        })
-        .collect();
-
-    let mut matches: Vec<PairSimilarityMatch> = evaluated_results?
-        .into_iter()
-        .flatten()
-        .collect();
+        .try_fold(
+            Vec::new,
+            |mut acc, &target_idx| -> PlagiarismResult<Vec<PairSimilarityMatch>> {
+                check_cancelled(cancel)?;
+                let target = &target_docs[target_idx];
+                let query_doc = snippet_by_lang.get(&target.language).unwrap_or(&base_snippet);
+                if let Some(m) = compare_prepared_with_threshold(
+                    query_doc,
+                    target,
+                    &cfg,
+                    ScoringMode::SnippetContainment,
+                    Some(cfg.threshold),
+                ) {
+                    acc.push(m);
+                }
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if done == total_candidates || done.is_multiple_of(32) {
+                    emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &target.id);
+                }
+                Ok(acc)
+            },
+        )
+        .try_reduce(Vec::new, merge_match_vecs)?;
     sort_matches(&mut matches);
 
     let target_file_count = target_docs.len();
@@ -444,9 +497,22 @@ pub fn compare_batch_directories(
         "Discovering left & right project corpora",
     );
 
-    let mut skipped = Vec::new();
-    let left_raw = collect_sources(left_roots, &cfg, &mut skipped, cancel)?;
-    let right_raw = collect_sources(right_roots, &cfg, &mut skipped, cancel)?;
+    // Collect left & right corpora concurrently.
+    let (left_res, right_res) = rayon::join(
+        || {
+            let mut local_skipped = Vec::new();
+            let raw = collect_sources(left_roots, &cfg, &mut local_skipped, cancel)?;
+            Ok::<_, PlagiarismError>((raw, local_skipped))
+        },
+        || {
+            let mut local_skipped = Vec::new();
+            let raw = collect_sources(right_roots, &cfg, &mut local_skipped, cancel)?;
+            Ok::<_, PlagiarismError>((raw, local_skipped))
+        },
+    );
+    let (left_raw, mut skipped) = left_res?;
+    let (right_raw, right_skipped) = right_res?;
+    skipped.extend(right_skipped);
     check_cancelled(cancel)?;
 
     let total_files = left_raw.len() + right_raw.len();
@@ -470,44 +536,88 @@ pub fn compare_batch_directories(
         "Building Winnowing inverted index over right corpus",
     );
 
+    // Identify trivial single-statement boilerplate stubs (e.g., Vite data-URI SVG exports) so they
+    // never cause Cartesian N×M non-exact expansion while remaining recorded in evidence_manifest
+    // and eligible for exact BLAKE3 matching.
+    let left_is_stub: Vec<bool> = left_docs
+        .iter()
+        .map(|d| is_trivial_boilerplate_stub(d, &cfg))
+        .collect();
+    let right_is_stub: Vec<bool> = right_docs
+        .iter()
+        .map(|d| is_trivial_boilerplate_stub(d, &cfg))
+        .collect();
+
     let right_profile_refs: Vec<&crate::winnow::WinnowProfile> =
         right_docs.iter().map(|d| &d.winnow).collect();
-    let index = InvertedIndex::build(&right_profile_refs);
+    let max_df = InvertedIndex::default_max_df(right_docs.len());
+    let index = InvertedIndex::build_filtered(&right_profile_refs, Some(&right_is_stub), max_df);
 
-    let mut right_by_blake3: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut right_by_blake3: HashMap<&str, Vec<u32>> = HashMap::with_capacity(right_docs.len());
     for (r_idx, doc) in right_docs.iter().enumerate() {
         if !doc.tokens.is_empty() {
             right_by_blake3
                 .entry(doc.digest.blake3.as_str())
                 .or_default()
-                .push(r_idx);
+                .push(u32::try_from(r_idx).unwrap_or(u32::MAX));
         }
     }
 
-    // Generate candidate (left_idx, right_idx) pairs.
-    let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
-    let mut seen_for_left: HashSet<usize> = HashSet::new();
-    for (l_idx, l_doc) in left_docs.iter().enumerate() {
-        check_cancelled(cancel)?;
-        if l_doc.tokens.is_empty() {
-            continue;
-        }
-        seen_for_left.clear();
-        for (r_idx, _) in index.query_candidates(&l_doc.winnow.unique_hashes, 1) {
-            if seen_for_left.insert(r_idx) {
-                candidate_pairs.push((l_idx, r_idx));
-            }
-        }
-        if let Some(exact_matches) = right_by_blake3.get(l_doc.digest.blake3.as_str()) {
-            for &r_idx in exact_matches {
-                if seen_for_left.insert(r_idx) {
-                    candidate_pairs.push((l_idx, r_idx));
+    // Parallel candidate generation with thread-local reusable counters, adaptive min_shared,
+    // Top-200 non-exact cap per left doc, and bounded exact-hash group expansion.
+    let candidate_chunks: PlagiarismResult<Vec<Vec<(u32, u32)>>> = left_docs
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || (index.new_scratch(), Vec::<u32>::new(), HashSet::<u32>::new()),
+            |(scratch, top_k_buf, seen_for_left), (l_idx, l_doc)| -> PlagiarismResult<Vec<(u32, u32)>> {
+                check_cancelled(cancel)?;
+                if l_doc.tokens.is_empty() {
+                    return Ok(Vec::new());
                 }
-            }
-        }
+                let l_u32 = u32::try_from(l_idx).unwrap_or(u32::MAX);
+                seen_for_left.clear();
+                let mut local_pairs = Vec::new();
+
+                // 1. Exact BLAKE3 matches (bounded per group to prevent boilerplate N×M blowup).
+                if let Some(exact_matches) = right_by_blake3.get(l_doc.digest.blake3.as_str()) {
+                    for &r_u32 in exact_matches.iter().take(MAX_EXACT_MATCHES_PER_DOC) {
+                        if seen_for_left.insert(r_u32) {
+                            local_pairs.push((l_u32, r_u32));
+                        }
+                    }
+                }
+
+                // 2. Non-exact Top-K inverted-index candidates (skipping trivial boilerplate stubs).
+                if !left_is_stub[l_idx] && !l_doc.winnow.unique_hashes.is_empty() {
+                    index.query_top_k_candidates_with_scratch(
+                        &l_doc.winnow.unique_hashes,
+                        cfg.threshold,
+                        cfg.canonicalize_identifiers,
+                        TOP_K_NON_EXACT_CANDIDATES,
+                        None,
+                        scratch,
+                        top_k_buf,
+                    );
+                    for &r_u32 in top_k_buf.iter() {
+                        if seen_for_left.insert(r_u32) {
+                            local_pairs.push((l_u32, r_u32));
+                        }
+                    }
+                }
+
+                Ok(local_pairs)
+            },
+        )
+        .collect();
+
+    let candidate_chunks = candidate_chunks?;
+    let total_candidates: usize = candidate_chunks.iter().map(Vec::len).sum();
+    let mut candidate_pairs: Vec<(u32, u32)> = Vec::with_capacity(total_candidates);
+    for mut chunk in candidate_chunks {
+        candidate_pairs.append(&mut chunk);
     }
 
-    let total_candidates = candidate_pairs.len();
     let completed = AtomicUsize::new(0);
     emit_progress(
         progress,
@@ -517,28 +627,32 @@ pub fn compare_batch_directories(
         "Comparing candidate cross-project pairs",
     );
 
-    let evaluated: PlagiarismResult<Vec<Option<PairSimilarityMatch>>> = candidate_pairs
+    // Zero-waste parallel reduction: rejected pairs allocate 0 bytes instead of `Option<PairSimilarityMatch>` slots!
+    let mut matches: Vec<PairSimilarityMatch> = candidate_pairs
         .par_iter()
-        .map(|&(l_idx, r_idx)| {
-            check_cancelled(cancel)?;
-            let l_doc = &left_docs[l_idx];
-            let r_doc = &right_docs[r_idx];
-            let m = compare_prepared_with_threshold(
-                l_doc,
-                r_doc,
-                &cfg,
-                ScoringMode::Pairwise,
-                Some(cfg.threshold),
-            );
-            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-            if done == total_candidates || done.is_multiple_of(32) {
-                emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &l_doc.id);
-            }
-            Ok(m)
-        })
-        .collect();
-
-    let mut matches: Vec<PairSimilarityMatch> = evaluated?.into_iter().flatten().collect();
+        .try_fold(
+            Vec::new,
+            |mut acc, &(l_u32, r_u32)| -> PlagiarismResult<Vec<PairSimilarityMatch>> {
+                check_cancelled(cancel)?;
+                let l_doc = &left_docs[l_u32 as usize];
+                let r_doc = &right_docs[r_u32 as usize];
+                if let Some(m) = compare_prepared_with_threshold(
+                    l_doc,
+                    r_doc,
+                    &cfg,
+                    ScoringMode::Pairwise,
+                    Some(cfg.threshold),
+                ) {
+                    acc.push(m);
+                }
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if done == total_candidates || done.is_multiple_of(64) {
+                    emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &l_doc.id);
+                }
+                Ok(acc)
+            },
+        )
+        .try_reduce(Vec::new, merge_match_vecs)?;
     sort_matches(&mut matches);
 
     let left_file_count = left_docs.len();
@@ -553,6 +667,7 @@ pub fn compare_batch_directories(
 
     drop(right_by_blake3);
     drop(index);
+    drop(candidate_pairs);
     left_docs.into_par_iter().for_each(drop);
     right_docs.into_par_iter().for_each(drop);
 
@@ -637,43 +752,82 @@ pub fn compare_corpus_all_pairs(
         "Building Winnowing inverted index for N×N peer search",
     );
 
+    let is_stub: Vec<bool> = docs
+        .iter()
+        .map(|d| is_trivial_boilerplate_stub(d, &cfg))
+        .collect();
+
     let profile_refs: Vec<&crate::winnow::WinnowProfile> =
         docs.iter().map(|d| &d.winnow).collect();
-    let index = InvertedIndex::build(&profile_refs);
+    let max_df = InvertedIndex::default_max_df(docs.len());
+    let index = InvertedIndex::build_filtered(&profile_refs, Some(&is_stub), max_df);
 
-    let mut by_blake3: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_blake3: HashMap<&str, Vec<u32>> = HashMap::with_capacity(docs.len());
     for (idx, doc) in docs.iter().enumerate() {
         if !doc.tokens.is_empty() {
             by_blake3
                 .entry(doc.digest.blake3.as_str())
                 .or_default()
-                .push(idx);
+                .push(u32::try_from(idx).unwrap_or(u32::MAX));
         }
     }
 
-    let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
-    let mut seen_partners: HashSet<usize> = HashSet::new();
-    for (i, doc_i) in docs.iter().enumerate() {
-        check_cancelled(cancel)?;
-        if doc_i.tokens.is_empty() {
-            continue;
-        }
-        seen_partners.clear();
-        for (j, _) in index.query_candidates(&doc_i.winnow.unique_hashes, 1) {
-            if j > i && seen_partners.insert(j) {
-                candidate_pairs.push((i, j));
-            }
-        }
-        if let Some(exact_group) = by_blake3.get(doc_i.digest.blake3.as_str()) {
-            for &j in exact_group {
-                if j > i && seen_partners.insert(j) {
-                    candidate_pairs.push((i, j));
+    let candidate_chunks: PlagiarismResult<Vec<Vec<(u32, u32)>>> = docs
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || (index.new_scratch(), Vec::<u32>::new(), HashSet::<u32>::new()),
+            |(scratch, top_k_buf, seen_partners), (i, doc_i)| -> PlagiarismResult<Vec<(u32, u32)>> {
+                check_cancelled(cancel)?;
+                if doc_i.tokens.is_empty() {
+                    return Ok(Vec::new());
                 }
-            }
-        }
+                let i_u32 = u32::try_from(i).unwrap_or(u32::MAX);
+                seen_partners.clear();
+                let mut local_pairs = Vec::new();
+
+                if let Some(exact_group) = by_blake3.get(doc_i.digest.blake3.as_str()) {
+                    let mut exact_added = 0usize;
+                    for &j_u32 in exact_group {
+                        if j_u32 > i_u32 && seen_partners.insert(j_u32) {
+                            local_pairs.push((i_u32, j_u32));
+                            exact_added += 1;
+                            if exact_added >= MAX_EXACT_MATCHES_PER_DOC {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !is_stub[i] && !doc_i.winnow.unique_hashes.is_empty() {
+                    index.query_top_k_candidates_with_scratch(
+                        &doc_i.winnow.unique_hashes,
+                        cfg.threshold,
+                        cfg.canonicalize_identifiers,
+                        TOP_K_NON_EXACT_CANDIDATES,
+                        Some(i + 1),
+                        scratch,
+                        top_k_buf,
+                    );
+                    for &j_u32 in top_k_buf.iter() {
+                        if j_u32 > i_u32 && seen_partners.insert(j_u32) {
+                            local_pairs.push((i_u32, j_u32));
+                        }
+                    }
+                }
+
+                Ok(local_pairs)
+            },
+        )
+        .collect();
+
+    let candidate_chunks = candidate_chunks?;
+    let total_candidates: usize = candidate_chunks.iter().map(Vec::len).sum();
+    let mut candidate_pairs: Vec<(u32, u32)> = Vec::with_capacity(total_candidates);
+    for mut chunk in candidate_chunks {
+        candidate_pairs.append(&mut chunk);
     }
 
-    let total_candidates = candidate_pairs.len();
     let completed = AtomicUsize::new(0);
     emit_progress(
         progress,
@@ -683,26 +837,31 @@ pub fn compare_corpus_all_pairs(
         "Evaluating peer corpus pairs",
     );
 
-    let evaluated: PlagiarismResult<Vec<Option<PairSimilarityMatch>>> = candidate_pairs
+    let mut matches: Vec<PairSimilarityMatch> = candidate_pairs
         .par_iter()
-        .map(|&(i, j)| {
-            check_cancelled(cancel)?;
-            let m = compare_prepared_with_threshold(
-                &docs[i],
-                &docs[j],
-                &cfg,
-                ScoringMode::Pairwise,
-                Some(cfg.threshold),
-            );
-            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-            if done == total_candidates || done.is_multiple_of(32) {
-                emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &docs[i].id);
-            }
-            Ok(m)
-        })
-        .collect();
-
-    let mut matches: Vec<PairSimilarityMatch> = evaluated?.into_iter().flatten().collect();
+        .try_fold(
+            Vec::new,
+            |mut acc, &(i_u32, j_u32)| -> PlagiarismResult<Vec<PairSimilarityMatch>> {
+                check_cancelled(cancel)?;
+                let i = i_u32 as usize;
+                let j = j_u32 as usize;
+                if let Some(m) = compare_prepared_with_threshold(
+                    &docs[i],
+                    &docs[j],
+                    &cfg,
+                    ScoringMode::Pairwise,
+                    Some(cfg.threshold),
+                ) {
+                    acc.push(m);
+                }
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if done == total_candidates || done.is_multiple_of(64) {
+                    emit_progress(progress, ScanPhase::Comparing, done, total_candidates, &docs[i].id);
+                }
+                Ok(acc)
+            },
+        )
+        .try_reduce(Vec::new, merge_match_vecs)?;
     sort_matches(&mut matches);
 
     let file_count = docs.len();
@@ -710,6 +869,7 @@ pub fn compare_corpus_all_pairs(
         docs.iter().map(|d| to_evidence(d, "corpus")).collect();
     drop(by_blake3);
     drop(index);
+    drop(candidate_pairs);
     docs.into_par_iter().for_each(drop);
 
     let root_labels: Vec<String> = roots.iter().map(CodeSource::label).collect();
@@ -750,6 +910,62 @@ pub fn compare_corpus_all_pairs(
     })
 }
 
+fn merge_match_vecs(
+    mut a: Vec<PairSimilarityMatch>,
+    mut b: Vec<PairSimilarityMatch>,
+) -> PlagiarismResult<Vec<PairSimilarityMatch>> {
+    if a.len() < b.len() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    a.append(&mut b);
+    Ok(a)
+}
+
+/// Returns `true` when `doc` is a trivial single-statement or repetitive boilerplate stub
+/// (e.g., Vite data-URI SVG export `const e="data:image/svg+xml,...";export{e as default};`
+/// or generated empty/constant `R.java` files) with fewer than `cfg.min_matched_tokens` distinct
+/// non-punctuation canonical tokens. Such stubs remain in `evidence_manifest` and participate in
+/// exact BLAKE3 matching, but are omitted from non-exact Cartesian expansion.
+fn is_trivial_boilerplate_stub(doc: &PreparedDocument, cfg: &SimilarityConfig) -> bool {
+    if doc.tokens.is_empty() {
+        return true;
+    }
+    let min_req = cfg.min_matched_tokens.max(1);
+    let mut non_punct: usize = 0;
+
+    if doc.language == SourceLanguage::PlainText {
+        for tok in &doc.tokens {
+            if !matches!(
+                tok.kind,
+                TokenKind::Punctuation | TokenKind::Whitespace | TokenKind::Comment
+            ) {
+                non_punct += 1;
+                if non_punct >= min_req {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    let mut unique_canon: HashSet<&str> = HashSet::with_capacity(min_req.min(32));
+    for tok in &doc.tokens {
+        if !matches!(
+            tok.kind,
+            TokenKind::Punctuation | TokenKind::Whitespace | TokenKind::Comment
+        ) {
+            non_punct += 1;
+            unique_canon.insert(tok.canonical.as_ref());
+            if non_punct >= min_req && unique_canon.len() >= min_req {
+                return false;
+            }
+        }
+    }
+
+    non_punct < min_req
+        || (unique_canon.len() < min_req && doc.winnow.unique_hashes.len() < min_req)
+}
+
 // =============================================================================
 // Parallel Fingerprinting & Corpus Ingestion
 // =============================================================================
@@ -767,15 +983,30 @@ fn prepare_documents_parallel(
         .into_par_iter()
         .map_init(Parser::new, |parser, raw| {
             check_cancelled(cancel)?;
-            let doc = PreparedDocument::from_text_with_digest(
+            let (content, digest) = match raw.payload {
+                RawPayload::Decoded { content, digest } => (content, digest),
+                RawPayload::RawBytes {
+                    bytes,
+                    precomputed_blake3,
+                } => {
+                    let digest = match precomputed_blake3 {
+                        Some(b3) => compute_digest_bytes_with_blake3(&bytes, b3),
+                        None => compute_digest_bytes(&bytes),
+                    };
+                    let content = decode_text_owned(bytes);
+                    (content, digest)
+                }
+            };
+            let mut doc = PreparedDocument::from_text_with_digest(
                 raw.id,
                 raw.origin,
-                raw.content,
-                raw.digest,
+                content,
+                digest,
                 raw.language,
                 config,
                 parser,
             );
+            doc.compact_for_batch();
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             if done == total || done.is_multiple_of(32) {
                 emit_progress(progress, ScanPhase::Fingerprinting, done, total, &doc.id);
@@ -819,8 +1050,10 @@ fn collect_sources(
                     id: format!("{root_prefix}{name}"),
                     origin: format!("memory://{name}"),
                     language,
-                    content: content.clone(),
-                    digest,
+                    payload: RawPayload::Decoded {
+                        content: content.clone(),
+                        digest,
+                    },
                 });
             }
             CodeSource::ZipFile(path) => {
@@ -879,9 +1112,7 @@ fn collect_sources(
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| path.to_string_lossy().into_owned())
                         );
-                        if let Some(raw) =
-                            load_single_disk_file(path, id, config, true, skipped)?
-                        {
+                        if let Some(raw) = load_single_disk_file(path, id, config, true, skipped)? {
                             collected.push(raw);
                         }
                     } else if archive_ingest::is_supported_archive_path(path) {
@@ -914,9 +1145,7 @@ fn collect_sources(
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| path.to_string_lossy().into_owned())
                         );
-                        if let Some(raw) =
-                            load_single_disk_file(path, id, config, true, skipped)?
-                        {
+                        if let Some(raw) = load_single_disk_file(path, id, config, true, skipped)? {
                             collected.push(raw);
                         }
                     }
@@ -934,9 +1163,37 @@ fn collect_sources(
         }
     }
 
-    // Sort deterministically by ID so report outputs & hashes are reproducible across filesystems.
+    // Sort deterministically by ID so report outputs & hashes are reproducible across filesystems and thread schedules.
     collected.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.origin.cmp(&b.origin)));
     Ok(collected)
+}
+
+#[derive(Default)]
+struct ParallelWalkAccumulator {
+    files: Vec<RawCollectedFile>,
+    skipped: Vec<String>,
+    error: Option<PlagiarismError>,
+}
+
+struct WalkWorkerGuard<'a> {
+    shared: &'a Mutex<ParallelWalkAccumulator>,
+    local_files: Vec<RawCollectedFile>,
+    local_skipped: Vec<String>,
+    local_error: Option<PlagiarismError>,
+}
+
+impl Drop for WalkWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.files.append(&mut self.local_files);
+            guard.skipped.append(&mut self.local_skipped);
+            if guard.error.is_none()
+                && let Some(err) = self.local_error.take()
+            {
+                guard.error = Some(err);
+            }
+        }
+    }
 }
 
 fn collect_directory(
@@ -958,94 +1215,148 @@ fn collect_directory(
         .ignore(config.respect_gitignore)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_none_or(|name| name != ".git")
-        });
+        .threads(rayon::current_num_threads().clamp(2, 8))
+        .filter_entry(|entry| entry.file_name().to_str().is_none_or(|name| name != ".git"));
 
-    for entry_res in builder.build() {
-        check_cancelled(cancel)?;
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                skipped.push(format!("walk error: {err}"));
-                continue;
-            }
+    let shared = Mutex::new(ParallelWalkAccumulator::default());
+    let stop_flag = AtomicBool::new(false);
+    let stop_ref = &stop_flag;
+
+    builder.build_parallel().run(|| {
+        let mut guard = WalkWorkerGuard {
+            shared: &shared,
+            local_files: Vec::new(),
+            local_skipped: Vec::new(),
+            local_error: None,
         };
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
 
-        if is_office_doc_path(path) {
+        Box::new(move |entry_res| {
+            if stop_ref.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            if check_cancelled(cancel).is_err() {
+                guard.local_error = Some(PlagiarismError::Cancelled);
+                stop_ref.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    guard.local_skipped.push(format!("walk error: {err}"));
+                    return WalkState::Continue;
+                }
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            if is_office_doc_path(path) {
+                if !matches_extension_filter(path, config) {
+                    return WalkState::Continue;
+                }
+                let id = format!("{root_prefix}{rel}");
+                match load_single_disk_file(path, id, config, false, &mut guard.local_skipped) {
+                    Ok(Some(raw)) => guard.local_files.push(raw),
+                    Ok(None) => {}
+                    Err(err) => {
+                        guard.local_error = Some(err);
+                        stop_ref.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                }
+                return WalkState::Continue;
+            }
+
+            if archive_ingest::is_supported_archive_path(path) {
+                let archive_prefix = format!("{root_prefix}{rel}!");
+                match archive_ingest::collect_archive_file(
+                    path,
+                    &archive_prefix,
+                    config,
+                    false,
+                    &mut guard.local_files,
+                    &mut guard.local_skipped,
+                    cancel,
+                ) {
+                    Ok(()) => {}
+                    Err(PlagiarismError::Cancelled) => {
+                        guard.local_error = Some(PlagiarismError::Cancelled);
+                        stop_ref.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                    Err(err) => guard
+                        .local_skipped
+                        .push(format!("{} (archive error: {err})", path.display())),
+                }
+                return WalkState::Continue;
+            }
+
+            // Extracted Docker/OCI directories (`oci-layout` / `manifest.json` / `blobs/sha256/*`):
+            // extensionless blobs may be TAR or GZIP/ZSTD-TAR layers!
+            if path.extension().is_none()
+                && (is_oci_root || archive_ingest::is_oci_blob_path(&rel))
+                && let Some(detected_kind) = archive_ingest::detect_archive_kind_from_file(path)
+            {
+                let archive_prefix = format!("{root_prefix}{rel}!");
+                match archive_ingest::collect_archive_file_with_kind(
+                    path,
+                    detected_kind,
+                    &archive_prefix,
+                    config,
+                    false,
+                    &mut guard.local_files,
+                    &mut guard.local_skipped,
+                    cancel,
+                ) {
+                    Ok(()) => {}
+                    Err(PlagiarismError::Cancelled) => {
+                        guard.local_error = Some(PlagiarismError::Cancelled);
+                        stop_ref.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                    Err(err) => guard
+                        .local_skipped
+                        .push(format!("{} (OCI layer error: {err})", path.display())),
+                }
+                return WalkState::Continue;
+            }
+
             if !matches_extension_filter(path, config) {
-                continue;
+                return WalkState::Continue;
             }
+
             let id = format!("{root_prefix}{rel}");
-            if let Some(raw) = load_single_disk_file(path, id, config, false, skipped)? {
-                out.push(raw);
+            match load_single_disk_file(path, id, config, false, &mut guard.local_skipped) {
+                Ok(Some(raw)) => guard.local_files.push(raw),
+                Ok(None) => {}
+                Err(err) => {
+                    guard.local_error = Some(err);
+                    stop_ref.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
             }
-            continue;
-        }
+            WalkState::Continue
+        })
+    });
 
-        if archive_ingest::is_supported_archive_path(path) {
-            let archive_prefix = format!("{root_prefix}{rel}!");
-            match archive_ingest::collect_archive_file(
-                path,
-                &archive_prefix,
-                config,
-                false,
-                out,
-                skipped,
-                cancel,
-            ) {
-                Ok(()) => {}
-                Err(PlagiarismError::Cancelled) => return Err(PlagiarismError::Cancelled),
-                Err(err) => skipped.push(format!("{} (archive error: {err})", path.display())),
-            }
-            continue;
-        }
-
-        // Extracted Docker/OCI directories (`oci-layout` / `manifest.json` / `blobs/sha256/*`):
-        // extensionless blobs may be TAR or GZIP/ZSTD-TAR layers!
-        if path.extension().is_none()
-            && (is_oci_root || archive_ingest::is_oci_blob_path(&rel))
-            && let Some(detected_kind) = archive_ingest::detect_archive_kind_from_file(path)
-        {
-            let archive_prefix = format!("{root_prefix}{rel}!");
-            match archive_ingest::collect_archive_file_with_kind(
-                path,
-                detected_kind,
-                &archive_prefix,
-                config,
-                false,
-                out,
-                skipped,
-                cancel,
-            ) {
-                Ok(()) => {}
-                Err(PlagiarismError::Cancelled) => return Err(PlagiarismError::Cancelled),
-                Err(err) => skipped.push(format!("{} (OCI layer error: {err})", path.display())),
-            }
-            continue;
-        }
-
-        if !matches_extension_filter(path, config) {
-            continue;
-        }
-
-        let id = format!("{root_prefix}{rel}");
-        if let Some(raw) = load_single_disk_file(path, id, config, false, skipped)? {
-            out.push(raw);
-        }
+    let mut acc = shared
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(err) = acc.error.take() {
+        return Err(err);
     }
+    check_cancelled(cancel)?;
+    out.append(&mut acc.files);
+    acc.skipped.sort();
+    skipped.append(&mut acc.skipped);
     Ok(())
 }
 
@@ -1081,7 +1392,10 @@ fn load_single_disk_file(
         let extracted = match lc_docs::extract_document_file(path) {
             Ok(doc) => doc,
             Err(err) => {
-                skipped.push(format!("{} (office/PDF extract error: {err})", path.display()));
+                skipped.push(format!(
+                    "{} (office/PDF extract error: {err})",
+                    path.display()
+                ));
                 return Ok(None);
             }
         };
@@ -1100,8 +1414,7 @@ fn load_single_disk_file(
             id,
             origin: path.to_string_lossy().into_owned(),
             language: SourceLanguage::PlainText,
-            content,
-            digest,
+            payload: RawPayload::Decoded { content, digest },
         }));
     }
 
@@ -1117,16 +1430,16 @@ fn load_single_disk_file(
         return Ok(None);
     }
 
-    let digest = compute_digest_bytes(&bytes);
-    let content = decode_text_bytes(&bytes);
     let language = SourceLanguage::from_path(&id);
 
     Ok(Some(RawCollectedFile {
         id,
         origin: path.to_string_lossy().into_owned(),
         language,
-        content,
-        digest,
+        payload: RawPayload::RawBytes {
+            bytes,
+            precomputed_blake3: None,
+        },
     }))
 }
 
@@ -1181,13 +1494,17 @@ pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
         return false;
     }
     let inspect = &bytes[..bytes.len().min(8192)];
-    inspect.contains(&0u8)
+    memchr::memchr(0u8, inspect).is_some()
 }
 
-pub(crate) fn decode_text_bytes(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => decode_bytes(bytes, None).text,
+/// Zero-copy UTF-8 conversion when valid UTF-8, with universal encoding fallback otherwise.
+pub(crate) fn decode_text_owned(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            let raw = err.into_bytes();
+            decode_bytes(&raw, None).text
+        }
     }
 }
 
@@ -1235,7 +1552,11 @@ fn to_evidence(doc: &PreparedDocument, side: &str) -> AnalyzedFileEvidence {
         language: doc.language,
         digest: doc.digest.clone(),
         token_count: doc.tokens.len(),
-        fingerprint_count: doc.winnow.fingerprints.len(),
+        fingerprint_count: doc
+            .winnow
+            .fingerprints
+            .len()
+            .max(doc.winnow.sorted_hash_positions.len()),
     }
 }
 
@@ -1266,7 +1587,11 @@ fn build_report_id(
     hasher.update(&right_count.to_le_bytes());
 
     let hex = hasher.finalize().to_hex();
-    let short = hex.as_str().get(..12).unwrap_or(hex.as_str()).to_ascii_uppercase();
+    let short = hex
+        .as_str()
+        .get(..12)
+        .unwrap_or(hex.as_str())
+        .to_ascii_uppercase();
     let date_part = generated_at.format("%Y%m%d");
     format!("LC-PLAG-{date_part}-{short}")
 }

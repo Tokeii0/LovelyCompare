@@ -1210,3 +1210,139 @@ fn worst_case_completely_disjoint_files_remain_fast_and_valid() {
         );
     }
 }
+
+#[test]
+fn huge_minified_js_line_inline_diff_and_detail_strip_stay_instant() {
+    // Simulate a 1.7 MB minified JavaScript bundle line differing in the middle.
+    let prefix = "function a(x){return x+1;}".repeat(32_000); // ~832 KB
+    let suffix = ";var z=b(c,d,e);".repeat(52_000); // ~832 KB
+    let left = format!("{prefix}const OLD_TOKEN=12345;{suffix}");
+    let right = format!("{prefix}const NEW_TOKEN=98765;{suffix}");
+    assert!(left.len() > 1_600_000);
+
+    let t0 = Instant::now();
+    let inline = diff_inline_words(&left, &right);
+    let elapsed = t0.elapsed();
+
+    assert!(
+        elapsed.as_millis() < 500,
+        "1.7 MB minified diff_inline_words took {:?} (expected < 500ms)",
+        elapsed
+    );
+    let left_rebuilt: String = inline.left_spans.iter().map(|s| s.text.as_str()).collect();
+    let right_rebuilt: String = inline.right_spans.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(left_rebuilt, left);
+    assert_eq!(right_rebuilt, right);
+    for span in &inline.left_spans {
+        assert_eq!(&left[span.byte_range.clone()], span.text);
+    }
+    for span in &inline.right_spans {
+        assert_eq!(&right[span.byte_range.clone()], span.text);
+    }
+    assert!(inline.similarity > 0.999);
+
+    // UTF-8 multi-byte boundary safety in prefix/suffix byte trim fallback.
+    let u_prefix = "前缀🚀".repeat(2_000);
+    let u_left = format!("{u_prefix}€旧值™");
+    let u_right = format!("{u_prefix}™新值€");
+    let u_inline = diff_inline_words(&u_left, &u_right);
+    assert_eq!(
+        u_inline.left_spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+        u_left
+    );
+    assert_eq!(
+        u_inline.right_spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+        u_right
+    );
+    let u_strip = build_line_detail_strip(&u_left, &u_right);
+    assert_eq!(u_strip.left_cells.len(), u_strip.right_cells.len());
+    assert_eq!(
+        u_strip.left_cells.iter().filter_map(|c| c.ch).collect::<String>(),
+        u_left
+    );
+    assert_eq!(
+        u_strip.right_cells.iter().filter_map(|c| c.ch).collect::<String>(),
+        u_right
+    );
+}
+
+#[test]
+fn iterative_histogram_and_patience_handle_non_unique_repeating_sequences_without_stack_overflow() {
+    // Every token repeats many times (zero unique anchors) to stress Phase 2 and iterative stacks.
+    let n = 12_000usize;
+    let mut a = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push((i % 7) as u32);
+        b.push(((i * 3 + 1) % 7) as u32);
+    }
+
+    for algo in [
+        DiffAlgorithmKind::Histogram,
+        DiffAlgorithmKind::Patience,
+        DiffAlgorithmKind::Myers,
+    ] {
+        let t0 = Instant::now();
+        let ops = diff_slices(algo, &a, &b);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "{algo:?} on repeating 12k sequence took too long: {elapsed:?}"
+        );
+
+        let mut cur_a = 0usize;
+        let mut cur_b = 0usize;
+        for op in ops {
+            match op {
+                lc_diff::DiffOp::Equal { left, right } => {
+                    assert_eq!(left.start, cur_a);
+                    assert_eq!(right.start, cur_b);
+                    assert_eq!(&a[left.clone()], &b[right.clone()]);
+                    cur_a = left.end;
+                    cur_b = right.end;
+                }
+                lc_diff::DiffOp::Delete { left, right_pos } => {
+                    assert_eq!(left.start, cur_a);
+                    assert_eq!(right_pos, cur_b);
+                    cur_a = left.end;
+                }
+                lc_diff::DiffOp::Insert { left_pos, right } => {
+                    assert_eq!(left_pos, cur_a);
+                    assert_eq!(right.start, cur_b);
+                    cur_b = right.end;
+                }
+                lc_diff::DiffOp::Replace { left, right } => {
+                    assert_eq!(left.start, cur_a);
+                    assert_eq!(right.start, cur_b);
+                    cur_a = left.end;
+                    cur_b = right.end;
+                }
+            }
+        }
+        assert_eq!(cur_a, a.len());
+        assert_eq!(cur_b, b.len());
+    }
+}
+
+#[test]
+fn ast_diff_size_guard_compact_hashes_and_deep_nesting_resilience() {
+    // 1. Oversized input (> 4 MiB) returns clean typed error instead of stalling Tree-sitter.
+    let huge = "fn a() {}\n".repeat(450_000); // ~4.5 MB
+    let err = ast_diff(&huge, "fn a() {}", AstLanguage::Rust).expect_err("oversized AST must error");
+    assert!(matches!(err, DiffError::AstParseFailed { .. }));
+
+    // 2. Canonical fields are compact 32-hex-char 128-bit digests (not multi-KB S-expressions).
+    let src = "pub mod m {\n  pub fn compute(x: i32) -> i32 { x + 1 }\n}\n";
+    let (syms, errors, whole) = lc_diff::parse_symbols(src, AstLanguage::Rust).unwrap();
+    assert_eq!(errors, 0);
+    assert_eq!(whole.len(), 32);
+    assert_eq!(syms[0].canonical_ast.len(), 32);
+    assert_eq!(syms[0].canonical_with_comments.len(), 32);
+
+    // 3. Large multi-MB Shift-JIS buffer detects cleanly via 64 KiB sampling without OOM/slowdown.
+    let sjis_unit = encode_text("日本語のテスト文字列です。\n", TextEncoding::ShiftJis).unwrap();
+    let large_sjis = sjis_unit.repeat(10_000); // > 200 KB
+    let t0 = Instant::now();
+    assert_eq!(detect_encoding(&large_sjis), TextEncoding::ShiftJis);
+    assert!(t0.elapsed().as_millis() < 250);
+}

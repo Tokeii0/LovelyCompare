@@ -1,14 +1,17 @@
 //! Tree-sitter AST structural similarity engine reusing `lc_diff::ast_diff` grammars,
 //! with a canonical structural token skeleton fallback for languages without a Tree-sitter grammar.
 
-use std::collections::HashSet;
-
 use lc_diff::ast_diff::AstLanguage;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
-use crate::tokenizer::{CANON_IDENT, CANON_NUMBER, CANON_STRING, SourceLanguage, SourceToken, TokenKind};
-use crate::winnow::{WinnowSimilarity, compare_sorted_hash_sets, compute_kgram_hashes_from_strs};
+use crate::tokenizer::{
+    CANON_IDENT, CANON_NUMBER, CANON_STRING, SourceLanguage, SourceToken, TokenKind,
+};
+use crate::winnow::{
+    WinnowSimilarity, compare_sorted_hash_sets, hash_prefixed_str_64, hash_str_64,
+    hash_two_parts_64, rolling_kgram_hashes,
+};
 
 /// Skip full Tree-sitter AST traversal on giant single-line minified bundles (> 256 KiB),
 /// falling back cleanly to the rename-resistant canonical structural token skeleton.
@@ -103,9 +106,6 @@ pub fn build_ast_profile_with_parser(
     kgram_size: usize,
 ) -> AstProfile {
     let fallback_k = (kgram_size + 1).max(6);
-    let fallback_events = build_token_skeleton_events(tokens);
-    let fallback_ngram_hashes = sorted_unique_ngrams(&fallback_events, fallback_k);
-    let mut subtrees = Vec::new();
 
     if source.len() <= MAX_TREE_SITTER_BYTES
         && let Some(ast_lang) = language.to_ast_language()
@@ -113,10 +113,15 @@ pub fn build_ast_profile_with_parser(
         && let Some(tree) = parser.parse(source, None)
     {
         let root = tree.root_node();
-        let parse_errors = count_parse_errors(root);
+        let parse_errors = if root.has_error() {
+            count_parse_errors(root)
+        } else {
+            0
+        };
         let ts_k = (kgram_size + 2).max(7);
-        let mut events = Vec::with_capacity(tokens.len().saturating_mul(2));
-        collect_ts_events(
+        let mut events: Vec<u64> = Vec::with_capacity(tokens.len().saturating_mul(2));
+        let mut subtrees = Vec::new();
+        collect_ts_event_hashes(
             root,
             source,
             ignore_comments,
@@ -126,7 +131,9 @@ pub fn build_ast_profile_with_parser(
         );
 
         if !events.is_empty() {
-            let ts_ngram_hashes = sorted_unique_ngrams(&events, ts_k);
+            let ts_ngram_hashes = sorted_unique_ngrams_from_hashes(&events, ts_k);
+            let fallback_events = build_token_skeleton_event_hashes(source, tokens);
+            let fallback_ngram_hashes = sorted_unique_ngrams_from_hashes(&fallback_events, fallback_k);
             return AstProfile {
                 used_tree_sitter: true,
                 ast_language: Some(ast_lang),
@@ -139,8 +146,10 @@ pub fn build_ast_profile_with_parser(
         }
     }
 
-    // Fallback: extract brace-delimited / smali method blocks as structural subtrees.
-    let fallback_subtrees = extract_fallback_subtrees(tokens, fallback_k);
+    // Fallback: compute structural skeleton event hashes and brace/smali subtrees in one zero-clone pass.
+    let (fallback_events, fallback_subtrees) =
+        build_fallback_events_and_subtrees(source, tokens, fallback_k);
+    let fallback_ngram_hashes = sorted_unique_ngrams_from_hashes(&fallback_events, fallback_k);
 
     AstProfile {
         used_tree_sitter: false,
@@ -204,9 +213,8 @@ pub fn find_similar_ast_subtrees(
     }
 
     let mut matches = Vec::new();
-    let max_subtrees = 256;
-    let l_slice = &left.subtrees[..left.subtrees.len().min(max_subtrees)];
-    let r_slice = &right.subtrees[..right.subtrees.len().min(max_subtrees)];
+    let l_slice = &left.subtrees[..left.subtrees.len().min(MAX_SUBTREES_PER_DOC)];
+    let r_slice = &right.subtrees[..right.subtrees.len().min(MAX_SUBTREES_PER_DOC)];
 
     for ls in l_slice {
         if ls.sorted_ngram_hashes.len() < 4 {
@@ -263,23 +271,28 @@ fn ast_languages_compatible(a: AstLanguage, b: AstLanguage) -> bool {
     )
 }
 
-fn sorted_unique_ngrams(events: &[String], k: usize) -> Vec<u64> {
-    if events.is_empty() {
+/// Compute sorted, deduplicated rolling k-gram hashes directly from pre-hashed `u64` events
+/// with zero intermediate `String` or `HashSet` allocations.
+fn sorted_unique_ngrams_from_hashes(event_hashes: &[u64], k: usize) -> Vec<u64> {
+    if event_hashes.is_empty() {
         return Vec::new();
     }
-    let hashes = compute_kgram_hashes_from_strs(events, k);
-    let set: HashSet<u64> = hashes.into_iter().collect();
-    let mut sorted: Vec<u64> = set.into_iter().collect();
-    sorted.sort_unstable();
-    sorted
+    let eff_k = k.max(1).min(event_hashes.len());
+    let mut hashes = rolling_kgram_hashes(event_hashes, eff_k);
+    hashes.sort_unstable();
+    hashes.dedup();
+    if hashes.capacity() > hashes.len().saturating_add(32) {
+        hashes.shrink_to_fit();
+    }
+    hashes
 }
 
-fn collect_ts_events(
+fn collect_ts_event_hashes(
     node: Node<'_>,
     source: &str,
     ignore_comments: bool,
     ngram_k: usize,
-    out: &mut Vec<String>,
+    out: &mut Vec<u64>,
     subtrees: &mut Vec<AstSubtreeSignature>,
 ) {
     let kind = node.kind();
@@ -292,21 +305,21 @@ fn collect_ts_events(
 
     if node.is_named() {
         if node.named_child_count() == 0 {
-            out.push(encode_ts_leaf(node, source));
+            out.push(hash_ts_leaf(node, source));
         } else {
-            out.push(format!(">{kind}"));
+            out.push(hash_prefixed_str_64(b">", kind));
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.is_named() {
-                    collect_ts_events(child, source, ignore_comments, ngram_k, out, subtrees);
-                } else if let Some(op_event) = encode_ts_unnamed_token(child, source) {
-                    out.push(op_event);
+                    collect_ts_event_hashes(child, source, ignore_comments, ngram_k, out, subtrees);
+                } else if let Some(op_hash) = hash_ts_unnamed_token(child, source) {
+                    out.push(op_hash);
                 }
             }
-            out.push(format!("<{kind}"));
+            out.push(hash_prefixed_str_64(b"<", kind));
         }
-    } else if let Some(op_event) = encode_ts_unnamed_token(node, source) {
-        out.push(op_event);
+    } else if let Some(op_hash) = hash_ts_unnamed_token(node, source) {
+        out.push(op_hash);
     }
 
     if is_subtree_root && subtrees.len() < MAX_SUBTREES_PER_DOC {
@@ -316,7 +329,7 @@ fn collect_ts_events(
             && slice.len() <= MAX_SUBTREE_EVENTS
             && end_line >= start_line.saturating_add(1)
         {
-            let sorted_ngram_hashes = sorted_unique_ngrams(slice, ngram_k);
+            let sorted_ngram_hashes = sorted_unique_ngrams_from_hashes(slice, ngram_k);
             if !sorted_ngram_hashes.is_empty() {
                 subtrees.push(AstSubtreeSignature {
                     kind: kind.to_string(),
@@ -330,21 +343,23 @@ fn collect_ts_events(
     }
 }
 
-fn encode_ts_leaf(node: Node<'_>, source: &str) -> String {
+#[inline]
+fn hash_ts_leaf(node: Node<'_>, source: &str) -> u64 {
     let kind = node.kind();
     if is_ts_canonical_ident_or_literal(kind) {
-        kind.to_string()
+        hash_str_64(kind)
     } else {
         let txt = node_text(node, source).trim();
         if txt.is_empty() || txt.len() > 24 {
-            kind.to_string()
+            hash_str_64(kind)
         } else {
-            format!("{kind}:{txt}")
+            hash_two_parts_64(kind, b':', txt)
         }
     }
 }
 
-fn encode_ts_unnamed_token(node: Node<'_>, source: &str) -> Option<String> {
+#[inline]
+fn hash_ts_unnamed_token(node: Node<'_>, source: &str) -> Option<u64> {
     let txt = node_text(node, source).trim();
     if txt.is_empty() {
         return None;
@@ -357,7 +372,7 @@ fn encode_ts_unnamed_token(node: Node<'_>, source: &str) -> Option<String> {
         return None;
     }
     if txt.len() <= 16 {
-        Some(format!("op:{txt}"))
+        Some(hash_prefixed_str_64(b"op:", txt))
     } else {
         None
     }
@@ -437,72 +452,102 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
 }
 
 fn count_parse_errors(node: Node<'_>) -> usize {
+    if !node.has_error() {
+        return 0;
+    }
     let mut count = usize::from(node.is_error() || node.is_missing());
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        count += count_parse_errors(child);
+        if child.has_error() {
+            count += count_parse_errors(child);
+        }
     }
     count
 }
 
-/// Build a canonical structural token skeleton from tokenized source code.
-/// Always abstracts identifiers/strings/numbers so structural similarity remains rename-resistant.
-fn build_token_skeleton_events(tokens: &[SourceToken]) -> Vec<String> {
+#[inline]
+fn token_skeleton_event_hash(source: &str, tok: &SourceToken) -> Option<u64> {
+    match tok.kind {
+        TokenKind::Comment | TokenKind::Whitespace => None,
+        TokenKind::Keyword => Some(hash_prefixed_str_64(b"kw:", tok.canonical.as_ref())),
+        TokenKind::Operator => Some(hash_prefixed_str_64(b"op:", tok.canonical.as_ref())),
+        TokenKind::Identifier => Some(hash_str_64(CANON_IDENT)),
+        TokenKind::StringLiteral => Some(hash_str_64(CANON_STRING)),
+        TokenKind::NumberLiteral => Some(hash_str_64(CANON_NUMBER)),
+        TokenKind::Punctuation => {
+            let raw = tok.raw(source);
+            if matches!(raw, "{" | "}" | "(" | ")" | "[" | "]" | ";" | ":") {
+                Some(hash_prefixed_str_64(b"p:", raw))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Build canonical structural token skeleton hashes directly into `Vec<u64>` with zero heap
+/// `String` allocations. Always abstracts identifiers/strings/numbers for rename resistance.
+fn build_token_skeleton_event_hashes(source: &str, tokens: &[SourceToken]) -> Vec<u64> {
     let mut events = Vec::with_capacity(tokens.len());
     for tok in tokens {
-        match tok.kind {
-            TokenKind::Comment | TokenKind::Whitespace => continue,
-            TokenKind::Keyword => events.push(format!("kw:{}", tok.canonical)),
-            TokenKind::Operator => events.push(format!("op:{}", tok.canonical)),
-            TokenKind::Identifier => events.push(CANON_IDENT.to_string()),
-            TokenKind::StringLiteral => events.push(CANON_STRING.to_string()),
-            TokenKind::NumberLiteral => events.push(CANON_NUMBER.to_string()),
-            TokenKind::Punctuation => {
-                if matches!(tok.raw.as_str(), "{" | "}" | "(" | ")" | "[" | "]" | ";" | ":") {
-                    events.push(format!("p:{}", tok.raw));
-                }
-            }
+        if let Some(h) = token_skeleton_event_hash(source, tok) {
+            events.push(h);
         }
     }
     events
 }
 
-/// Extract brace-delimited structural blocks (`{ ... }`) for fallback languages (Java, Kotlin, C++, C#, PHP, Swift)
-/// and `.method ... .end method` blocks for Smali.
-fn extract_fallback_subtrees(tokens: &[SourceToken], ngram_k: usize) -> Vec<AstSubtreeSignature> {
-    let code_tokens: Vec<&SourceToken> = tokens
-        .iter()
-        .filter(|t| !matches!(t.kind, TokenKind::Comment | TokenKind::Whitespace))
-        .collect();
-    if code_tokens.len() < 12 {
-        return Vec::new();
+/// Compute canonical structural skeleton event hashes AND extract brace-delimited (`{ ... }`) or
+/// Smali (`.method ... .end method`) structural subtrees in one zero-clone pass.
+fn build_fallback_events_and_subtrees(
+    source: &str,
+    tokens: &[SourceToken],
+    ngram_k: usize,
+) -> (Vec<u64>, Vec<AstSubtreeSignature>) {
+    let mut events = Vec::with_capacity(tokens.len());
+    // Store `(token_index, event_start_pos, event_end_pos)` for non-comment/whitespace code tokens.
+    let mut code_tok_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(tokens.len());
+
+    for (tok_idx, tok) in tokens.iter().enumerate() {
+        if matches!(tok.kind, TokenKind::Comment | TokenKind::Whitespace) {
+            continue;
+        }
+        let ev_start = events.len();
+        if let Some(h) = token_skeleton_event_hash(source, tok) {
+            events.push(h);
+        }
+        let ev_end = events.len();
+        code_tok_meta.push((tok_idx, ev_start, ev_end));
+    }
+
+    if code_tok_meta.len() < 12 {
+        return (events, Vec::new());
     }
 
     let mut subtrees = Vec::new();
     let mut stack: Vec<(usize, usize)> = Vec::new(); // (open_code_idx, header_start_idx)
 
-    for (idx, tok) in code_tokens.iter().enumerate() {
+    for (code_idx, &(tok_idx, _, ev_end)) in code_tok_meta.iter().enumerate() {
         if subtrees.len() >= MAX_SUBTREES_PER_DOC {
             break;
         }
-        if tok.raw == "{" {
-            let header_start = idx.saturating_sub(8);
-            stack.push((idx, header_start));
-        } else if tok.raw == "}"
+        let tok = &tokens[tok_idx];
+        let raw = tok.raw(source);
+        if raw == "{" {
+            let header_start = code_idx.saturating_sub(8);
+            stack.push((code_idx, header_start));
+        } else if raw == "}"
             && let Some((_open_idx, header_start)) = stack.pop()
         {
             // Keep top-level & second-level method/class blocks (depth 0 or 1).
-            let span = idx.saturating_sub(header_start);
+            let span = code_idx.saturating_sub(header_start);
             if stack.len() <= 1 && (12..=MAX_SUBTREE_EVENTS).contains(&span) {
-                let start_line = code_tokens[header_start].line;
-                let end_line = tok.end_line.max(start_line);
+                let (hdr_tok_idx, ev_start, _) = code_tok_meta[header_start];
+                let start_line = tokens[hdr_tok_idx].line as usize;
+                let end_line = (tok.end_line as usize).max(start_line);
                 if end_line >= start_line.saturating_add(1) {
-                    let slice: Vec<SourceToken> = code_tokens[header_start..=idx]
-                        .iter()
-                        .map(|t| (*t).clone())
-                        .collect();
-                    let events = build_token_skeleton_events(&slice);
-                    let hashes = sorted_unique_ngrams(&events, ngram_k);
+                    let ev_slice = &events[ev_start..ev_end];
+                    let hashes = sorted_unique_ngrams_from_hashes(ev_slice, ngram_k);
                     if !hashes.is_empty() {
                         subtrees.push(AstSubtreeSignature {
                             kind: if stack.is_empty() {
@@ -512,7 +557,7 @@ fn extract_fallback_subtrees(tokens: &[SourceToken], ngram_k: usize) -> Vec<AstS
                             },
                             start_line,
                             end_line,
-                            node_count: events.len(),
+                            node_count: ev_slice.len(),
                             sorted_ngram_hashes: hashes,
                         });
                     }
@@ -524,29 +569,28 @@ fn extract_fallback_subtrees(tokens: &[SourceToken], ngram_k: usize) -> Vec<AstS
     // Also support Smali `.method ... .end method` blocks when no braces are present.
     if subtrees.is_empty() {
         let mut method_start: Option<usize> = None;
-        for (idx, tok) in code_tokens.iter().enumerate() {
-            if tok.raw == ".method" {
-                method_start = Some(idx);
-            } else if tok.raw == ".end"
-                && idx + 1 < code_tokens.len()
-                && code_tokens[idx + 1].raw == "method"
-                && let Some(start_idx) = method_start.take()
-                && idx + 1 - start_idx >= 8
+        for (code_idx, &(tok_idx, _, _)) in code_tok_meta.iter().enumerate() {
+            let raw = tokens[tok_idx].raw(source);
+            if raw == ".method" {
+                method_start = Some(code_idx);
+            } else if raw == ".end"
+                && code_idx + 1 < code_tok_meta.len()
+                && tokens[code_tok_meta[code_idx + 1].0].raw(source) == "method"
+                && let Some(start_code_idx) = method_start.take()
+                && code_idx + 1 - start_code_idx >= 8
             {
-                let start_line = code_tokens[start_idx].line;
-                let end_line = code_tokens[idx + 1].end_line.max(start_line);
-                let slice: Vec<SourceToken> = code_tokens[start_idx..=idx + 1]
-                    .iter()
-                    .map(|t| (*t).clone())
-                    .collect();
-                let events = build_token_skeleton_events(&slice);
-                let hashes = sorted_unique_ngrams(&events, ngram_k);
+                let (start_tok_idx, ev_start, _) = code_tok_meta[start_code_idx];
+                let (end_tok_idx, _, ev_end) = code_tok_meta[code_idx + 1];
+                let start_line = tokens[start_tok_idx].line as usize;
+                let end_line = (tokens[end_tok_idx].end_line as usize).max(start_line);
+                let ev_slice = &events[ev_start..ev_end];
+                let hashes = sorted_unique_ngrams_from_hashes(ev_slice, ngram_k);
                 if !hashes.is_empty() {
                     subtrees.push(AstSubtreeSignature {
                         kind: "smali_method".to_string(),
                         start_line,
                         end_line,
-                        node_count: events.len(),
+                        node_count: ev_slice.len(),
                         sorted_ngram_hashes: hashes,
                     });
                 }
@@ -554,5 +598,5 @@ fn extract_fallback_subtrees(tokens: &[SourceToken], ngram_k: usize) -> Vec<AstS
         }
     }
 
-    subtrees
+    (events, subtrees)
 }

@@ -4,6 +4,7 @@
 //! Supports `PROPFIND` (XML `multistatus` directory listing), `GET`, `PUT`, `MKCOL`, `DELETE`, and `MOVE`.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -11,6 +12,7 @@ use chrono::{DateTime, Utc};
 use lc_core::{VfsScheme, VfsUri};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use ureq::Agent;
+use ureq::tls::{TlsConfig, TlsProvider};
 
 use crate::error::{VfsError, VfsResult};
 use crate::provider::{
@@ -79,7 +81,7 @@ impl Default for WebDavConfig {
 #[derive(Clone)]
 pub struct WebDavFs {
     config: WebDavConfig,
-    agent: Agent,
+    agent: Arc<OnceLock<Agent>>,
 }
 
 impl Default for WebDavFs {
@@ -103,14 +105,27 @@ impl WebDavFs {
     }
 
     pub fn with_config(config: WebDavConfig) -> Self {
-        let timeout_secs = config.timeout_secs.max(1);
-        let agent: Agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .allow_non_standard_methods(true)
-            .timeout_global(Some(Duration::from_secs(timeout_secs)))
-            .build()
-            .into();
-        Self { config, agent }
+        Self {
+            config,
+            agent: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn agent(&self) -> &Agent {
+        self.agent.get_or_init(|| {
+            let timeout_secs = self.config.timeout_secs.max(1);
+            let tls_config = TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(crate::ftp::shared_ring_crypto_provider())
+                .build();
+            Agent::config_builder()
+                .tls_config(tls_config)
+                .http_status_as_error(false)
+                .allow_non_standard_methods(true)
+                .timeout_global(Some(Duration::from_secs(timeout_secs)))
+                .build()
+                .into()
+        })
     }
 
     pub fn with_auth(mut self, auth: WebDavAuth) -> Self {
@@ -196,7 +211,7 @@ impl WebDavFs {
             .map_err(|e| VfsError::WebDav(format!("failed to build {method} '{url}': {e}")))?;
 
         let mut resp = self
-            .agent
+            .agent()
             .run(req)
             .map_err(|e| VfsError::WebDav(format!("{method} '{url}' transport error: {e}")))?;
 
@@ -324,8 +339,7 @@ impl VfsProvider for WebDavFs {
             b.metadata
                 .is_dir()
                 .cmp(&a.metadata.is_dir())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| crate::archive::cmp_name_case_insensitive(&a.name, &b.name))
         });
 
         Ok(dir_entries)

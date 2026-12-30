@@ -4,15 +4,17 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use zip::ZipArchive;
 
 use crate::axml::{ParsedManifest, parse_android_manifest};
-use crate::dex::{DexSummary, aggregate_dex_files, parse_dex_file};
+use crate::dex::{DexSummary, aggregate_dex_files, parse_dex_file, parse_dex_file_owned};
 use crate::resources::{ResourcesArscSummary, parse_resources_arsc};
 use crate::signature::{ApkSignatureInfo, inspect_apk_signatures};
 use crate::{ApkError, ApkResult};
@@ -117,20 +119,196 @@ pub struct ApkAnalysis {
 
 /// Read an APK/AAB/XAPK archive, standalone `.dex` file, unpacked DEX `.zip` bundle, or
 /// unpacked APK/DEX directory from disk and perform full forensic analysis.
+///
+/// Uses memory-mapped I/O (`memmap2::Mmap`) when available, falling back cleanly to `std::fs::read`.
 pub fn analyze_apk_file(path: impl AsRef<Path>) -> ApkResult<ApkAnalysis> {
     let path_ref = path.as_ref();
     if path_ref.is_dir() {
         return analyze_apk_dir(path_ref);
     }
-    let bytes = std::fs::read(path_ref)?;
     let name = path_ref
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("package.apk")
         .to_string();
-    let mut analysis = analyze_apk_bytes(name, &bytes)?;
+
+    let file = File::open(path_ref)?;
+    let meta = file.metadata()?;
+    let mut analysis = if meta.len() == 0 {
+        analyze_apk_bytes(name, &[])?
+    } else if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+        // SAFETY: Read-only file mapping held for the duration of this synchronous parse.
+        analyze_apk_bytes(name, &mmap)?
+    } else {
+        let bytes = std::fs::read(path_ref)?;
+        analyze_apk_bytes(name, &bytes)?
+    };
     analysis.file_path = Some(path_ref.to_string_lossy().into_owned());
     Ok(analysis)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZipEntryRole {
+    /// Needs full payload buffered (Manifest, DEX, resources.arsc, v1 signature block).
+    Buffer,
+    /// Native `.so`: stream-hash in 64 KiB buffer capturing only the first 20 bytes for ELF header.
+    NativeLib,
+    /// Ordinary resource/asset/entry: stream-hash in 64 KiB buffer with O(1) RAM.
+    StreamOnly,
+}
+
+struct ZipEntryTask {
+    idx: usize,
+    path: String,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    crc32: u32,
+    compression_method: String,
+    role: ZipEntryRole,
+}
+
+enum ZipEntryOutcome {
+    Oversized {
+        path: String,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        crc32: u32,
+        compression_method: String,
+    },
+    Buffered {
+        path: String,
+        data: Vec<u8>,
+        blake3: String,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        crc32: u32,
+        compression_method: String,
+    },
+    Streamed {
+        path: String,
+        blake3: String,
+        elf_arch: Option<String>,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        crc32: u32,
+        compression_method: String,
+    },
+    Warning(String),
+}
+
+fn classify_entry_role(path: &str) -> ZipEntryRole {
+    if path == "AndroidManifest.xml"
+        || path.ends_with("/AndroidManifest.xml")
+        || is_dex_entry(path)
+        || path.to_ascii_lowercase().ends_with(".dex")
+        || path == "resources.arsc"
+        || path.ends_with("/resources.arsc")
+        || is_v1_sig_block_entry(path)
+    {
+        ZipEntryRole::Buffer
+    } else if parse_native_lib_path(path).is_some() {
+        ZipEntryRole::NativeLib
+    } else {
+        ZipEntryRole::StreamOnly
+    }
+}
+
+fn stream_hash_reader(
+    reader: &mut impl Read,
+    max_bytes: u64,
+    capture_elf_head: bool,
+) -> std::io::Result<(String, Option<String>)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut limited = reader.take(max_bytes);
+    let mut buf = [0u8; 64 * 1024];
+    let mut head = [0u8; 20];
+    let mut head_len = 0usize;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if capture_elf_head && head_len < 20 {
+            let take = (20 - head_len).min(n);
+            head[head_len..head_len + take].copy_from_slice(&buf[..take]);
+            head_len += take;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let elf_arch = if capture_elf_head {
+        detect_elf_arch(&head[..head_len])
+    } else {
+        None
+    };
+    Ok((hasher.finalize().to_hex().to_string(), elf_arch))
+}
+
+fn process_zip_entry(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    file_name: &str,
+    task: &ZipEntryTask,
+) -> ApkResult<ZipEntryOutcome> {
+    if task.uncompressed_size > MAX_ENTRY_DECOMPRESSED_BYTES {
+        return Ok(ZipEntryOutcome::Oversized {
+            path: task.path.clone(),
+            compressed_size: task.compressed_size,
+            uncompressed_size: task.uncompressed_size,
+            crc32: task.crc32,
+            compression_method: task.compression_method.clone(),
+        });
+    }
+
+    let mut entry = archive.by_index(task.idx).map_err(|e| {
+        ApkError::InvalidArchive(format!(
+            "{file_name}: failed to read ZIP entry #{}: {e}",
+            task.idx
+        ))
+    })?;
+
+    match task.role {
+        ZipEntryRole::Buffer => {
+            let mut data =
+                Vec::with_capacity((task.uncompressed_size as usize).min(4 * 1024 * 1024));
+            if let Err(e) = entry
+                .by_ref()
+                .take(MAX_ENTRY_DECOMPRESSED_BYTES)
+                .read_to_end(&mut data)
+            {
+                return Ok(ZipEntryOutcome::Warning(format!(
+                    "Failed to decompress entry '{}': {e}",
+                    task.path
+                )));
+            }
+            let entry_blake3 = blake3::hash(&data).to_hex().to_string();
+            Ok(ZipEntryOutcome::Buffered {
+                path: task.path.clone(),
+                data,
+                blake3: entry_blake3,
+                compressed_size: task.compressed_size,
+                uncompressed_size: task.uncompressed_size,
+                crc32: task.crc32,
+                compression_method: task.compression_method.clone(),
+            })
+        }
+        ZipEntryRole::NativeLib | ZipEntryRole::StreamOnly => {
+            let capture_elf = task.role == ZipEntryRole::NativeLib;
+            match stream_hash_reader(&mut entry, MAX_ENTRY_DECOMPRESSED_BYTES, capture_elf) {
+                Ok((entry_blake3, elf_arch)) => Ok(ZipEntryOutcome::Streamed {
+                    path: task.path.clone(),
+                    blake3: entry_blake3,
+                    elf_arch,
+                    compressed_size: task.compressed_size,
+                    uncompressed_size: task.uncompressed_size,
+                    crc32: task.crc32,
+                    compression_method: task.compression_method.clone(),
+                }),
+                Err(e) => Ok(ZipEntryOutcome::Warning(format!(
+                    "Failed to decompress entry '{}': {e}",
+                    task.path
+                ))),
+            }
+        }
+    }
 }
 
 /// Perform full forensic analysis on an in-memory APK/AAB/DEX-ZIP archive or standalone `.dex`
@@ -138,8 +316,23 @@ pub fn analyze_apk_file(path: impl AsRef<Path>) -> ApkResult<ApkAnalysis> {
 pub fn analyze_apk_bytes(name: impl Into<String>, bytes: &[u8]) -> ApkResult<ApkAnalysis> {
     let file_name = name.into();
     let file_size = bytes.len() as u64;
-    let sha256 = to_lower_hex(sha2::Sha256::digest(bytes).as_slice());
-    let blake3 = blake3::hash(bytes).to_hex().to_string();
+
+    const PARALLEL_HASH_THRESHOLD: usize = 128 * 1024;
+    let (sha256, blake3) = if bytes.len() >= PARALLEL_HASH_THRESHOLD {
+        rayon::join(
+            || to_lower_hex(sha2::Sha256::digest(bytes).as_slice()),
+            || {
+                let mut h = blake3::Hasher::new();
+                h.update_rayon(bytes);
+                h.finalize().to_hex().to_string()
+            },
+        )
+    } else {
+        (
+            to_lower_hex(sha2::Sha256::digest(bytes).as_slice()),
+            blake3::hash(bytes).to_hex().to_string(),
+        )
+    };
 
     if is_dex_magic(bytes) {
         return analyze_standalone_dex_bytes(file_name, bytes, sha256, blake3);
@@ -149,57 +342,112 @@ pub fn analyze_apk_bytes(name: impl Into<String>, bytes: &[u8]) -> ApkResult<Apk
         ApkError::InvalidArchive(format!("{file_name}: failed to open ZIP/APK archive: {e}"))
     })?;
 
-    let mut acc = ApkArtifactAccumulator::new();
-
+    // Pass 1: inspect central directory metadata (zero decompression) to plan entry roles.
+    let mut tasks = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| {
+        let entry = archive.by_index_raw(i).map_err(|e| {
             ApkError::InvalidArchive(format!("{file_name}: failed to read ZIP entry #{i}: {e}"))
         })?;
         if entry.is_dir() {
             continue;
         }
-
         let raw_name = decode_zip_entry_name(entry.name_raw());
         let path = normalize_apk_path(&raw_name);
         if path.is_empty() {
             continue;
         }
+        let role = classify_entry_role(&path);
+        tasks.push(ZipEntryTask {
+            idx: i,
+            path,
+            compressed_size: entry.compressed_size(),
+            uncompressed_size: entry.size(),
+            crc32: entry.crc32(),
+            compression_method: format!("{:?}", entry.compression()),
+            role,
+        });
+    }
 
-        let compressed_size = entry.compressed_size();
-        let uncompressed_size = entry.size();
-        let crc32 = entry.crc32();
-        let compression_method = format!("{:?}", entry.compression());
+    // Pass 2: decompress & stream-hash entries in parallel across CPU cores via per-thread ZipArchive.
+    let outcomes: Vec<ZipEntryOutcome> = if tasks.len() >= 16 {
+        tasks
+            .par_iter()
+            .map_init(
+                || ZipArchive::new(Cursor::new(bytes)),
+                |archive_res, task| match archive_res {
+                    Ok(local_archive) => process_zip_entry(local_archive, &file_name, task),
+                    Err(e) => Err(ApkError::InvalidArchive(format!(
+                        "{file_name}: failed to open worker ZIP archive: {e}"
+                    ))),
+                },
+            )
+            .collect::<ApkResult<Vec<_>>>()?
+    } else {
+        tasks
+            .iter()
+            .map(|task| process_zip_entry(&mut archive, &file_name, task))
+            .collect::<ApkResult<Vec<_>>>()?
+    };
 
-        if uncompressed_size > MAX_ENTRY_DECOMPRESSED_BYTES {
-            acc.record_oversized(
+    // Pass 3: deterministic reduction into ApkArtifactAccumulator.
+    let mut acc = ApkArtifactAccumulator::new();
+    for outcome in outcomes {
+        match outcome {
+            ZipEntryOutcome::Oversized {
                 path,
                 compressed_size,
                 uncompressed_size,
                 crc32,
                 compression_method,
-            );
-            continue;
+            } => {
+                acc.record_oversized(
+                    path,
+                    compressed_size,
+                    uncompressed_size,
+                    crc32,
+                    compression_method,
+                );
+            }
+            ZipEntryOutcome::Buffered {
+                path,
+                data,
+                blake3,
+                compressed_size,
+                uncompressed_size,
+                crc32,
+                compression_method,
+            } => {
+                acc.record_buffered_entry(
+                    path,
+                    data,
+                    blake3,
+                    compressed_size,
+                    uncompressed_size,
+                    crc32,
+                    compression_method,
+                );
+            }
+            ZipEntryOutcome::Streamed {
+                path,
+                blake3,
+                elf_arch,
+                compressed_size,
+                uncompressed_size,
+                crc32,
+                compression_method,
+            } => {
+                acc.record_streamed_entry(
+                    path,
+                    blake3,
+                    elf_arch,
+                    compressed_size,
+                    uncompressed_size,
+                    crc32,
+                    compression_method,
+                );
+            }
+            ZipEntryOutcome::Warning(msg) => acc.warnings.push(msg),
         }
-
-        let mut data = Vec::with_capacity((uncompressed_size as usize).min(4 * 1024 * 1024));
-        if let Err(e) = entry
-            .by_ref()
-            .take(MAX_ENTRY_DECOMPRESSED_BYTES)
-            .read_to_end(&mut data)
-        {
-            acc.warnings
-                .push(format!("Failed to decompress entry '{path}': {e}"));
-            continue;
-        }
-
-        acc.record_entry(
-            path,
-            data,
-            compressed_size,
-            uncompressed_size,
-            crc32,
-            compression_method,
-        );
     }
 
     Ok(acc.finalize(file_name, None, file_size, sha256, blake3, Some(bytes)))
@@ -311,62 +559,188 @@ fn analyze_apk_dir(dir: &Path) -> ApkResult<ApkAnalysis> {
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    enum DirFileOutcome {
+        Oversized {
+            rel_path: String,
+            file_len: u64,
+        },
+        Buffered {
+            rel_path: String,
+            file_len: u64,
+            crc32: u32,
+            blake3: String,
+            data: Vec<u8>,
+        },
+        Streamed {
+            rel_path: String,
+            file_len: u64,
+            crc32: u32,
+            blake3: String,
+            elf_arch: Option<String>,
+        },
+        Warning(String),
+    }
+
+    let process_dir_file = |(rel_path, full_path): &(String, PathBuf)| -> DirFileOutcome {
+        let meta = match std::fs::metadata(full_path) {
+            Ok(m) => m,
+            Err(e) => return DirFileOutcome::Warning(format!("Failed to stat '{rel_path}': {e}")),
+        };
+        let file_len = meta.len();
+        if file_len > MAX_ENTRY_DECOMPRESSED_BYTES {
+            return DirFileOutcome::Oversized {
+                rel_path: rel_path.clone(),
+                file_len,
+            };
+        }
+
+        let role = classify_entry_role(rel_path);
+        match role {
+            ZipEntryRole::Buffer => match std::fs::read(full_path) {
+                Ok(data) => {
+                    let crc32 = compute_crc32(&data);
+                    let entry_blake3 = blake3::hash(&data).to_hex().to_string();
+                    DirFileOutcome::Buffered {
+                        rel_path: rel_path.clone(),
+                        file_len,
+                        crc32,
+                        blake3: entry_blake3,
+                        data,
+                    }
+                }
+                Err(e) => DirFileOutcome::Warning(format!("Failed to read '{rel_path}': {e}")),
+            },
+            ZipEntryRole::NativeLib | ZipEntryRole::StreamOnly => {
+                let capture_elf = role == ZipEntryRole::NativeLib;
+                let mut file = match File::open(full_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return DirFileOutcome::Warning(format!("Failed to read '{rel_path}': {e}"));
+                    }
+                };
+                let mut hasher = blake3::Hasher::new();
+                let mut crc = flate2::Crc::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut head = [0u8; 20];
+                let mut head_len = 0usize;
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if capture_elf && head_len < 20 {
+                                let take = (20 - head_len).min(n);
+                                head[head_len..head_len + take].copy_from_slice(&buf[..take]);
+                                head_len += take;
+                            }
+                            hasher.update(&buf[..n]);
+                            crc.update(&buf[..n]);
+                        }
+                        Err(e) => {
+                            return DirFileOutcome::Warning(format!(
+                                "Failed to read '{rel_path}': {e}"
+                            ));
+                        }
+                    }
+                }
+                let elf_arch = if capture_elf {
+                    detect_elf_arch(&head[..head_len])
+                } else {
+                    None
+                };
+                DirFileOutcome::Streamed {
+                    rel_path: rel_path.clone(),
+                    file_len,
+                    crc32: crc.sum(),
+                    blake3: hasher.finalize().to_hex().to_string(),
+                    elf_arch,
+                }
+            }
+        }
+    };
+
+    let outcomes: Vec<DirFileOutcome> = if files.len() >= 8 {
+        files.par_iter().map(process_dir_file).collect()
+    } else {
+        files.iter().map(process_dir_file).collect()
+    };
+
     let mut acc = ApkArtifactAccumulator::new();
     let mut dir_sha256 = sha2::Sha256::new();
     let mut dir_blake3 = blake3::Hasher::new();
 
-    for (rel_path, full_path) in files {
-        let meta = match std::fs::metadata(&full_path) {
-            Ok(m) => m,
-            Err(e) => {
-                acc.warnings
-                    .push(format!("Failed to stat '{rel_path}': {e}"));
-                continue;
+    for outcome in outcomes {
+        match outcome {
+            DirFileOutcome::Warning(msg) => acc.warnings.push(msg),
+            DirFileOutcome::Oversized { rel_path, file_len } => {
+                acc.record_oversized(rel_path.clone(), file_len, file_len, 0, "File".to_string());
+                dir_sha256.update(rel_path.as_bytes());
+                dir_sha256.update(b"\0");
+                dir_sha256.update(file_len.to_le_bytes());
+                dir_blake3.update(rel_path.as_bytes());
+                dir_blake3.update(b"\0");
+                dir_blake3.update(&file_len.to_le_bytes());
             }
-        };
-        let file_len = meta.len();
+            DirFileOutcome::Buffered {
+                rel_path,
+                file_len,
+                crc32,
+                blake3: entry_hash,
+                data,
+            } => {
+                acc.record_buffered_entry(
+                    rel_path.clone(),
+                    data,
+                    entry_hash.clone(),
+                    file_len,
+                    file_len,
+                    crc32,
+                    "File".to_string(),
+                );
+                dir_sha256.update(rel_path.as_bytes());
+                dir_sha256.update(b"\0");
+                dir_sha256.update(file_len.to_le_bytes());
+                dir_sha256.update(b"\0");
+                dir_sha256.update(entry_hash.as_bytes());
+                dir_sha256.update(b"\n");
 
-        if file_len > MAX_ENTRY_DECOMPRESSED_BYTES {
-            acc.record_oversized(rel_path.clone(), file_len, file_len, 0, "File".to_string());
-            dir_sha256.update(rel_path.as_bytes());
-            dir_sha256.update(b"\0");
-            dir_sha256.update(file_len.to_le_bytes());
-            dir_blake3.update(rel_path.as_bytes());
-            dir_blake3.update(b"\0");
-            dir_blake3.update(&file_len.to_le_bytes());
-            continue;
+                dir_blake3.update(rel_path.as_bytes());
+                dir_blake3.update(b"\0");
+                dir_blake3.update(&file_len.to_le_bytes());
+                dir_blake3.update(b"\0");
+                dir_blake3.update(entry_hash.as_bytes());
+                dir_blake3.update(b"\n");
+            }
+            DirFileOutcome::Streamed {
+                rel_path,
+                file_len,
+                crc32,
+                blake3: entry_hash,
+                elf_arch,
+            } => {
+                acc.record_streamed_entry(
+                    rel_path.clone(),
+                    entry_hash.clone(),
+                    elf_arch,
+                    file_len,
+                    file_len,
+                    crc32,
+                    "File".to_string(),
+                );
+                dir_sha256.update(rel_path.as_bytes());
+                dir_sha256.update(b"\0");
+                dir_sha256.update(file_len.to_le_bytes());
+                dir_sha256.update(b"\0");
+                dir_sha256.update(entry_hash.as_bytes());
+                dir_sha256.update(b"\n");
+
+                dir_blake3.update(rel_path.as_bytes());
+                dir_blake3.update(b"\0");
+                dir_blake3.update(&file_len.to_le_bytes());
+                dir_blake3.update(b"\0");
+                dir_blake3.update(entry_hash.as_bytes());
+                dir_blake3.update(b"\n");
+            }
         }
-
-        let data = match std::fs::read(&full_path) {
-            Ok(b) => b,
-            Err(e) => {
-                acc.warnings
-                    .push(format!("Failed to read '{rel_path}': {e}"));
-                continue;
-            }
-        };
-        let crc32 = compute_crc32(&data);
-        let entry_hash = acc.record_entry(
-            rel_path.clone(),
-            data,
-            file_len,
-            file_len,
-            crc32,
-            "File".to_string(),
-        );
-        dir_sha256.update(rel_path.as_bytes());
-        dir_sha256.update(b"\0");
-        dir_sha256.update(file_len.to_le_bytes());
-        dir_sha256.update(b"\0");
-        dir_sha256.update(entry_hash.as_bytes());
-        dir_sha256.update(b"\n");
-
-        dir_blake3.update(rel_path.as_bytes());
-        dir_blake3.update(b"\0");
-        dir_blake3.update(&file_len.to_le_bytes());
-        dir_blake3.update(b"\0");
-        dir_blake3.update(entry_hash.as_bytes());
-        dir_blake3.update(b"\n");
     }
 
     if acc.manifest_bytes.is_none() && acc.dex_blobs.is_empty() && acc.extra_dex_blobs.is_empty() {
@@ -461,17 +835,18 @@ impl ApkArtifactAccumulator {
         );
     }
 
-    fn record_entry(
+    #[allow(clippy::too_many_arguments)]
+    fn record_buffered_entry(
         &mut self,
         path: String,
         data: Vec<u8>,
+        entry_blake3: String,
         compressed_size: u64,
         uncompressed_size: u64,
         crc32: u32,
         compression_method: String,
-    ) -> String {
+    ) {
         let category = classify_apk_entry(&path);
-        let entry_blake3 = blake3::hash(&data).to_hex().to_string();
 
         if let Some(stats) = self.category_sizes.get_mut(&category) {
             stats.file_count += 1;
@@ -496,20 +871,6 @@ impl ApkArtifactAccumulator {
             || (self.resources_bytes.is_none() && path.ends_with("/resources.arsc"))
         {
             self.resources_bytes = Some(data);
-        } else if let Some((abi, lib_name)) = parse_native_lib_path(&path) {
-            let elf_arch = detect_elf_arch(&data);
-            self.native_libs
-                .entry(abi.clone())
-                .or_default()
-                .push(NativeLibInfo {
-                    abi,
-                    name: lib_name,
-                    path: path.clone(),
-                    compressed_size,
-                    uncompressed_size,
-                    blake3: entry_blake3.clone(),
-                    elf_arch,
-                });
         } else if is_v1_sig_block_entry(&path) {
             self.v1_sig_files.push((path.clone(), data));
         } else if path.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
@@ -525,10 +886,63 @@ impl ApkArtifactAccumulator {
                 uncompressed_size,
                 crc32,
                 compression_method,
-                blake3: entry_blake3.clone(),
+                blake3: entry_blake3,
             },
         );
-        entry_blake3
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_streamed_entry(
+        &mut self,
+        path: String,
+        entry_blake3: String,
+        elf_arch: Option<String>,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        crc32: u32,
+        compression_method: String,
+    ) {
+        let category = classify_apk_entry(&path);
+
+        if let Some(stats) = self.category_sizes.get_mut(&category) {
+            stats.file_count += 1;
+            stats.compressed_size = stats.compressed_size.saturating_add(compressed_size);
+            stats.uncompressed_size = stats.uncompressed_size.saturating_add(uncompressed_size);
+        }
+        self.total_compressed_size = self.total_compressed_size.saturating_add(compressed_size);
+        self.total_uncompressed_size = self
+            .total_uncompressed_size
+            .saturating_add(uncompressed_size);
+
+        if let Some((abi, lib_name)) = parse_native_lib_path(&path) {
+            self.native_libs
+                .entry(abi.clone())
+                .or_default()
+                .push(NativeLibInfo {
+                    abi,
+                    name: lib_name,
+                    path: path.clone(),
+                    compressed_size,
+                    uncompressed_size,
+                    blake3: entry_blake3.clone(),
+                    elf_arch,
+                });
+        } else if path.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
+            self.has_manifest_mf = true;
+        }
+
+        self.entries.insert(
+            path.clone(),
+            ApkArchiveEntry {
+                path,
+                category,
+                compressed_size,
+                uncompressed_size,
+                crc32,
+                compression_method,
+                blake3: entry_blake3,
+            },
+        );
     }
 
     fn finalize(
@@ -597,10 +1011,28 @@ impl ApkArtifactAccumulator {
         };
 
         // Parse all DEX files in natural order (classes.dex, classes2.dex, ..., classes10.dex)
+        // in parallel across CPU cores via rayon (zero extra DEX buffer copy).
         self.dex_blobs.sort_by_key(|a| dex_sort_key(&a.0));
-        let mut parsed_dex = Vec::with_capacity(self.dex_blobs.len());
-        for (dex_name, dex_data) in self.dex_blobs {
-            match parse_dex_file(&dex_name, &dex_data) {
+        let dex_results: Vec<(String, ApkResult<_>)> = if self.dex_blobs.len() > 1 {
+            self.dex_blobs
+                .into_par_iter()
+                .map(|(dex_name, dex_data)| {
+                    let res = parse_dex_file_owned(dex_name.clone(), dex_data);
+                    (dex_name, res)
+                })
+                .collect()
+        } else {
+            self.dex_blobs
+                .into_iter()
+                .map(|(dex_name, dex_data)| {
+                    let res = parse_dex_file_owned(dex_name.clone(), dex_data);
+                    (dex_name, res)
+                })
+                .collect()
+        };
+        let mut parsed_dex = Vec::with_capacity(dex_results.len());
+        for (dex_name, res) in dex_results {
+            match res {
                 Ok(d) => parsed_dex.push(d),
                 Err(e) => self.warnings.push(format!("DEX parse error ({dex_name}): {e}")),
             }

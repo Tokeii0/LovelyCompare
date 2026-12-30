@@ -17,10 +17,11 @@
 //! Every emitted [`SyntaxSpan`] maps cleanly onto [`lc_core::SyntaxPalette`] via
 //! [`SyntaxRole::color`] with guaranteed sorted, non-overlapping, valid UTF-8 byte bounds.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use lc_core::{RgbaColor, SyntaxPalette};
 use serde::{Deserialize, Serialize};
@@ -286,15 +287,37 @@ impl ExtendedLanguage {
     }
 }
 
-/// Global cached `syntect` syntax set (`default-fancy` pure-Rust regex backend).
+/// Global cached `syntect` syntax set (`default-syntaxes` + `regex-fancy` pure-Rust backend).
 fn syntax_set() -> &'static SyntaxSet {
     static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
+/// Global cached `Scope -> ScopeClass` classification map shared across threads so
+/// `scope.build_string()` is computed at most once per unique `Scope` for the entire process.
+fn global_scope_cache() -> &'static RwLock<HashMap<Scope, ScopeClass>> {
+    static SCOPE_CACHE: OnceLock<RwLock<HashMap<Scope, ScopeClass>>> = OnceLock::new();
+    SCOPE_CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(256)))
+}
+
+thread_local! {
+    /// Lock-free thread-local mirror of [`global_scope_cache`] for zero-contention hot loops.
+    static TL_SCOPE_CACHE: RefCell<HashMap<Scope, ScopeClass>> =
+        RefCell::new(HashMap::with_capacity(128));
+}
+
 /// Return a sorted catalog of all supported languages (`auto`, `plain`, all 26 extended
 /// languages, and all 50+ built-in Sublime grammars merged without duplicate IDs).
+///
+/// Built once and cached in [`OnceLock`].
 pub fn supported_languages() -> Vec<LanguageInfo> {
+    static SUPPORTED_LANGUAGES: OnceLock<Vec<LanguageInfo>> = OnceLock::new();
+    SUPPORTED_LANGUAGES
+        .get_or_init(build_supported_languages)
+        .clone()
+}
+
+fn build_supported_languages() -> Vec<LanguageInfo> {
     let mut map: BTreeMap<String, LanguageInfo> = BTreeMap::new();
 
     for lang in ExtendedLanguage::ALL {
@@ -400,22 +423,22 @@ fn clean_syntect_display_name(name: &str) -> String {
 pub fn detect_language(path: Option<&str>, first_line: Option<&str>) -> String {
     if let Some(raw_path) = path {
         let cleaned = strip_uri_prefix_and_fragment(raw_path);
-        if let Some(file_name) = Path::new(cleaned).file_name().and_then(|s| s.to_str()) {
-            if let Some(lang) = detect_by_filename(file_name) {
-                return lang.to_string();
-            }
+        if let Some(file_name) = Path::new(cleaned).file_name().and_then(|s| s.to_str())
+            && let Some(lang) = detect_by_filename(file_name)
+        {
+            return lang.to_string();
         }
-        if let Some(ext) = extract_extension(cleaned) {
-            if let Some(lang) = detect_by_extension(&ext) {
-                return lang;
-            }
+        if let Some(ext) = extract_extension(cleaned)
+            && let Some(lang) = detect_by_extension(&ext)
+        {
+            return lang;
         }
     }
 
-    if let Some(line) = first_line {
-        if let Some(lang) = detect_by_first_line(line) {
-            return lang.to_string();
-        }
+    if let Some(line) = first_line
+        && let Some(lang) = detect_by_first_line(line)
+    {
+        return lang.to_string();
     }
 
     "plain".into()
@@ -504,18 +527,159 @@ fn detect_by_filename(file_name: &str) -> Option<&'static str> {
     None
 }
 
-fn detect_by_extension(ext: &str) -> Option<String> {
-    // 1. Direct ExtendedLanguage match first (handles Rust, TS/TSX/JSX, Kotlin, Swift, Dart,
-    // Go, Zig, Smali, TOML, Protobuf, PowerShell, Vue, Svelte, Nix, HCL, GraphQL, SCSS, Less,
-    // INI, Assembly, CMake, Gradle, JSONC).
-    for lang in ExtendedLanguage::ALL {
-        if lang.extensions().contains(&ext) {
-            return Some(lang.id().to_string());
-        }
-    }
+/// Strictly sorted static list of remaining lowercase extensions handled by `syntect`'s
+/// built-in grammars. Guarding `syntax_set()` behind this table guarantees unknown extensions
+/// (`.bin`, `.parquet`, `.png`, `.apk`, `.wav`, etc.) NEVER trigger a cold `SyntaxSet` load.
+const KNOWN_SYNTECT_FALLBACK_EXTS: &[&str] = &[
+    "ad",
+    "applescript",
+    "as",
+    "asa",
+    "asp",
+    "bash_login",
+    "bash_logout",
+    "bash_profile",
+    "bashrc",
+    "bib",
+    "bsh",
+    "bst",
+    "build",
+    "c++",
+    "cabal",
+    "cgi",
+    "cp",
+    "cpy",
+    "d",
+    "di",
+    "dtml",
+    "dtx",
+    "edn",
+    "el",
+    "erb",
+    "eyaml",
+    "eyml",
+    "fcgi",
+    "fs",
+    "fsi",
+    "fsx",
+    "gyp",
+    "gypi",
+    "h++",
+    "haml",
+    "handlebars",
+    "hbs",
+    "htc",
+    "inc",
+    "ipp",
+    "jsp",
+    "latex",
+    "ltx",
+    "m",
+    "mak",
+    "markdn",
+    "matlab",
+    "mdown",
+    "mdwn",
+    "mkd",
+    "mkdn",
+    "ml",
+    "mli",
+    "mll",
+    "mly",
+    "mm",
+    "opml",
+    "p",
+    "pas",
+    "php3",
+    "php4",
+    "php5",
+    "php7",
+    "phps",
+    "phpt",
+    "phtml",
+    "pod",
+    "pp",
+    "profile",
+    "pt",
+    "r",
+    "rails",
+    "rake",
+    "rbx",
+    "rd",
+    "re",
+    "rhtml",
+    "rjs",
+    "rxml",
+    "sbt",
+    "script",
+    "shtml",
+    "sml",
+    "ss",
+    "st",
+    "sublime-build",
+    "sublime-color-scheme",
+    "sublime-commands",
+    "sublime-completions",
+    "sublime-keymap",
+    "sublime-macro",
+    "sublime-menu",
+    "sublime-mousemap",
+    "sublime-project",
+    "sublime-settings",
+    "sublime-syntax",
+    "sublime-theme",
+    "sublime-workspace",
+    "t",
+    "tcl",
+    "textile",
+    "tld",
+    "tml",
+    "vb",
+    "vbs",
+    "xml",
+    "xsd",
+    "xsl",
+    "xslt",
+    "yaws",
+    "zlogin",
+    "zlogout",
+    "zprofile",
+    "zshenv",
+    "zshrc",
+];
 
-    // 2. Explicit canonical overrides for common languages so IDs are clean & deterministic.
+fn detect_by_extension(ext: &str) -> Option<String> {
+    // 1. Direct O(1) match for all ExtendedLanguage and common canonical extensions.
     let explicit = match ext {
+        // ExtendedLanguage extensions
+        "rs" => Some("rust"),
+        "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("tsx"),
+        "jsx" | "mjs" | "cjs" => Some("jsx"),
+        "kt" | "kts" => Some("kotlin"),
+        "swift" => Some("swift"),
+        "dart" => Some("dart"),
+        "go" => Some("go"),
+        "zig" => Some("zig"),
+        "smali" => Some("smali"),
+        "toml" => Some("toml"),
+        "dockerfile" => Some("dockerfile"),
+        "proto" => Some("protobuf"),
+        "ps1" | "psm1" | "psd1" => Some("powershell"),
+        "vue" => Some("vue"),
+        "svelte" => Some("svelte"),
+        "nix" => Some("nix"),
+        "tf" | "tfvars" | "hcl" => Some("hcl"),
+        "graphql" | "gql" => Some("graphql"),
+        "scss" | "sass" => Some("scss"),
+        "less" => Some("less"),
+        "ini" | "cfg" | "conf" | "properties" | "env" | "editorconfig" => Some("ini"),
+        "asm" | "s" | "nasm" => Some("assembly"),
+        "cmake" => Some("cmake"),
+        "gradle" => Some("gradle"),
+        "jsonc" | "json5" => Some("jsonc"),
+
+        // Fast native-routed & canonical common languages
         "c" | "h" => Some("c"),
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "inl" => Some("cpp"),
         "cs" | "csx" => Some("csharp"),
@@ -559,8 +723,11 @@ fn detect_by_extension(ext: &str) -> Option<String> {
         return Some(id.to_string());
     }
 
-    // 3. Fallback to any remaining syntect built-in grammar extension.
-    if let Some(syn) = syntax_set().find_syntax_by_extension(ext) {
+    // 2. Guard `syntax_set()` behind the static table so unknown extensions (.bin, .parquet, .png)
+    // never trigger a cold `SyntaxSet::load_defaults_newlines()` initialization.
+    if KNOWN_SYNTECT_FALLBACK_EXTS.binary_search(&ext).is_ok()
+        && let Some(syn) = syntax_set().find_syntax_by_extension(ext)
+    {
         return Some(canonical_syntect_id(&syn.name));
     }
 
@@ -653,8 +820,8 @@ pub fn highlight_lines(language_id: &str, lines: &[&str]) -> Vec<Vec<SyntaxSpan>
         return vec![Vec::new(); lines.len()];
     }
 
-    if let Some(ext_lang) = ExtendedLanguage::from_id(&resolved) {
-        return highlight_extended_lines(ext_lang, lines);
+    if let Some(native_lang) = NativeLanguage::from_id(&resolved) {
+        return highlight_native_lines(native_lang, lines);
     }
 
     if let Some(syntax) = find_syntect_syntax(&resolved) {
@@ -755,10 +922,10 @@ fn find_syntect_syntax(id: &str) -> Option<&'static SyntaxReference> {
         _ => None,
     };
 
-    if let Some(ext) = preferred_ext {
-        if let Some(syn) = ss.find_syntax_by_extension(ext) {
-            return Some(syn);
-        }
+    if let Some(ext) = preferred_ext
+        && let Some(syn) = ss.find_syntax_by_extension(ext)
+    {
+        return Some(syn);
     }
 
     if let Some(syn) = ss.find_syntax_by_token(id) {
@@ -788,65 +955,88 @@ fn highlight_syntect_lines(syntax: &SyntaxReference, lines: &[&str]) -> Vec<Vec<
     let ss = syntax_set();
     let mut parse_state = ParseState::new(syntax);
     let mut scope_stack = ScopeStack::new();
-    let mut scope_cache: HashMap<Scope, ScopeClass> = HashMap::with_capacity(64);
     let mut line_buf = String::with_capacity(256);
     let mut out = Vec::with_capacity(lines.len());
 
-    for &line in lines {
-        if line.is_empty() {
-            // Still feed `\n` so state machines track blank lines properly.
-            line_buf.clear();
-            line_buf.push('\n');
-            if let Ok(ops) = parse_state.parse_line(&line_buf, ss) {
-                for (_, op) in ops {
-                    let _ = scope_stack.apply(&op);
+    TL_SCOPE_CACHE.with(|tl_cell| {
+        let mut scope_cache = tl_cell.borrow_mut();
+
+        for &line in lines {
+            if line.is_empty() {
+                // Still feed `\n` so state machines track blank lines properly.
+                line_buf.clear();
+                line_buf.push('\n');
+                if let Ok(ops) = parse_state.parse_line(&line_buf, ss) {
+                    for (_, op) in ops {
+                        let _ = scope_stack.apply(&op);
+                    }
                 }
-            }
-            out.push(Vec::new());
-            continue;
-        }
-
-        let scan_len = floor_char_boundary(line, line.len().min(MAX_SYNTECT_LINE_BYTES));
-        let scan_slice = &line[..scan_len];
-
-        line_buf.clear();
-        line_buf.push_str(scan_slice);
-        line_buf.push('\n');
-
-        let ops = match parse_state.parse_line(&line_buf, ss) {
-            Ok(ops) => ops,
-            Err(_) => {
                 out.push(Vec::new());
                 continue;
             }
-        };
 
-        let mut spans: Vec<SyntaxSpan> = Vec::new();
-        let mut prev = 0usize;
+            let scan_len = floor_char_boundary(line, line.len().min(MAX_SYNTECT_LINE_BYTES));
+            let scan_slice = &line[..scan_len];
 
-        for (offset, op) in ops {
-            let clamped = offset.min(scan_len);
-            if clamped > prev && line.is_char_boundary(prev) && line.is_char_boundary(clamped) {
+            line_buf.clear();
+            line_buf.push_str(scan_slice);
+            line_buf.push('\n');
+
+            let ops = match parse_state.parse_line(&line_buf, ss) {
+                Ok(ops) => ops,
+                Err(_) => {
+                    out.push(Vec::new());
+                    continue;
+                }
+            };
+
+            let mut spans: Vec<SyntaxSpan> = Vec::new();
+            let mut prev = 0usize;
+
+            for (offset, op) in ops {
+                let clamped = offset.min(scan_len);
+                if clamped > prev && line.is_char_boundary(prev) && line.is_char_boundary(clamped) {
+                    let role = classify_scope_stack(&scope_stack, &mut scope_cache);
+                    if role != SyntaxRole::Plain {
+                        push_merged_span(&mut spans, prev..clamped, role);
+                    }
+                }
+                let _ = scope_stack.apply(&op);
+                prev = clamped;
+            }
+
+            if prev < scan_len && line.is_char_boundary(prev) && line.is_char_boundary(scan_len) {
                 let role = classify_scope_stack(&scope_stack, &mut scope_cache);
                 if role != SyntaxRole::Plain {
-                    push_merged_span(&mut spans, prev..clamped, role);
+                    push_merged_span(&mut spans, prev..scan_len, role);
                 }
             }
-            let _ = scope_stack.apply(&op);
-            prev = clamped;
-        }
 
-        if prev < scan_len && line.is_char_boundary(prev) && line.is_char_boundary(scan_len) {
-            let role = classify_scope_stack(&scope_stack, &mut scope_cache);
-            if role != SyntaxRole::Plain {
-                push_merged_span(&mut spans, prev..scan_len, role);
-            }
+            out.push(spans);
         }
-
-        out.push(spans);
-    }
+    });
 
     out
+}
+
+#[inline]
+fn lookup_scope_class(scope: Scope, local: &mut HashMap<Scope, ScopeClass>) -> ScopeClass {
+    if let Some(&cls) = local.get(&scope) {
+        return cls;
+    }
+    let global = global_scope_cache();
+    if let Ok(read_guard) = global.read()
+        && let Some(&cls) = read_guard.get(&scope)
+    {
+        local.insert(scope, cls);
+        return cls;
+    }
+    let cls = classify_single_scope(&scope.build_string());
+    if let Ok(mut write_guard) = global.write() {
+        write_guard.insert(scope, cls);
+    }
+    local.insert(scope, cls);
+    cls
 }
 
 fn classify_scope_stack(stack: &ScopeStack, cache: &mut HashMap<Scope, ScopeClass>) -> SyntaxRole {
@@ -860,9 +1050,7 @@ fn classify_scope_stack(stack: &ScopeStack, cache: &mut HashMap<Scope, ScopeClas
     let mut has_mapping_key = false;
 
     for (idx, &scope) in scopes.iter().enumerate() {
-        let cls = *cache
-            .entry(scope)
-            .or_insert_with(|| classify_single_scope(&scope.build_string()));
+        let cls = lookup_scope_class(scope, cache);
         match cls {
             ScopeClass::Comment => return SyntaxRole::Comment,
             ScopeClass::String => last_string_idx = Some(idx),
@@ -1058,7 +1246,116 @@ enum LexerState {
     },
 }
 
-fn highlight_extended_lines(lang: ExtendedLanguage, lines: &[&str]) -> Vec<Vec<SyntaxSpan>> {
+/// Internal dispatch enum covering all 26 [`ExtendedLanguage`]s plus high-frequency
+/// mainstream languages routed through the fast native lexer (`.js`, `.json`, `.py`,
+/// `.c`, `.h`, `.cpp`, `.hpp`, `.java`, `.sql`) so 100k-line files highlight in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeLanguage {
+    Rust,
+    TypeScript,
+    Tsx,
+    Jsx,
+    JavaScript,
+    Json,
+    Jsonc,
+    Python,
+    C,
+    Cpp,
+    Java,
+    Sql,
+    Kotlin,
+    Swift,
+    Dart,
+    Go,
+    Zig,
+    Smali,
+    Toml,
+    Dockerfile,
+    Protobuf,
+    PowerShell,
+    Vue,
+    Svelte,
+    Nix,
+    Hcl,
+    GraphQl,
+    Scss,
+    Less,
+    Ini,
+    Assembly,
+    CMake,
+    Gradle,
+}
+
+impl NativeLanguage {
+    #[cfg(test)]
+    const ALL_CODE_SPECS: [Self; 24] = [
+        Self::Rust,
+        Self::TypeScript,
+        Self::Tsx,
+        Self::Jsx,
+        Self::JavaScript,
+        Self::Python,
+        Self::C,
+        Self::Cpp,
+        Self::Java,
+        Self::Kotlin,
+        Self::Swift,
+        Self::Dart,
+        Self::Go,
+        Self::Zig,
+        Self::Protobuf,
+        Self::Vue,
+        Self::Svelte,
+        Self::Nix,
+        Self::Hcl,
+        Self::GraphQl,
+        Self::Scss,
+        Self::Less,
+        Self::Gradle,
+        Self::Jsonc,
+    ];
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "rust" => Some(Self::Rust),
+            "typescript" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "jsx" => Some(Self::Jsx),
+            "javascript" => Some(Self::JavaScript),
+            "json" => Some(Self::Json),
+            "jsonc" => Some(Self::Jsonc),
+            "python" => Some(Self::Python),
+            "c" => Some(Self::C),
+            "cpp" => Some(Self::Cpp),
+            "java" => Some(Self::Java),
+            "sql" => Some(Self::Sql),
+            "kotlin" => Some(Self::Kotlin),
+            "swift" => Some(Self::Swift),
+            "dart" => Some(Self::Dart),
+            "go" => Some(Self::Go),
+            "zig" => Some(Self::Zig),
+            "smali" => Some(Self::Smali),
+            "toml" => Some(Self::Toml),
+            "dockerfile" => Some(Self::Dockerfile),
+            "protobuf" => Some(Self::Protobuf),
+            "powershell" => Some(Self::PowerShell),
+            "vue" => Some(Self::Vue),
+            "svelte" => Some(Self::Svelte),
+            "nix" => Some(Self::Nix),
+            "hcl" => Some(Self::Hcl),
+            "graphql" => Some(Self::GraphQl),
+            "scss" => Some(Self::Scss),
+            "less" => Some(Self::Less),
+            "ini" => Some(Self::Ini),
+            "assembly" => Some(Self::Assembly),
+            "cmake" => Some(Self::CMake),
+            "gradle" => Some(Self::Gradle),
+            _ => None,
+        }
+    }
+}
+
+fn highlight_native_lines(lang: NativeLanguage, lines: &[&str]) -> Vec<Vec<SyntaxSpan>> {
     let mut state = LexerState::Normal;
     let mut out = Vec::with_capacity(lines.len());
 
@@ -1070,14 +1367,16 @@ fn highlight_extended_lines(lang: ExtendedLanguage, lines: &[&str]) -> Vec<Vec<S
         let scan_len = floor_char_boundary(line, line.len().min(MAX_EXTENDED_LINE_BYTES));
         let slice = &line[..scan_len];
         let spans = match lang {
-            ExtendedLanguage::Smali => lex_smali_line(slice),
-            ExtendedLanguage::Toml => lex_toml_line(slice, &mut state),
-            ExtendedLanguage::Ini => lex_ini_line(slice),
-            ExtendedLanguage::Dockerfile => lex_dockerfile_line(slice),
-            ExtendedLanguage::CMake => lex_cmake_line(slice, &mut state),
-            ExtendedLanguage::Assembly => lex_assembly_line(slice, &mut state),
-            ExtendedLanguage::PowerShell => lex_powershell_line(slice, &mut state),
-            ExtendedLanguage::Jsonc => lex_jsonc_line(slice, &mut state),
+            NativeLanguage::Smali => lex_smali_line(slice),
+            NativeLanguage::Toml => lex_toml_line(slice, &mut state),
+            NativeLanguage::Ini => lex_ini_line(slice),
+            NativeLanguage::Dockerfile => lex_dockerfile_line(slice),
+            NativeLanguage::CMake => lex_cmake_line(slice, &mut state),
+            NativeLanguage::Assembly => lex_assembly_line(slice, &mut state),
+            NativeLanguage::PowerShell => lex_powershell_line(slice, &mut state),
+            NativeLanguage::Json => lex_json_line(slice, &mut state, false),
+            NativeLanguage::Jsonc => lex_json_line(slice, &mut state, true),
+            NativeLanguage::Sql => lex_sql_line(slice, &mut state),
             _ => lex_code_line(lang, slice, &mut state),
         };
         out.push(spans);
@@ -1239,6 +1538,9 @@ fn continue_multiline_state(
 }
 
 /// Language feature profile driving the unified fast code lexer.
+///
+/// INVARIANT: `keywords`, `control_flow`, `types`, and `constants` MUST be strictly sorted
+/// in ascending ASCII lexicographical order for `slice::binary_search`.
 struct LangSpec {
     slash_comments: bool,
     block_comments: bool,
@@ -1261,9 +1563,9 @@ struct LangSpec {
     constants: &'static [&'static str],
 }
 
-fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
+fn lang_spec(lang: NativeLanguage) -> LangSpec {
     match lang {
-        ExtendedLanguage::Rust => LangSpec {
+        NativeLanguage::Rust => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: true,
@@ -1289,12 +1591,15 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
                 "try", "while", "yield",
             ],
             types: &[
-                "Self", "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize",
-                "str", "u8", "u16", "u32", "u64", "u128", "usize",
+                "Self", "bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8", "isize",
+                "str", "u128", "u16", "u32", "u64", "u8", "usize",
             ],
             constants: &["Err", "None", "Ok", "Some", "false", "true"],
         },
-        ExtendedLanguage::TypeScript | ExtendedLanguage::Tsx | ExtendedLanguage::Jsx => LangSpec {
+        NativeLanguage::TypeScript
+        | NativeLanguage::Tsx
+        | NativeLanguage::Jsx
+        | NativeLanguage::JavaScript => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: false,
@@ -1307,28 +1612,166 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             single_quote_strings: true,
             at_attributes: true,
             dollar_variables: false,
-            jsx_or_html_tags: matches!(lang, ExtendedLanguage::Tsx | ExtendedLanguage::Jsx),
+            jsx_or_html_tags: matches!(lang, NativeLanguage::Tsx | NativeLanguage::Jsx),
             pascal_case_types: true,
             all_caps_constants: true,
             keywords: &[
-                "abstract", "as", "async", "class", "const", "constructor", "declare", "delete",
-                "enum", "extends", "function", "get", "implements", "in", "infer", "instanceof",
-                "interface", "is", "keyof", "let", "module", "namespace", "new", "of", "override",
-                "private", "protected", "public", "readonly", "satisfies", "set", "static",
-                "super", "this", "type", "typeof", "var", "void",
+                "abstract", "as", "async", "class", "const", "constructor", "debugger", "declare",
+                "delete", "enum", "extends", "function", "get", "implements", "in", "infer",
+                "instanceof", "interface", "is", "keyof", "let", "module", "namespace", "new",
+                "of", "override", "private", "protected", "public", "readonly", "satisfies", "set",
+                "static", "super", "this", "type", "typeof", "var", "void",
             ],
             control_flow: &[
                 "await", "break", "case", "catch", "continue", "default", "do", "else", "export",
                 "finally", "for", "from", "if", "import", "return", "switch", "throw", "try",
-                "while", "yield",
+                "while", "with", "yield",
             ],
             types: &[
-                "Array", "BigInt", "Map", "Object", "Promise", "Record", "Set", "any", "bigint",
-                "boolean", "never", "number", "object", "string", "symbol", "unknown",
+                "Array", "BigInt", "Date", "Error", "Map", "Object", "Promise", "Record", "RegExp",
+                "Set", "Symbol", "any", "bigint", "boolean", "never", "number", "object", "string",
+                "symbol", "unknown",
             ],
             constants: &["Infinity", "NaN", "false", "null", "true", "undefined"],
         },
-        ExtendedLanguage::Kotlin => LangSpec {
+        NativeLanguage::Python => LangSpec {
+            slash_comments: false,
+            block_comments: false,
+            nested_block_comments: false,
+            hash_comments: true,
+            html_comments: false,
+            triple_double_strings: true,
+            triple_single_strings: true,
+            backtick_strings: false,
+            backtick_escape: false,
+            single_quote_strings: true,
+            at_attributes: true,
+            dollar_variables: false,
+            jsx_or_html_tags: false,
+            pascal_case_types: true,
+            all_caps_constants: true,
+            keywords: &[
+                "and", "as", "assert", "async", "class", "cls", "def", "del", "from", "global",
+                "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "self", "with",
+            ],
+            control_flow: &[
+                "await", "break", "case", "continue", "elif", "else", "except", "finally", "for",
+                "if", "match", "raise", "return", "try", "while", "yield",
+            ],
+            types: &[
+                "Any", "Callable", "Dict", "Exception", "List", "Mapping", "Optional", "Sequence",
+                "Set", "Tuple", "Union", "bool", "bytearray", "bytes", "complex", "dict", "float",
+                "frozenset", "int", "list", "object", "set", "str", "tuple", "type",
+            ],
+            constants: &["Ellipsis", "False", "None", "NotImplemented", "True"],
+        },
+        NativeLanguage::C => LangSpec {
+            slash_comments: true,
+            block_comments: true,
+            nested_block_comments: false,
+            hash_comments: false,
+            html_comments: false,
+            triple_double_strings: false,
+            triple_single_strings: false,
+            backtick_strings: false,
+            backtick_escape: false,
+            single_quote_strings: true,
+            at_attributes: false,
+            dollar_variables: false,
+            jsx_or_html_tags: false,
+            pascal_case_types: true,
+            all_caps_constants: true,
+            keywords: &[
+                "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert",
+                "_Thread_local", "auto", "const", "enum", "extern", "inline", "register",
+                "restrict", "signed", "sizeof", "static", "struct", "typedef", "union", "unsigned",
+                "volatile",
+            ],
+            control_flow: &[
+                "break", "case", "continue", "default", "do", "else", "for", "goto", "if",
+                "return", "switch", "while",
+            ],
+            types: &[
+                "FILE", "_Bool", "bool", "char", "double", "float", "int", "int16_t", "int32_t",
+                "int64_t", "int8_t", "intptr_t", "long", "ptrdiff_t", "short", "size_t", "ssize_t",
+                "uint16_t", "uint32_t", "uint64_t", "uint8_t", "uintptr_t", "void", "wchar_t",
+            ],
+            constants: &["EOF", "NULL", "false", "true"],
+        },
+        NativeLanguage::Cpp => LangSpec {
+            slash_comments: true,
+            block_comments: true,
+            nested_block_comments: false,
+            hash_comments: false,
+            html_comments: false,
+            triple_double_strings: false,
+            triple_single_strings: false,
+            backtick_strings: false,
+            backtick_escape: false,
+            single_quote_strings: true,
+            at_attributes: false,
+            dollar_variables: false,
+            jsx_or_html_tags: false,
+            pascal_case_types: true,
+            all_caps_constants: true,
+            keywords: &[
+                "alignas", "alignof", "and", "asm", "auto", "class", "concept", "const",
+                "const_cast", "consteval", "constexpr", "constinit", "decltype", "delete",
+                "dynamic_cast", "enum", "explicit", "export", "extern", "final", "friend",
+                "inline", "mutable", "namespace", "new", "noexcept", "not", "operator", "or",
+                "override", "private", "protected", "public", "register", "reinterpret_cast",
+                "requires", "signed", "sizeof", "static", "static_assert", "static_cast", "struct",
+                "template", "this", "thread_local", "typedef", "typeid", "typename", "union",
+                "unsigned", "using", "virtual", "volatile",
+            ],
+            control_flow: &[
+                "break", "case", "catch", "co_await", "co_return", "co_yield", "continue",
+                "default", "do", "else", "for", "goto", "if", "return", "switch", "throw", "try",
+                "while",
+            ],
+            types: &[
+                "FILE", "bool", "char", "char16_t", "char32_t", "char8_t", "double", "float",
+                "int", "int16_t", "int32_t", "int64_t", "int8_t", "intptr_t", "long", "map",
+                "optional", "ptrdiff_t", "set", "shared_ptr", "short", "size_t", "span", "ssize_t",
+                "string", "string_view", "uint16_t", "uint32_t", "uint64_t", "uint8_t",
+                "uintptr_t", "unique_ptr", "unordered_map", "variant", "vector", "void", "wchar_t",
+            ],
+            constants: &["EOF", "NULL", "false", "nullptr", "true"],
+        },
+        NativeLanguage::Java => LangSpec {
+            slash_comments: true,
+            block_comments: true,
+            nested_block_comments: false,
+            hash_comments: false,
+            html_comments: false,
+            triple_double_strings: true,
+            triple_single_strings: false,
+            backtick_strings: false,
+            backtick_escape: false,
+            single_quote_strings: true,
+            at_attributes: true,
+            dollar_variables: false,
+            jsx_or_html_tags: false,
+            pascal_case_types: true,
+            all_caps_constants: true,
+            keywords: &[
+                "abstract", "assert", "class", "const", "enum", "extends", "final", "implements",
+                "import", "instanceof", "interface", "native", "new", "package", "permits",
+                "private", "protected", "public", "record", "sealed", "static", "strictfp",
+                "super", "synchronized", "this", "throws", "transient", "var", "void", "volatile",
+            ],
+            control_flow: &[
+                "break", "case", "catch", "continue", "default", "do", "else", "finally", "for",
+                "if", "return", "switch", "throw", "try", "while", "yield",
+            ],
+            types: &[
+                "Boolean", "Byte", "Character", "Double", "Exception", "Float", "Integer", "List",
+                "Long", "Map", "Object", "Optional", "RuntimeException", "Set", "Short", "Stream",
+                "String", "boolean", "byte", "char", "double", "float", "int", "long", "short",
+            ],
+            constants: &["false", "null", "true"],
+        },
+        NativeLanguage::Kotlin => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: true,
@@ -1350,7 +1793,8 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
                 "get", "import", "in", "infix", "init", "inline", "inner", "interface", "internal",
                 "is", "lateinit", "noinline", "object", "open", "operator", "out", "override",
                 "package", "private", "protected", "public", "reified", "sealed", "set", "super",
-                "suspend", "tailrec", "this", "typealias", "val", "value", "var", "vararg", "where",
+                "suspend", "tailrec", "this", "typealias", "val", "value", "var", "vararg",
+                "where",
             ],
             control_flow: &[
                 "break", "catch", "continue", "do", "else", "finally", "for", "if", "return",
@@ -1362,7 +1806,7 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             ],
             constants: &["false", "null", "true"],
         },
-        ExtendedLanguage::Swift => LangSpec {
+        NativeLanguage::Swift => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: true,
@@ -1399,7 +1843,7 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             ],
             constants: &["false", "nil", "true"],
         },
-        ExtendedLanguage::Dart => LangSpec {
+        NativeLanguage::Dart => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: false,
@@ -1428,12 +1872,12 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
                 "while", "yield",
             ],
             types: &[
-                "bool", "double", "dynamic", "int", "num", "void", "Future", "List", "Map",
-                "Object", "Set", "Stream", "String",
+                "Future", "List", "Map", "Object", "Set", "Stream", "String", "bool", "double",
+                "dynamic", "int", "num", "void",
             ],
             constants: &["false", "null", "true"],
         },
-        ExtendedLanguage::Go => LangSpec {
+        NativeLanguage::Go => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: false,
@@ -1458,13 +1902,13 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
                 "go", "goto", "if", "range", "return", "select", "switch",
             ],
             types: &[
-                "any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32",
-                "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint",
-                "uint8", "uint16", "uint32", "uint64", "uintptr",
+                "any", "bool", "byte", "comparable", "complex128", "complex64", "error", "float32",
+                "float64", "int", "int16", "int32", "int64", "int8", "rune", "string", "uint",
+                "uint16", "uint32", "uint64", "uint8", "uintptr",
             ],
             constants: &["false", "iota", "nil", "true"],
         },
-        ExtendedLanguage::Zig => LangSpec {
+        NativeLanguage::Zig => LangSpec {
             slash_comments: true,
             block_comments: false,
             nested_block_comments: false,
@@ -1493,13 +1937,13 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             ],
             types: &[
                 "anyerror", "anyframe", "anyopaque", "anytype", "bool", "c_int", "c_uint",
-                "comptime_float", "comptime_int", "f16", "f32", "f64", "f128", "i8", "i16", "i32",
-                "i64", "i128", "isize", "noreturn", "type", "u8", "u16", "u32", "u64", "u128",
-                "usize", "void",
+                "comptime_float", "comptime_int", "f128", "f16", "f32", "f64", "i128", "i16",
+                "i32", "i64", "i8", "isize", "noreturn", "type", "u128", "u16", "u32", "u64",
+                "u8", "usize", "void",
             ],
             constants: &["false", "null", "true", "undefined"],
         },
-        ExtendedLanguage::Protobuf => LangSpec {
+        NativeLanguage::Protobuf => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: false,
@@ -1527,7 +1971,7 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             ],
             constants: &["false", "max", "true"],
         },
-        ExtendedLanguage::Vue | ExtendedLanguage::Svelte => LangSpec {
+        NativeLanguage::Vue | NativeLanguage::Svelte => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: false,
@@ -1554,7 +1998,7 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             types: &["any", "boolean", "number", "object", "string", "void"],
             constants: &["false", "null", "true", "undefined"],
         },
-        ExtendedLanguage::Nix => LangSpec {
+        NativeLanguage::Nix => LangSpec {
             slash_comments: false,
             block_comments: true,
             nested_block_comments: false,
@@ -1575,7 +2019,7 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             types: &["derivation", "pkgs", "stdenv"],
             constants: &["false", "null", "true"],
         },
-        ExtendedLanguage::Hcl => LangSpec {
+        NativeLanguage::Hcl => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: false,
@@ -1599,7 +2043,7 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             types: &["any", "bool", "list", "map", "number", "object", "set", "string", "tuple"],
             constants: &["false", "null", "true"],
         },
-        ExtendedLanguage::GraphQl => LangSpec {
+        NativeLanguage::GraphQl => LangSpec {
             slash_comments: false,
             block_comments: false,
             nested_block_comments: false,
@@ -1624,7 +2068,7 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             types: &["Boolean", "Float", "ID", "Int", "String"],
             constants: &["false", "null", "true"],
         },
-        ExtendedLanguage::Scss | ExtendedLanguage::Less => LangSpec {
+        NativeLanguage::Scss | NativeLanguage::Less => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: false,
@@ -1645,12 +2089,12 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
             ],
             control_flow: &["each", "else", "for", "if", "return", "while"],
             types: &[
-                "auto", "block", "flex", "grid", "inherit", "initial", "inline", "none", "relative",
-                "absolute", "fixed", "sticky",
+                "absolute", "auto", "block", "fixed", "flex", "grid", "inherit", "initial",
+                "inline", "none", "relative", "sticky",
             ],
             constants: &["false", "important", "null", "transparent", "true"],
         },
-        ExtendedLanguage::Gradle => LangSpec {
+        NativeLanguage::Gradle => LangSpec {
             slash_comments: true,
             block_comments: true,
             nested_block_comments: false,
@@ -1705,7 +2149,7 @@ fn lang_spec(lang: ExtendedLanguage) -> LangSpec {
     }
 }
 
-fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
+fn lex_code_line(lang: NativeLanguage, line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
     let spec = lang_spec(lang);
     let mut spans = Vec::new();
     let bytes = line.as_bytes();
@@ -1766,7 +2210,7 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
         }
 
         // Zig multi-line string literal `\\...`
-        if lang == ExtendedLanguage::Zig && i + 1 < len && b == b'\\' && bytes[i + 1] == b'\\' {
+        if lang == NativeLanguage::Zig && i + 1 < len && b == b'\\' && bytes[i + 1] == b'\\' {
             push_safe_span(&mut spans, line, i..len, SyntaxRole::String);
             break;
         }
@@ -1805,14 +2249,47 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
             continue;
         }
 
-        // Hash comment `#` (Nix, HCL, GraphQL)
+        // Hash comment `#` (Python, Nix, HCL, GraphQL)
         if spec.hash_comments && b == b'#' {
             push_safe_span(&mut spans, line, i..len, SyntaxRole::Comment);
             break;
         }
 
+        // C / C++ preprocessor directives `#include`, `#define`, `#ifdef`, `#pragma`
+        if matches!(lang, NativeLanguage::C | NativeLanguage::Cpp) && b == b'#' {
+            let start = i;
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let dir_start = j;
+            while j < len && is_ascii_ident_continue(bytes[j]) {
+                j += 1;
+            }
+            if j > dir_start {
+                let directive = &line[dir_start..j];
+                push_safe_span(&mut spans, line, start..j, SyntaxRole::Attribute);
+                i = j;
+                if directive == "include" {
+                    let mut k = i;
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < len
+                        && bytes[k] == b'<'
+                        && let Some(rel) = line[(k + 1)..].find('>')
+                    {
+                        let end = k + 1 + rel + 1;
+                        push_safe_span(&mut spans, line, k..end, SyntaxRole::String);
+                        i = end;
+                    }
+                }
+                continue;
+            }
+        }
+
         // Rust attributes `#[...]` / `#![...]`
-        if lang == ExtendedLanguage::Rust && b == b'#' {
+        if lang == NativeLanguage::Rust && b == b'#' {
             let mut j = i + 1;
             if j < len && bytes[j] == b'!' {
                 j += 1;
@@ -1827,7 +2304,7 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
         }
 
         // Swift compiler directives `#available`, `#if`, `#endif`, `#selector`
-        if lang == ExtendedLanguage::Swift && b == b'#' {
+        if lang == NativeLanguage::Swift && b == b'#' {
             let start = i;
             let mut j = i + 1;
             while j < len && is_ascii_ident_continue(bytes[j]) {
@@ -1841,20 +2318,35 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
         }
 
         // Rust raw/byte/c-string prefixes: `r"..."`, `r#"..."#`, `br#"..."#`, `b"..."`, `c"..."`
-        if lang == ExtendedLanguage::Rust && matches!(b, b'r' | b'b' | b'c') {
-            if let Some((end, next_state)) = try_scan_rust_prefixed_string(line, i) {
-                push_safe_span(&mut spans, line, i..end, SyntaxRole::String);
-                if let Some(st) = next_state {
-                    *state = st;
-                    break;
-                }
-                i = end;
-                continue;
+        if lang == NativeLanguage::Rust
+            && matches!(b, b'r' | b'b' | b'c')
+            && let Some((end, next_state)) = try_scan_rust_prefixed_string(line, i)
+        {
+            push_safe_span(&mut spans, line, i..end, SyntaxRole::String);
+            if let Some(st) = next_state {
+                *state = st;
+                break;
             }
+            i = end;
+            continue;
+        }
+
+        // Python string prefixes: `r"..."`, `f'...'`, `b"..."`, `rf"""..."""`, etc.
+        if lang == NativeLanguage::Python
+            && matches!(b, b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U')
+            && let Some((end, next_state)) = try_scan_python_prefixed_string(line, i)
+        {
+            push_safe_span(&mut spans, line, i..end, SyntaxRole::String);
+            if let Some(st) = next_state {
+                *state = st;
+                break;
+            }
+            i = end;
+            continue;
         }
 
         // Nix multi-line indented string `''...''`
-        if lang == ExtendedLanguage::Nix && i + 1 < len && b == b'\'' && bytes[i + 1] == b'\'' {
+        if lang == NativeLanguage::Nix && i + 1 < len && b == b'\'' && bytes[i + 1] == b'\'' {
             let start = i;
             i += 2;
             let mut closed = false;
@@ -1958,7 +2450,7 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
 
         // Single-quoted string OR Rust char literal / lifetime
         if b == b'\'' {
-            if lang == ExtendedLanguage::Rust {
+            if lang == NativeLanguage::Rust {
                 if let Some(end) = try_scan_rust_char_literal(line, i) {
                     push_safe_span(&mut spans, line, i..end, SyntaxRole::String);
                     i = end;
@@ -1990,7 +2482,7 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
             }
             if j > start + 1 {
                 let name = &line[(start + 1)..j];
-                let role = if matches!(lang, ExtendedLanguage::Scss | ExtendedLanguage::Less)
+                let role = if matches!(lang, NativeLanguage::Scss | NativeLanguage::Less)
                     && matches!(name, "if" | "else" | "each" | "for" | "while" | "return")
                 {
                     SyntaxRole::ControlFlow
@@ -2018,7 +2510,7 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
         }
 
         // SCSS / Less hex color literal `#RGB` / `#RRGGBB`
-        if matches!(lang, ExtendedLanguage::Scss | ExtendedLanguage::Less) && b == b'#' {
+        if matches!(lang, NativeLanguage::Scss | NativeLanguage::Less) && b == b'#' {
             let start = i;
             let mut j = i + 1;
             while j < len && bytes[j].is_ascii_hexdigit() {
@@ -2060,7 +2552,7 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
             || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit())
         {
             let start = i;
-            i = scan_number(bytes, i, matches!(lang, ExtendedLanguage::Scss | ExtendedLanguage::Less));
+            i = scan_number(bytes, i, matches!(lang, NativeLanguage::Scss | NativeLanguage::Less));
             push_safe_span(&mut spans, line, start..i, SyntaxRole::Number);
             continue;
         }
@@ -2071,7 +2563,7 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
             i += 1;
             while i < len
                 && (is_ascii_ident_continue(bytes[i])
-                    || (matches!(lang, ExtendedLanguage::Scss | ExtendedLanguage::Less)
+                    || (matches!(lang, NativeLanguage::Scss | NativeLanguage::Less)
                         && bytes[i] == b'-'))
             {
                 i += 1;
@@ -2079,7 +2571,7 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
             let ident = &line[start..i];
 
             // Rust macro invocation `foo!`
-            if lang == ExtendedLanguage::Rust
+            if lang == NativeLanguage::Rust
                 && i < len
                 && bytes[i] == b'!'
                 && (i + 1 == len || bytes[i + 1] != b'=')
@@ -2094,35 +2586,33 @@ fn lex_code_line(lang: ExtendedLanguage, line: &str, state: &mut LexerState) -> 
             expect_fn_name = false;
             expect_type_name = false;
 
-            let role = if spec.control_flow.contains(&ident) {
+            let role = if spec.control_flow.binary_search(&ident).is_ok() {
                 SyntaxRole::ControlFlow
-            } else if spec.keywords.contains(&ident) {
-                if matches!(ident, "fn" | "func" | "fun" | "function") {
+            } else if spec.keywords.binary_search(&ident).is_ok() {
+                if matches!(ident, "fn" | "func" | "fun" | "function" | "def") {
                     expect_fn_name = true;
                 } else if matches!(
                     ident,
                     "struct" | "enum" | "trait" | "class" | "interface" | "protocol" | "actor"
-                        | "message" | "service" | "typealias" | "union"
+                        | "message" | "service" | "typealias" | "union" | "record"
                 ) {
                     expect_type_name = true;
                 }
                 SyntaxRole::Keyword
-            } else if spec.constants.contains(&ident) {
+            } else if spec.constants.binary_search(&ident).is_ok() {
                 SyntaxRole::Constant
-            } else if spec.types.contains(&ident) {
+            } else if spec.types.binary_search(&ident).is_ok() {
                 SyntaxRole::TypeName
             } else if was_fn_decl {
                 SyntaxRole::Function
             } else if was_type_decl {
                 SyntaxRole::TypeName
-            } else if matches!(lang, ExtendedLanguage::Scss | ExtendedLanguage::Less)
-                && next_non_ws_byte(bytes, i) == Some(b':')
-            {
-                SyntaxRole::Attribute
-            } else if matches!(lang, ExtendedLanguage::Vue | ExtendedLanguage::Svelte)
-                && (ident.starts_with("v-")
-                    || next_non_ws_byte(bytes, i) == Some(b'=')
-                    || (i < len && bytes[i] == b':' && matches!(ident, "on" | "bind" | "use")))
+            } else if (matches!(lang, NativeLanguage::Scss | NativeLanguage::Less)
+                && next_non_ws_byte(bytes, i) == Some(b':'))
+                || (matches!(lang, NativeLanguage::Vue | NativeLanguage::Svelte)
+                    && (ident.starts_with("v-")
+                        || next_non_ws_byte(bytes, i) == Some(b'=')
+                        || (i < len && bytes[i] == b':' && matches!(ident, "on" | "bind" | "use"))))
             {
                 SyntaxRole::Attribute
             } else if next_non_ws_byte(bytes, i) == Some(b'(') {
@@ -2226,6 +2716,16 @@ fn lex_smali_line(line: &str) -> Vec<SyntaxSpan> {
             if let Some(end) = try_scan_dalvik_type(bytes, i) {
                 push_safe_span(&mut spans, line, i..end, SyntaxRole::TypeName);
                 i = end;
+                continue;
+            }
+            // Guard against O(L^2) blowup on long invalid `[[[[...` runs: if the entire
+            // leading `[` run failed to start a valid Dalvik type, no suffix of it can either.
+            if b == b'[' {
+                let start = i;
+                while i < len && bytes[i] == b'[' {
+                    i += 1;
+                }
+                push_safe_span(&mut spans, line, start..i, SyntaxRole::Punctuation);
                 continue;
             }
         }
@@ -2556,19 +3056,19 @@ fn lex_ini_line(line: &str) -> Vec<SyntaxSpan> {
         push_safe_span(&mut spans, line, indent..line.len(), SyntaxRole::Comment);
         return spans;
     }
-    if trimmed.starts_with('[') {
-        if let Some(close_rel) = trimmed.find(']') {
-            let close_pos = indent + close_rel;
-            push_safe_span(&mut spans, line, indent..(indent + 1), SyntaxRole::Punctuation);
-            if close_pos > indent + 1 {
-                push_safe_span(&mut spans, line, (indent + 1)..close_pos, SyntaxRole::TypeName);
-            }
-            push_safe_span(&mut spans, line, close_pos..(close_pos + 1), SyntaxRole::Punctuation);
-            return spans;
+    if trimmed.starts_with('[')
+        && let Some(close_rel) = trimmed.find(']')
+    {
+        let close_pos = indent + close_rel;
+        push_safe_span(&mut spans, line, indent..(indent + 1), SyntaxRole::Punctuation);
+        if close_pos > indent + 1 {
+            push_safe_span(&mut spans, line, (indent + 1)..close_pos, SyntaxRole::TypeName);
         }
+        push_safe_span(&mut spans, line, close_pos..(close_pos + 1), SyntaxRole::Punctuation);
+        return spans;
     }
 
-    if let Some(eq_rel) = trimmed.find(|c| c == '=' || c == ':') {
+    if let Some(eq_rel) = trimmed.find(['=', ':']) {
         let eq_pos = indent + eq_rel;
         let key_end = line[..eq_pos].trim_end().len();
         if key_end > indent {
@@ -2593,8 +3093,10 @@ fn lex_ini_line(line: &str) -> Vec<SyntaxSpan> {
                 };
                 let trimmed_val = val_part.trim_end();
                 let val_end = val_start + trimmed_val.len();
-                let lower = trimmed_val.to_ascii_lowercase();
-                let role = if matches!(lower.as_str(), "true" | "false" | "yes" | "no" | "on" | "off" | "null") {
+                let mut lbuf = [0u8; 8];
+                let role = if to_lower_stack(trimmed_val, &mut lbuf).is_some_and(|lower| {
+                    matches!(lower, "true" | "false" | "yes" | "no" | "on" | "off" | "null")
+                }) {
                     SyntaxRole::Constant
                 } else if !trimmed_val.is_empty()
                     && trimmed_val
@@ -2633,33 +3135,37 @@ fn lex_dockerfile_line(line: &str) -> Vec<SyntaxSpan> {
         return spans;
     }
 
-    // Leading instruction word
+    // Leading instruction word (zero-alloc ASCII case-insensitive match)
     let word_start = i;
     while i < len && bytes[i].is_ascii_alphabetic() {
         i += 1;
     }
-    let first_word = line[word_start..i].to_ascii_uppercase();
-    let is_instr = matches!(
-        first_word.as_str(),
-        "FROM"
-            | "RUN"
-            | "CMD"
-            | "LABEL"
-            | "MAINTAINER"
-            | "EXPOSE"
-            | "ENV"
-            | "ADD"
-            | "COPY"
-            | "ENTRYPOINT"
-            | "VOLUME"
-            | "USER"
-            | "WORKDIR"
-            | "ARG"
-            | "ONBUILD"
-            | "STOPSIGNAL"
-            | "HEALTHCHECK"
-            | "SHELL"
-    );
+    let first_word_raw = &line[word_start..i];
+    let mut fbuf = [0u8; 16];
+    let is_from = first_word_raw.eq_ignore_ascii_case("FROM");
+    let is_instr = to_lower_stack(first_word_raw, &mut fbuf).is_some_and(|w| {
+        matches!(
+            w,
+            "from"
+                | "run"
+                | "cmd"
+                | "label"
+                | "maintainer"
+                | "expose"
+                | "env"
+                | "add"
+                | "copy"
+                | "entrypoint"
+                | "volume"
+                | "user"
+                | "workdir"
+                | "arg"
+                | "onbuild"
+                | "stopsignal"
+                | "healthcheck"
+                | "shell"
+        )
+    });
     if is_instr && i > word_start {
         push_safe_span(&mut spans, line, word_start..i, SyntaxRole::Keyword);
     } else {
@@ -2727,7 +3233,7 @@ fn lex_dockerfile_line(line: &str) -> Vec<SyntaxSpan> {
                 i += 1;
             }
             let word = &line[start..i];
-            if word.eq_ignore_ascii_case("AS") && first_word == "FROM" {
+            if word.eq_ignore_ascii_case("AS") && is_from {
                 push_safe_span(&mut spans, line, start..i, SyntaxRole::ControlFlow);
             } else if i < len && bytes[i] == b'=' {
                 push_safe_span(&mut spans, line, start..i, SyntaxRole::Variable);
@@ -2813,31 +3319,35 @@ fn lex_cmake_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
                 i += 1;
             }
             let ident = &line[start..i];
-            let lower = ident.to_ascii_lowercase();
+            let mut lbuf = [0u8; 32];
             let role = if next_non_ws_byte(bytes, i) == Some(b'(') {
-                match lower.as_str() {
-                    "if" | "elseif" | "else" | "endif" | "foreach" | "endforeach" | "while"
-                    | "endwhile" | "break" | "continue" | "return" => SyntaxRole::ControlFlow,
-                    "cmake_minimum_required"
-                    | "project"
-                    | "add_executable"
-                    | "add_library"
-                    | "target_link_libraries"
-                    | "target_include_directories"
-                    | "target_compile_definitions"
-                    | "target_compile_options"
-                    | "set"
-                    | "unset"
-                    | "option"
-                    | "find_package"
-                    | "function"
-                    | "endfunction"
-                    | "macro"
-                    | "endmacro"
-                    | "install"
-                    | "include"
-                    | "add_subdirectory"
-                    | "message" => SyntaxRole::Keyword,
+                match to_lower_stack(ident, &mut lbuf) {
+                    Some(
+                        "if" | "elseif" | "else" | "endif" | "foreach" | "endforeach" | "while"
+                        | "endwhile" | "break" | "continue" | "return",
+                    ) => SyntaxRole::ControlFlow,
+                    Some(
+                        "cmake_minimum_required"
+                        | "project"
+                        | "add_executable"
+                        | "add_library"
+                        | "target_link_libraries"
+                        | "target_include_directories"
+                        | "target_compile_definitions"
+                        | "target_compile_options"
+                        | "set"
+                        | "unset"
+                        | "option"
+                        | "find_package"
+                        | "function"
+                        | "endfunction"
+                        | "macro"
+                        | "endmacro"
+                        | "install"
+                        | "include"
+                        | "add_subdirectory"
+                        | "message",
+                    ) => SyntaxRole::Keyword,
                     _ => SyntaxRole::Function,
                 }
             } else if is_all_caps_constant(ident) {
@@ -2955,17 +3465,13 @@ fn lex_assembly_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
                 push_safe_span(&mut spans, line, start..i, SyntaxRole::Function);
                 continue;
             }
-            let word = line[start..i].to_ascii_lowercase();
-            let role = if is_asm_register(&word) {
-                SyntaxRole::Variable
-            } else if is_asm_control_mnemonic(&word) {
-                SyntaxRole::ControlFlow
-            } else if is_asm_directive_word(&word) {
-                SyntaxRole::Attribute
-            } else if is_asm_mnemonic(&word) {
-                SyntaxRole::Keyword
-            } else {
-                SyntaxRole::Variable
+            let mut lbuf = [0u8; 16];
+            let role = match to_lower_stack(&line[start..i], &mut lbuf) {
+                Some(word) if is_asm_register(word) => SyntaxRole::Variable,
+                Some(word) if is_asm_control_mnemonic(word) => SyntaxRole::ControlFlow,
+                Some(word) if is_asm_directive_word(word) => SyntaxRole::Attribute,
+                Some(word) if is_asm_mnemonic(word) => SyntaxRole::Keyword,
+                _ => SyntaxRole::Variable,
             };
             push_safe_span(&mut spans, line, start..i, role);
             continue;
@@ -3092,8 +3598,10 @@ fn lex_powershell_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
                     i += 1;
                 }
             }
-            let lower = line[start..i].to_ascii_lowercase();
-            let role = if matches!(lower.as_str(), "$true" | "$false" | "$null") {
+            let mut lbuf = [0u8; 8];
+            let role = if to_lower_stack(&line[start..i], &mut lbuf)
+                .is_some_and(|lower| matches!(lower, "$true" | "$false" | "$null"))
+            {
                 SyntaxRole::Constant
             } else {
                 SyntaxRole::Variable
@@ -3127,14 +3635,16 @@ fn lex_powershell_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
             while i < len && is_ascii_ident_continue(bytes[i]) {
                 i += 1;
             }
-            let lower = line[start..i].to_ascii_lowercase();
-            let role = if matches!(
-                lower.as_str(),
-                "-eq" | "-ne" | "-gt" | "-ge" | "-lt" | "-le" | "-like" | "-notlike"
-                    | "-match" | "-notmatch" | "-contains" | "-notcontains" | "-in" | "-notin"
-                    | "-replace" | "-split" | "-join" | "-and" | "-or" | "-xor" | "-not"
-                    | "-band" | "-bor" | "-bxor" | "-bnot" | "-is" | "-isnot" | "-as" | "-f"
-            ) {
+            let mut lbuf = [0u8; 16];
+            let role = if to_lower_stack(&line[start..i], &mut lbuf).is_some_and(|lower| {
+                matches!(
+                    lower,
+                    "-eq" | "-ne" | "-gt" | "-ge" | "-lt" | "-le" | "-like" | "-notlike"
+                        | "-match" | "-notmatch" | "-contains" | "-notcontains" | "-in" | "-notin"
+                        | "-replace" | "-split" | "-join" | "-and" | "-or" | "-xor" | "-not"
+                        | "-band" | "-bor" | "-bxor" | "-bnot" | "-is" | "-isnot" | "-as" | "-f"
+                )
+            }) {
                 SyntaxRole::Operator
             } else {
                 SyntaxRole::Attribute
@@ -3154,25 +3664,23 @@ fn lex_powershell_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
                 i += 1;
             }
             let word = &line[start..i];
-            let lower = word.to_ascii_lowercase();
-            let role = if matches!(
-                lower.as_str(),
-                "if" | "elseif" | "else" | "switch" | "foreach" | "for" | "while" | "do"
+            let mut lbuf = [0u8; 16];
+            let role = match to_lower_stack(word, &mut lbuf) {
+                Some(
+                    "if" | "elseif" | "else" | "switch" | "foreach" | "for" | "while" | "do"
                     | "until" | "return" | "break" | "continue" | "try" | "catch" | "finally"
-                    | "throw" | "trap" | "exit"
-            ) {
-                SyntaxRole::ControlFlow
-            } else if matches!(
-                lower.as_str(),
-                "function" | "filter" | "param" | "begin" | "process" | "end" | "class" | "enum"
-                    | "using" | "in" | "workflow" | "data" | "dynamicparam" | "hidden" | "static"
-            ) {
-                SyntaxRole::Keyword
-            } else if word.contains('-') || next_non_ws_byte(bytes, i) == Some(b'(') {
-                // PowerShell Verb-Noun cmdlets (`Get-ChildItem`, `Write-Host`)
-                SyntaxRole::Function
-            } else {
-                SyntaxRole::Variable
+                    | "throw" | "trap" | "exit",
+                ) => SyntaxRole::ControlFlow,
+                Some(
+                    "function" | "filter" | "param" | "begin" | "process" | "end" | "class"
+                    | "enum" | "using" | "in" | "workflow" | "data" | "dynamicparam" | "hidden"
+                    | "static",
+                ) => SyntaxRole::Keyword,
+                _ if word.contains('-') || next_non_ws_byte(bytes, i) == Some(b'(') => {
+                    // PowerShell Verb-Noun cmdlets (`Get-ChildItem`, `Write-Host`)
+                    SyntaxRole::Function
+                }
+                _ => SyntaxRole::Variable,
             };
             push_safe_span(&mut spans, line, start..i, role);
             continue;
@@ -3216,11 +3724,15 @@ fn scan_powershell_string(line: &str, start: usize, quote: u8) -> usize {
     len
 }
 
-fn lex_jsonc_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
+fn lex_json_line(line: &str, state: &mut LexerState, allow_comments: bool) -> Vec<SyntaxSpan> {
     let mut spans = Vec::new();
     let bytes = line.as_bytes();
     let len = bytes.len();
-    let mut i = continue_multiline_state(line, state, &mut spans);
+    let mut i = if allow_comments {
+        continue_multiline_state(line, state, &mut spans)
+    } else {
+        0
+    };
 
     while i < len {
         let b = bytes[i];
@@ -3232,11 +3744,11 @@ fn lex_jsonc_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
             i += char_len_at(line, i);
             continue;
         }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        if allow_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             push_safe_span(&mut spans, line, i..len, SyntaxRole::Comment);
             break;
         }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        if allow_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
             if let Some(rel) = line[(i + 2)..].find("*/") {
                 i = i + 2 + rel + 2;
@@ -3295,6 +3807,222 @@ fn lex_jsonc_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
     }
 
     spans
+}
+
+const SQL_CONTROL_FLOW: &[&str] = &[
+    "case", "else", "end", "if", "loop", "return", "returning", "then", "when", "while",
+];
+
+const SQL_KEYWORDS: &[&str] = &[
+    "add", "all", "alter", "analyze", "and", "as", "asc", "auto_increment", "autoincrement",
+    "begin", "between", "by", "cascade", "charset", "check", "collate", "column", "commit",
+    "constraint", "create", "cross", "database", "default", "delete", "desc", "distinct", "drop",
+    "engine", "except", "exists", "explain", "foreign", "from", "full", "function", "grant",
+    "group", "having", "ilike", "in", "index", "inner", "insert", "intersect", "into", "is",
+    "join", "key", "left", "like", "limit", "not", "offset", "on", "or", "order", "outer",
+    "pragma", "primary", "procedure", "recursive", "references", "replace", "restrict", "revoke",
+    "right", "rollback", "schema", "select", "set", "table", "temp", "temporary", "transaction",
+    "trigger", "truncate", "union", "unique", "update", "using", "values", "view", "where", "with",
+];
+
+const SQL_TYPES: &[&str] = &[
+    "bigint", "bigserial", "binary", "blob", "bool", "boolean", "bytea", "char", "clob", "date",
+    "datetime", "decimal", "double", "float", "int", "integer", "interval", "json", "jsonb",
+    "numeric", "nvarchar", "real", "serial", "smallint", "text", "time", "timestamp", "tinyint",
+    "uuid", "varbinary", "varchar",
+];
+
+const SQL_CONSTANTS: &[&str] = &[
+    "current_date", "current_time", "current_timestamp", "false", "null", "true",
+];
+
+fn lex_sql_line(line: &str, state: &mut LexerState) -> Vec<SyntaxSpan> {
+    let mut spans = Vec::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = continue_multiline_state(line, state, &mut spans);
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b >= 0x80 {
+            i += char_len_at(line, i);
+            continue;
+        }
+        // `--` or `#` line comment
+        if (b == b'-' && i + 1 < len && bytes[i + 1] == b'-') || b == b'#' {
+            push_safe_span(&mut spans, line, i..len, SyntaxRole::Comment);
+            break;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            if let Some(rel) = line[(i + 2)..].find("*/") {
+                i = i + 2 + rel + 2;
+                push_safe_span(&mut spans, line, start..i, SyntaxRole::Comment);
+                continue;
+            }
+            push_safe_span(&mut spans, line, start..len, SyntaxRole::Comment);
+            *state = LexerState::BlockComment {
+                depth: 1,
+                nested: false,
+            };
+            break;
+        }
+        // SQL single-quoted string with `''` or `\'` escapes
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 1;
+                    i += char_len_at(line, i);
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += char_len_at(line, i);
+            }
+            push_safe_span(&mut spans, line, start..i, SyntaxRole::String);
+            continue;
+        }
+        // Quoted SQL identifiers `"col"` or `` `table` ``
+        if b == b'"' || b == b'`' {
+            let start = i;
+            i = scan_quoted_string(line, i, b, true);
+            push_safe_span(&mut spans, line, start..i, SyntaxRole::Variable);
+            continue;
+        }
+        // Numeric literals
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            let start = i;
+            i = scan_number(bytes, i, false);
+            push_safe_span(&mut spans, line, start..i, SyntaxRole::Number);
+            continue;
+        }
+        // Identifiers & case-insensitive SQL keywords (zero heap alloc via stack buffer)
+        if is_ascii_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_ascii_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let ident = &line[start..i];
+            let mut lbuf = [0u8; 24];
+            let role = if let Some(lower) = to_lower_stack(ident, &mut lbuf) {
+                if SQL_CONTROL_FLOW.binary_search(&lower).is_ok() {
+                    SyntaxRole::ControlFlow
+                } else if SQL_KEYWORDS.binary_search(&lower).is_ok() {
+                    SyntaxRole::Keyword
+                } else if SQL_CONSTANTS.binary_search(&lower).is_ok() {
+                    SyntaxRole::Constant
+                } else if SQL_TYPES.binary_search(&lower).is_ok() {
+                    SyntaxRole::TypeName
+                } else if next_non_ws_byte(bytes, i) == Some(b'(') {
+                    SyntaxRole::Function
+                } else {
+                    SyntaxRole::Variable
+                }
+            } else if next_non_ws_byte(bytes, i) == Some(b'(') {
+                SyntaxRole::Function
+            } else {
+                SyntaxRole::Variable
+            };
+            push_safe_span(&mut spans, line, start..i, role);
+            continue;
+        }
+        if let Some(op_len) = scan_operator_len(bytes, i) {
+            push_safe_span(&mut spans, line, i..(i + op_len), SyntaxRole::Operator);
+            i += op_len;
+            continue;
+        }
+        if is_punctuation(b) {
+            push_safe_span(&mut spans, line, i..(i + 1), SyntaxRole::Punctuation);
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    spans
+}
+
+/// Zero-allocation ASCII lowercase conversion into a caller-provided stack buffer.
+#[inline]
+fn to_lower_stack<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > N {
+        return None;
+    }
+    for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
+/// Scan Python prefixed strings such as `r"..."`, `f'...'`, `b"..."`, `rf"""..."""`.
+fn try_scan_python_prefixed_string(
+    line: &str,
+    start: usize,
+) -> Option<(usize, Option<LexerState>)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    // Prefix is 1 or 2 ASCII letters from {r, f, b, u} (case-insensitive).
+    let mut prefix_len = 0usize;
+    while i < len
+        && prefix_len < 2
+        && matches!(
+            bytes[i],
+            b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U'
+        )
+    {
+        i += 1;
+        prefix_len += 1;
+    }
+    if i >= len || !matches!(bytes[i], b'"' | b'\'') {
+        return None;
+    }
+    let is_raw = bytes[start..i]
+        .iter()
+        .any(|&c| c == b'r' || c == b'R');
+    let quote = bytes[i];
+    if i + 2 < len && bytes[i + 1] == quote && bytes[i + 2] == quote {
+        i += 3;
+        while i < len {
+            if !is_raw && bytes[i] == b'\\' && i + 1 < len {
+                i += 1;
+                i += char_len_at(line, i);
+                continue;
+            }
+            if i + 2 < len
+                && bytes[i] == quote
+                && bytes[i + 1] == quote
+                && bytes[i + 2] == quote
+            {
+                return Some((i + 3, None));
+            }
+            i += char_len_at(line, i);
+        }
+        return Some((
+            len,
+            Some(LexerState::TripleString {
+                quote,
+                escape: !is_raw,
+            }),
+        ));
+    }
+    let end = scan_quoted_string(line, i, quote, !is_raw);
+    Some((end, None))
 }
 
 // ============================================================================
@@ -3638,4 +4366,48 @@ fn push_merged_span(spans: &mut Vec<SyntaxSpan>, range: Range<usize>, role: Synt
         }
     }
     spans.push(SyntaxSpan { range, role });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_strictly_sorted(label: &str, slice: &[&str]) {
+        for w in slice.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "{label} is not strictly sorted: {:?} >= {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn all_binary_searched_tables_are_strictly_sorted() {
+        assert_strictly_sorted("KNOWN_SYNTECT_FALLBACK_EXTS", KNOWN_SYNTECT_FALLBACK_EXTS);
+        assert_strictly_sorted("SQL_CONTROL_FLOW", SQL_CONTROL_FLOW);
+        assert_strictly_sorted("SQL_KEYWORDS", SQL_KEYWORDS);
+        assert_strictly_sorted("SQL_TYPES", SQL_TYPES);
+        assert_strictly_sorted("SQL_CONSTANTS", SQL_CONSTANTS);
+
+        for lang in NativeLanguage::ALL_CODE_SPECS {
+            let spec = lang_spec(lang);
+            assert_strictly_sorted(&format!("{lang:?}.keywords"), spec.keywords);
+            assert_strictly_sorted(&format!("{lang:?}.control_flow"), spec.control_flow);
+            assert_strictly_sorted(&format!("{lang:?}.types"), spec.types);
+            assert_strictly_sorted(&format!("{lang:?}.constants"), spec.constants);
+        }
+    }
+
+    #[test]
+    fn unknown_extensions_never_match_known_syntect_table() {
+        for ext in ["bin", "parquet", "png", "jpg", "apk", "wav", "mp3", "exe", "unknownext"] {
+            assert!(
+                KNOWN_SYNTECT_FALLBACK_EXTS.binary_search(&ext).is_err(),
+                "binary/unknown ext `{ext}` must not be in KNOWN_SYNTECT_FALLBACK_EXTS"
+            );
+            assert_eq!(detect_language(Some(&format!("file.{ext}")), None), "plain");
+        }
+    }
 }

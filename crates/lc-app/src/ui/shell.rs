@@ -11,8 +11,10 @@
 //! - Floating `Ctrl+K` Command Palette, Tabbed Settings Modal, and subtle Toast banner.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable as _;
@@ -27,7 +29,8 @@ use lc_ai::{
     RiskSeverity, resolve_credential,
 };
 use lc_cli::LaunchRequest;
-use lc_core::{DiffKind, Locale, SessionKind, SessionProfile, ThemeId, VfsUri};
+use lc_core::{DiffKind, Locale, SessionKind, SessionProfile, SftpProfile, ThemeId, VfsUri};
+use lc_vfs::{SftpFs, VfsRouter};
 use uuid::Uuid;
 
 use crate::i18n::I18n;
@@ -54,12 +57,20 @@ use crate::ui::settings_dialog::{
     AiConnectionCheckState, SettingsAction, SettingsDialogState, render_settings_dialog,
 };
 use crate::ui::sqlite_view::SqliteView;
+use crate::ui::syntax_render::cached_supported_languages;
 use crate::ui::table_view::TableView;
 use crate::ui::text_diff_view::TextDiffView;
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
 use crate::ui::{
     LcButtonExt as _, brand_mark, hairline_h, hairline_v, icon_12, icon_14, keycap, status_dot,
 };
+
+/// Maximum retention age for materialized archive cache entries under `%TEMP%/LovelyCompare/vfs-cache`.
+const VFS_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum total disk footprint for `%TEMP%/LovelyCompare/vfs-cache` (512 MiB LRU cap).
+const VFS_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Uniform row height for the virtualized Left Dock AST Outline list.
+const AST_OUTLINE_ROW_HEIGHT_PX: f32 = 30.0;
 
 actions!(
     lovelycompare,
@@ -214,12 +225,14 @@ impl SessionViewEntity {
 pub struct LovelyCompareShell {
     pub workspace: WorkspaceState,
     pub colors: DiffThemeColors,
+    pub vfs_router: VfsRouter,
     pub focus_handle: FocusHandle,
     pub home_inputs: HomeInputs,
     pub command_palette: CommandPaletteState,
     pub settings_dialog: SettingsDialogState,
     pub git_panel: Entity<GitPanelView>,
     pub view_entities: HashMap<Uuid, SessionViewEntity>,
+    ast_scroll: UniformListScrollHandle,
     external_drag_active: bool,
     external_drag_paths: Vec<PathBuf>,
     view_subscriptions: HashMap<Uuid, Subscription>,
@@ -255,12 +268,14 @@ impl LovelyCompareShell {
         }
 
         let colors = apply_theme(workspace.theme(), cx);
+        let vfs_router = build_vfs_router_with_sftp_profiles(None, &workspace.config.sftp_profiles);
         let focus_handle = cx.focus_handle();
         let home_inputs = HomeInputs::new(window, cx);
         let command_palette = CommandPaletteState::new(workspace.locale(), window, cx);
-        let settings_dialog = SettingsDialogState::new(window, cx);
+        let settings_dialog = SettingsDialogState::new();
+        let ast_scroll = UniformListScrollHandle::new();
 
-        let rt = ViewRuntimeContext::from_workspace(&workspace, colors);
+        let rt = ViewRuntimeContext::from_workspace(&workspace, colors, vfs_router.clone());
         let git_panel = cx.new(|cx| GitPanelView::new(rt, window, cx));
         let git_sub = cx.subscribe_in(
             &git_panel,
@@ -294,12 +309,14 @@ impl LovelyCompareShell {
         let mut shell = Self {
             workspace,
             colors,
+            vfs_router,
             focus_handle,
             home_inputs,
             command_palette,
             settings_dialog,
             git_panel,
             view_entities: HashMap::new(),
+            ast_scroll,
             external_drag_active: false,
             external_drag_paths: Vec::new(),
             view_subscriptions: HashMap::new(),
@@ -307,7 +324,49 @@ impl LovelyCompareShell {
         };
 
         shell.apply_launch_request(launch, window, cx);
+        shell.ensure_git_panel_loaded_if_visible(cx);
+
+        // Spawn low-priority background maintenance:
+        // 1. Warm `lc_diff` `SyntaxSet` + language catalog off the UI thread so the first code
+        //    comparison tab opens with zero grammar-deserialization hitch.
+        let syntax_delay = if shell.workspace.active_tab().kind == TabKind::Home {
+            Duration::from_millis(120)
+        } else {
+            Duration::ZERO
+        };
+        let syntax_bg = cx.background_executor().clone();
+        cx.background_executor()
+            .spawn_with_priority(Priority::Low, async move {
+                if !syntax_delay.is_zero() {
+                    syntax_bg.timer(syntax_delay).await;
+                }
+                let _ = cached_supported_languages();
+            })
+            .detach();
+
+        // 2. Prune stale (>24h) and over-budget (>512 MiB LRU) entries from `%TEMP%/LovelyCompare/vfs-cache`.
+        let cache_bg = cx.background_executor().clone();
+        cx.background_executor()
+            .spawn_with_priority(Priority::Low, async move {
+                cache_bg.timer(Duration::from_millis(500)).await;
+                let _ = prune_vfs_cache_dir(
+                    &vfs_cache_root(),
+                    SystemTime::now(),
+                    VFS_CACHE_MAX_AGE,
+                    VFS_CACHE_MAX_BYTES,
+                );
+            })
+            .detach();
+
         shell
+    }
+
+    /// Lazily trigger `GitPanelView`'s initial repository discovery only when Left Dock is open
+    /// and showing the `Git` tab.
+    fn ensure_git_panel_loaded_if_visible(&self, cx: &mut Context<Self>) {
+        if self.workspace.left_dock_open && self.workspace.left_dock_tab == LeftDockTab::Git {
+            self.git_panel.update(cx, |v, cx| v.ensure_loaded(cx));
+        }
     }
 
     fn apply_launch_request(
@@ -427,7 +486,7 @@ impl LovelyCompareShell {
     }
 
     pub fn runtime_context(&self) -> ViewRuntimeContext {
-        ViewRuntimeContext::from_workspace(&self.workspace, self.colors)
+        ViewRuntimeContext::from_workspace(&self.workspace, self.colors, self.vfs_router.clone())
     }
 
     /// Instantiate the backing GPUI entity and subscribe to `ViewEvent` for a non-Home tab.
@@ -861,10 +920,12 @@ impl LovelyCompareShell {
             ShellCommand::ToggleLeftDock => {
                 self.workspace.left_dock_open = !self.workspace.left_dock_open;
                 let _ = self.workspace.persist_config();
+                self.ensure_git_panel_loaded_if_visible(cx);
             }
             ShellCommand::SetLeftDockTab(tab) => {
                 self.workspace.left_dock_open = true;
                 self.workspace.left_dock_tab = tab;
+                self.ensure_git_panel_loaded_if_visible(cx);
             }
             ShellCommand::ToggleBottomDock => {
                 self.workspace.bottom_dock_open = !self.workspace.bottom_dock_open;
@@ -913,6 +974,7 @@ impl LovelyCompareShell {
             ShellCommand::OpenGitQuickCompare => {
                 self.workspace.left_dock_open = true;
                 self.workspace.left_dock_tab = LeftDockTab::Git;
+                self.ensure_git_panel_loaded_if_visible(cx);
                 self.workspace.push_log(
                     LogLevel::Info,
                     i18n.pick("已打开 Git 快捷对比面板", "Opened Git Quick Compare panel"),
@@ -1432,8 +1494,16 @@ impl LovelyCompareShell {
                 self.settings_dialog.sync_inputs_to_draft(cx);
                 let new_theme = self.settings_dialog.draft_config.theme;
                 let new_locale = self.settings_dialog.draft_config.locale;
+                let sftp_changed = self.workspace.config.sftp_profiles
+                    != self.settings_dialog.draft_config.sftp_profiles;
                 self.workspace.config = self.settings_dialog.draft_config.clone();
                 self.workspace.format_rules = self.settings_dialog.draft_rules.clone();
+                if sftp_changed {
+                    self.vfs_router = build_vfs_router_with_sftp_profiles(
+                        Some(&self.vfs_router),
+                        &self.workspace.config.sftp_profiles,
+                    );
+                }
                 self.workspace.refresh_localized_tab_titles();
                 self.colors = apply_theme(new_theme, cx);
                 self.sync_all_views_runtime(cx);
@@ -1712,7 +1782,12 @@ impl LovelyCompareShell {
         ];
 
         let content: AnyElement = match active_tab {
-            LeftDockTab::Sessions => self.render_left_sessions_list(cx).into_any_element(),
+            LeftDockTab::Sessions => div()
+                .id("left-dock-sessions-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(self.render_left_sessions_list(cx))
+                .into_any_element(),
             LeftDockTab::Git => self.git_panel.clone().into_any_element(),
             LeftDockTab::Outline => self.render_left_ast_outline(cx).into_any_element(),
         };
@@ -1778,7 +1853,9 @@ impl LovelyCompareShell {
                 div()
                     .id("left-dock-body")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
                     .child(content),
             )
     }
@@ -1919,89 +1996,125 @@ impl LovelyCompareShell {
     fn render_left_ast_outline(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.colors;
         let i18n = self.i18n();
-        let active_uuid = self.workspace.active_tab().uuid;
-        let outline = &self.workspace.active_tab().ast_outline;
+        let outline_len = self.workspace.active_tab().ast_outline.len();
 
-        v_flex().p(px(10.)).gap(px(4.)).children(if outline.is_empty() {
-            vec![
-                v_flex()
-                    .p(px(8.))
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.text_secondary)
-                            .child(i18n.t("text.ast_outline")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c.text_muted)
-                            .child(i18n.pick(
-                                "打开代码文件对比后，此处将显示函数、结构体与类的语义变更列表",
-                                "Open a code comparison to inspect function, struct, and class AST changes",
-                            )),
-                    )
-                    .into_any_element(),
-            ]
-        } else {
-            outline
-                .iter()
-                .enumerate()
-                .map(|(ix, sym)| {
-                    let dot_color = match sym.diff_kind {
-                        DiffKind::Added => c.add_gutter,
-                        DiffKind::Removed => c.del_gutter,
-                        DiffKind::Modified => c.mod_gutter,
-                        DiffKind::Moved => c.move_gutter,
-                        DiffKind::Conflict => c.conflict_border,
-                        DiffKind::Unchanged => c.text_muted,
-                    };
-                    let jump_left = sym.left_line.or(Some(sym.line));
-                    let jump_right = sym.right_line;
-                    h_flex()
-                        .id(("ast-sym", ix))
-                        .h(px(28.))
-                        .px(px(8.))
-                        .gap(px(8.))
-                        .rounded(px(4.))
-                        .items_center()
-                        .justify_between()
-                        .hover(|s| s.bg(c.surface_hover))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(SessionViewEntity::TextDiff(tv)) =
-                                this.view_entities.get(&active_uuid)
-                            {
-                                tv.update(cx, |v, cx| v.jump_to_line(jump_left, jump_right, cx));
-                            }
-                        }))
+        if outline_len == 0 {
+            return v_flex()
+                .size_full()
+                .p(px(10.))
+                .gap(px(4.))
+                .child(
+                    v_flex()
+                        .p(px(8.))
+                        .gap(px(6.))
                         .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .overflow_hidden()
-                                .child(status_dot(dot_color))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c.text_primary)
-                                        .truncate()
-                                        .child(sym.name.clone()),
-                                ),
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_secondary)
+                                .child(i18n.t("text.ast_outline")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(c.text_muted)
-                                .flex_shrink_0()
-                                .child(format!("L{}", sym.line)),
-                        )
-                        .into_any_element()
-                })
-                .collect()
-        })
+                                .child(i18n.pick(
+                                    "打开代码文件对比后，此处将显示函数、结构体与类的语义变更列表",
+                                    "Open a code comparison to inspect function, struct, and class AST changes",
+                                )),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        div()
+            .size_full()
+            .px(px(6.))
+            .py(px(6.))
+            .overflow_hidden()
+            .child(
+                uniform_list(
+                    "left-ast-outline-list",
+                    outline_len,
+                    cx.processor(|this, range: Range<usize>, _window, cx| {
+                        let c = this.colors;
+                        let active_tab = this.workspace.active_tab();
+                        let active_uuid = active_tab.uuid;
+                        let outline = &active_tab.ast_outline;
+                        let mut rows = Vec::with_capacity(range.len());
+
+                        for ix in range {
+                            let Some(sym) = outline.get(ix) else {
+                                continue;
+                            };
+                            let dot_color = match sym.diff_kind {
+                                DiffKind::Added => c.add_gutter,
+                                DiffKind::Removed => c.del_gutter,
+                                DiffKind::Modified => c.mod_gutter,
+                                DiffKind::Moved => c.move_gutter,
+                                DiffKind::Conflict => c.conflict_border,
+                                DiffKind::Unchanged => c.text_muted,
+                            };
+                            let jump_left = sym.left_line.or(Some(sym.line));
+                            let jump_right = sym.right_line;
+                            rows.push(
+                                div()
+                                    .w_full()
+                                    .h(px(AST_OUTLINE_ROW_HEIGHT_PX))
+                                    .py(px(1.))
+                                    .child(
+                                        h_flex()
+                                            .id(("ast-sym", ix))
+                                            .w_full()
+                                            .h(px(AST_OUTLINE_ROW_HEIGHT_PX - 2.0))
+                                            .px(px(8.))
+                                            .gap(px(8.))
+                                            .rounded(px(4.))
+                                            .items_center()
+                                            .justify_between()
+                                            .hover(|s| s.bg(c.surface_hover))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(SessionViewEntity::TextDiff(tv)) =
+                                                    this.view_entities.get(&active_uuid)
+                                                {
+                                                    tv.update(cx, |v, cx| {
+                                                        v.jump_to_line(jump_left, jump_right, cx)
+                                                    });
+                                                }
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap(px(6.))
+                                                    .items_center()
+                                                    .overflow_hidden()
+                                                    .child(status_dot(dot_color))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(c.text_primary)
+                                                            .truncate()
+                                                            .child(sym.name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c.text_muted)
+                                                    .flex_shrink_0()
+                                                    .child(format!("L{}", sym.line)),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        rows
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.ast_scroll),
+            )
+            .into_any_element()
     }
 
     fn render_bottom_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3195,6 +3308,131 @@ impl Render for LovelyCompareShell {
     }
 }
 
+/// Build or update a shared [`VfsRouter`] with configured SFTP profiles while keeping
+/// [`SftpFs`] lazily uninitialized when no profiles exist and preserving warm archive TOC/file
+/// caches (`ZipFs`, `TarFs`, `SevenZFs`, `RarFs`, `GitFs`) across SFTP config updates.
+fn build_vfs_router_with_sftp_profiles(
+    existing: Option<&VfsRouter>,
+    profiles: &[SftpProfile],
+) -> VfsRouter {
+    match existing {
+        None => {
+            let router = VfsRouter::new();
+            if !profiles.is_empty() {
+                let sftp = router.sftp();
+                for profile in profiles {
+                    sftp.register_profile(profile.clone());
+                }
+            }
+            router
+        }
+        Some(prev) => {
+            if profiles.is_empty() && !prev.is_sftp_initialized() {
+                return prev.clone();
+            }
+            let sftp = SftpFs::new();
+            for profile in profiles {
+                sftp.register_profile(profile.clone());
+            }
+            prev.clone().with_sftp(Arc::new(sftp))
+        }
+    }
+}
+
+/// Default on-disk directory where virtual archive entries are materialized for local-path views.
+pub fn vfs_cache_root() -> PathBuf {
+    std::env::temp_dir()
+        .join("LovelyCompare")
+        .join("vfs-cache")
+}
+
+/// Prune expired entries (`age > max_age`) and enforce an LRU total-size cap (`max_bytes`)
+/// inside `cache_root`, removing emptied subdirectories afterwards.
+///
+/// Returns `(removed_files, removed_bytes)`. Never follows symlinks.
+pub fn prune_vfs_cache_dir(
+    cache_root: &Path,
+    now: SystemTime,
+    max_age: Duration,
+    max_bytes: u64,
+) -> (usize, u64) {
+    if !cache_root.is_dir() {
+        return (0, 0);
+    }
+
+    let mut stack = vec![cache_root.to_path_buf()];
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut survivors: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut removed_files: usize = 0;
+    let mut removed_bytes: u64 = 0;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                subdirs.push(path.clone());
+                stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let size = meta.len();
+            let last_used = match (meta.accessed().ok(), meta.modified().ok()) {
+                (Some(a), Some(m)) => a.max(m),
+                (Some(a), None) => a,
+                (None, Some(m)) => m,
+                (None, None) => SystemTime::UNIX_EPOCH,
+            };
+            let age = now.duration_since(last_used).unwrap_or(Duration::ZERO);
+            if age > max_age {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed_files += 1;
+                    removed_bytes = removed_bytes.saturating_add(size);
+                }
+            } else {
+                total_bytes = total_bytes.saturating_add(size);
+                survivors.push((path, size, last_used));
+            }
+        }
+    }
+
+    // Enforce LRU total-size cap (evict oldest-used files first).
+    if total_bytes > max_bytes {
+        survivors.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        for (path, size, _) in survivors {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(size);
+                removed_files += 1;
+                removed_bytes = removed_bytes.saturating_add(size);
+            }
+        }
+    }
+
+    // Clean up now-empty cache hash subdirectories (deepest first).
+    for dir in subdirs.into_iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    (removed_files, removed_bytes)
+}
+
 /// Determine the default target side when external paths are dropped on non-canvas window chrome
 /// (titlebar, left dock, or status bar) outside the split L / R drop zones.
 pub fn smart_fallback_drop_side(
@@ -3273,10 +3511,15 @@ pub fn parse_initial_locale(raw: &str) -> Option<Locale> {
 
 #[cfg(test)]
 mod tests {
-    use lc_core::{Locale, ThemeId};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use lc_core::{Locale, SftpAuthKind, SftpProfile, ThemeId};
+    use uuid::Uuid;
 
     use super::{
-        parse_initial_locale, parse_initial_tab, parse_initial_theme, smart_fallback_drop_side,
+        build_vfs_router_with_sftp_profiles, parse_initial_locale, parse_initial_tab,
+        parse_initial_theme, prune_vfs_cache_dir, smart_fallback_drop_side,
     };
     use crate::state::{DropSide, TabKind};
 
@@ -3338,5 +3581,71 @@ mod tests {
         assert_eq!(parse_initial_locale("zh-CN"), Some(Locale::ZhCn));
         assert_eq!(parse_initial_locale("en-US"), Some(Locale::EnUs));
         assert_eq!(parse_initial_locale("fr"), None);
+    }
+
+    #[test]
+    fn shared_vfs_router_preserves_archive_caches_and_lazy_sftp() {
+        let initial = build_vfs_router_with_sftp_profiles(None, &[]);
+        assert!(!initial.is_sftp_initialized());
+
+        let profile = SftpProfile {
+            id: "prod".into(),
+            name: "prod".into(),
+            host: "example.com".into(),
+            port: 22,
+            username: "deploy".into(),
+            default_path: "/".into(),
+            auth: SftpAuthKind::Agent,
+            use_ssh_config: false,
+        };
+        let updated = build_vfs_router_with_sftp_profiles(Some(&initial), &[profile]);
+        assert!(updated.is_sftp_initialized());
+        assert!(Arc::ptr_eq(initial.zip(), updated.zip()));
+        assert!(Arc::ptr_eq(initial.tar(), updated.tar()));
+        assert!(Arc::ptr_eq(initial.seven_z(), updated.seven_z()));
+        assert!(Arc::ptr_eq(initial.rar(), updated.rar()));
+    }
+
+    #[test]
+    fn prune_vfs_cache_dir_enforces_ttl_and_lru_size_cap() {
+        let root = std::env::temp_dir().join(format!("lc-vfs-cache-test-{}", Uuid::new_v4()));
+        let bucket_a = root.join("aaaa");
+        let bucket_b = root.join("bbbb");
+        std::fs::create_dir_all(&bucket_a).unwrap();
+        std::fs::create_dir_all(&bucket_b).unwrap();
+
+        let file_old = bucket_a.join("old.bin");
+        std::fs::write(&file_old, vec![1u8; 1024]).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        let file_new = bucket_b.join("new.bin");
+        std::fs::write(&file_new, vec![2u8; 1024]).unwrap();
+
+        // 1. LRU size cap (1500 B) evicts oldest file while preserving newest file + removing empty dir.
+        let now = SystemTime::now();
+        let (removed, bytes) =
+            prune_vfs_cache_dir(&root, now, Duration::from_secs(3600), 1500);
+        assert_eq!(removed, 1);
+        assert_eq!(bytes, 1024);
+        assert!(!file_old.exists());
+        assert!(!bucket_a.exists());
+        assert!(file_new.exists());
+
+        // 2. TTL eviction (> 24h) removes remaining file when clock advances past max_age.
+        let future = now + Duration::from_secs(25 * 3600);
+        let (removed_ttl, bytes_ttl) =
+            prune_vfs_cache_dir(&root, future, Duration::from_secs(24 * 3600), u64::MAX);
+        assert_eq!(removed_ttl, 1);
+        assert_eq!(bytes_ttl, 1024);
+        assert!(!file_new.exists());
+        assert!(!bucket_b.exists());
+
+        // 3. Missing directory is a clean no-op.
+        let missing = root.join("does-not-exist");
+        assert_eq!(
+            prune_vfs_cache_dir(&missing, future, Duration::from_secs(60), 1024),
+            (0, 0)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

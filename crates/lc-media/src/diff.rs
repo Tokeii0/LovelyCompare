@@ -12,9 +12,10 @@ use crate::MediaResult;
 use crate::analysis::{
     AudioDiffSegment, AudioFingerprint, AudioLoudnessStats, AudioRgbaImage,
     DEFAULT_SPECTROGRAM_HEIGHT, DEFAULT_SPECTROGRAM_WIDTH, DEFAULT_WAVEFORM_BINS, SpectrogramData,
-    WaveformTrack, build_waveform_track, compute_audio_fingerprint, compute_loudness_stats,
-    compute_spectral_cosine_similarity, compute_stft_spectrogram, compute_waveform_correlation,
-    detect_diff_segments, fingerprint_similarity, render_spectrogram_diff_heatmap, resample_linear,
+    WaveformTrack, analyze_pcm_pair_fused, compute_audio_fingerprint, compute_loudness_stats,
+    compute_spectral_cosine_similarity_linear, compute_stft_spectrogram_with_linear,
+    detect_diff_segments_from_frame_rms, fingerprint_similarity, render_spectrogram_diff_heatmap,
+    resample_linear,
 };
 use crate::decoder::{AudioMetadata, AudioTags, DecodedAudio, decode_audio_bytes, decode_audio_file};
 
@@ -103,8 +104,14 @@ pub fn compare_audio_files_with_options(
     right: impl AsRef<Path>,
     options: &AudioCompareOptions,
 ) -> MediaResult<AudioCompareReport> {
-    let left_decoded = decode_audio_file(left)?;
-    let right_decoded = decode_audio_file(right)?;
+    let left_path = left.as_ref();
+    let right_path = right.as_ref();
+    let (left_res, right_res) = rayon::join(
+        || decode_audio_file(left_path),
+        || decode_audio_file(right_path),
+    );
+    let left_decoded = left_res?;
+    let right_decoded = right_res?;
     Ok(compare_decoded_audio(&left_decoded, &right_decoded, options))
 }
 
@@ -132,8 +139,14 @@ pub fn compare_audio_bytes_with_options(
     right_bytes: &[u8],
     options: &AudioCompareOptions,
 ) -> MediaResult<AudioCompareReport> {
-    let left_decoded = decode_audio_bytes(left_name, left_bytes)?;
-    let right_decoded = decode_audio_bytes(right_name, right_bytes)?;
+    let left_name = left_name.into();
+    let right_name = right_name.into();
+    let (left_res, right_res) = rayon::join(
+        || decode_audio_bytes(left_name, left_bytes),
+        || decode_audio_bytes(right_name, right_bytes),
+    );
+    let left_decoded = left_res?;
+    let right_decoded = right_res?;
     Ok(compare_decoded_audio(&left_decoded, &right_decoded, options))
 }
 
@@ -143,69 +156,87 @@ pub fn compare_decoded_audio(
     right: &DecodedAudio,
     options: &AudioCompareOptions,
 ) -> AudioCompareReport {
-    let left_loudness = compute_loudness_stats(&left.samples);
-    let right_loudness = compute_loudness_stats(&right.samples);
-
     // Synchronize sample rate onto Left's rate when tracks differ so STFT & waveform line up in time.
     let target_rate = left.metadata.sample_rate.max(1);
-    let aligned_right_owned: Option<Vec<f32>> = if right.metadata.sample_rate != target_rate {
-        Some(resample_linear(
-            &right.samples,
-            right.metadata.sample_rate,
-            target_rate,
-        ))
-    } else {
-        None
-    };
+    let (raw_right_loudness, aligned_right_owned): (Option<AudioLoudnessStats>, Option<Vec<f32>>) =
+        if right.metadata.sample_rate != target_rate {
+            let (rl, resampled) = rayon::join(
+                || compute_loudness_stats(&right.samples),
+                || resample_linear(&right.samples, right.metadata.sample_rate, target_rate),
+            );
+            (Some(rl), Some(resampled))
+        } else {
+            (None, None)
+        };
     let left_samples: &[f32] = &left.samples;
     let right_samples: &[f32] = aligned_right_owned.as_deref().unwrap_or(&right.samples);
 
     let common_len = left_samples.len().max(right_samples.len());
-    let left_waveform = build_waveform_track(
-        left_samples,
-        common_len,
-        target_rate,
-        options.waveform_bins,
-    );
-    let right_waveform = build_waveform_track(
-        right_samples,
-        common_len,
-        target_rate,
-        options.waveform_bins,
+    let spec_width = options.spectrogram_width.max(1);
+
+    // Run fused single-pass PCM scan concurrently with parallel Left/Right STFT computations.
+    let (fused, (left_stft, right_stft)) = rayon::join(
+        || {
+            analyze_pcm_pair_fused(
+                left_samples,
+                right_samples,
+                target_rate,
+                options.waveform_bins,
+                spec_width,
+            )
+        },
+        || {
+            rayon::join(
+                || {
+                    compute_stft_spectrogram_with_linear(
+                        left_samples,
+                        common_len,
+                        target_rate,
+                        options.spectrogram_width,
+                        options.spectrogram_height,
+                    )
+                },
+                || {
+                    compute_stft_spectrogram_with_linear(
+                        right_samples,
+                        common_len,
+                        target_rate,
+                        options.spectrogram_width,
+                        options.spectrogram_height,
+                    )
+                },
+            )
+        },
     );
 
-    let left_spectrogram = compute_stft_spectrogram(
-        left_samples,
-        common_len,
-        target_rate,
-        options.spectrogram_width,
-        options.spectrogram_height,
-    );
-    let right_spectrogram = compute_stft_spectrogram(
-        right_samples,
-        common_len,
-        target_rate,
-        options.spectrogram_width,
-        options.spectrogram_height,
-    );
+    let left_loudness = fused.left_loudness;
+    let right_loudness = raw_right_loudness.unwrap_or(fused.aligned_right_loudness);
+    let left_waveform = fused.left_waveform;
+    let right_waveform = fused.right_waveform;
+    let waveform_correlation = fused.waveform_correlation;
+
+    let left_spectrogram = left_stft.spectrogram;
+    let right_spectrogram = right_stft.spectrogram;
 
     let heatmap = render_spectrogram_diff_heatmap(&left_spectrogram, &right_spectrogram);
     let left_fingerprint = compute_audio_fingerprint(&left_spectrogram);
     let right_fingerprint = compute_audio_fingerprint(&right_spectrogram);
     let fp_sim = fingerprint_similarity(&left_fingerprint, &right_fingerprint);
-    let spectral_similarity =
-        compute_spectral_cosine_similarity(&left_spectrogram, &right_spectrogram);
-    let waveform_correlation = compute_waveform_correlation(left_samples, right_samples);
+    let spectral_similarity = compute_spectral_cosine_similarity_linear(
+        &left_stft.linear_magnitudes,
+        &right_stft.linear_magnitudes,
+    );
 
     let rms_delta_db = right_loudness.rms_db - left_loudness.rms_db;
     let peak_delta_db = right_loudness.peak_db - left_loudness.peak_db;
     let duration_delta_secs = right.metadata.duration_secs - left.metadata.duration_secs;
 
-    let diff_segments = detect_diff_segments(
-        left_samples,
-        right_samples,
+    let diff_segments = detect_diff_segments_from_frame_rms(
+        &fused.frame_rms,
+        fused.global_rms,
         &left_spectrogram,
         &right_spectrogram,
+        common_len,
         target_rate,
         options.segment_delta_db_threshold,
     );

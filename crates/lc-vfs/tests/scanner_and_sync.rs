@@ -607,3 +607,145 @@ fn benchmark_10000_files_parallel_timestamp_and_blake3_scan() {
         b3_res.counts.right_only
     );
 }
+
+#[test]
+fn sync_batched_zip_mirror_and_streaming_archive_to_local_transfer() {
+    use lc_vfs::{VfsRouter, compare_folders_with_router};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("src_tree");
+    fs::create_dir_all(src_dir.join("sub")).unwrap();
+    for i in 0..25u32 {
+        fs::write(
+            src_dir.join(format!("sub/file_{i:02}.txt")),
+            format!("synced content #{i:02}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(src_dir.join("keep.txt"), b"updated keep payload").unwrap();
+
+    // Create target ZIP with 1 outdated file and an orphan implicit directory (`orphan_dir/old.txt`).
+    let target_zip = dir.path().join("target.zip");
+    {
+        use std::io::Write as _;
+        let mut w = ZipWriter::new(fs::File::create(&target_zip).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("keep.txt", opts).unwrap();
+        w.write_all(b"old keep").unwrap();
+        w.start_file("orphan_dir/old.txt", opts).unwrap();
+        w.write_all(b"orphan to delete").unwrap();
+        w.finish().unwrap();
+    }
+
+    let router = VfsRouter::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let left_uri = VfsUri::from_local_path(&src_dir);
+    let right_uri = VfsUri::zip(&target_zip, "");
+
+    let cmp = compare_folders_with_router(
+        &left_uri,
+        &right_uri,
+        &router,
+        &ScanOptions::default()
+            .with_mode(ComparisonMode::BinaryBlake3)
+            .with_gitignore(false),
+        |_| {},
+        &cancel,
+    )
+    .unwrap();
+
+    let mirror_opts = SyncOptions {
+        direction: SyncDirection::MirrorLeftToRight,
+        use_trash: false,
+        require_dry_run_preview: true,
+        preserve_timestamps: true,
+        delete_orphans: true,
+    };
+    let mut plan = plan_sync(&cmp.root, &mirror_opts);
+    plan.confirm_preview();
+
+    let report = execute_sync(&plan, &router, &router, &mirror_opts, |_| {}, &cancel).unwrap();
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.copied, 25);
+    assert_eq!(report.updated, 1);
+    assert!(report.deleted >= 1);
+
+    // Re-compare after single-repack batch sync: ZERO differences!
+    let after = compare_folders_with_router(
+        &left_uri,
+        &right_uri,
+        &router,
+        &ScanOptions::default()
+            .with_mode(ComparisonMode::BinaryBlake3)
+            .with_gitignore(false),
+        |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(after.counts.total_differences(), 0);
+    assert_eq!(after.counts.same, 26);
+
+    // Streaming archive -> local directory sync (exercises `open_read -> write_stream` + atomic update).
+    let dst_dir = dir.path().join("dst_tree");
+    fs::create_dir_all(&dst_dir).unwrap();
+    fs::write(dst_dir.join("keep.txt"), b"stale local file").unwrap();
+
+    let cmp2 = compare_folders_with_router(
+        &right_uri,
+        &VfsUri::from_local_path(&dst_dir),
+        &router,
+        &ScanOptions::default()
+            .with_mode(ComparisonMode::BinaryBlake3)
+            .with_gitignore(false),
+        |_| {},
+        &cancel,
+    )
+    .unwrap();
+    let mut plan2 = plan_sync(&cmp2.root, &mirror_opts);
+    plan2.confirm_preview();
+    let rep2 = execute_sync(&plan2, &router, &router, &mirror_opts, |_| {}, &cancel).unwrap();
+    assert_eq!(rep2.failed, 0);
+    assert_eq!(rep2.copied, 25);
+    assert_eq!(rep2.updated, 1);
+    assert_eq!(
+        fs::read(dst_dir.join("keep.txt")).unwrap(),
+        b"updated keep payload"
+    );
+
+    // Binary probe in `RulesBasedText` mode distinguishes identical & differing binary files via streaming.
+    let bin_l = dir.path().join("bin_l");
+    let bin_r = dir.path().join("bin_r");
+    fs::create_dir_all(&bin_l).unwrap();
+    fs::create_dir_all(&bin_r).unwrap();
+    let mut big_a = vec![0x5Au8; 32 * 1024];
+    big_a[16] = 0x00; // NUL byte in first 8 KiB probe
+    let mut big_b = big_a.clone();
+    big_b[24 * 1024] = 0xFF; // differs AFTER 8 KiB probe!
+    fs::write(bin_l.join("same.bin"), &big_a).unwrap();
+    fs::write(bin_r.join("same.bin"), &big_a).unwrap();
+    fs::write(bin_l.join("diff.bin"), &big_a).unwrap();
+    fs::write(bin_r.join("diff.bin"), &big_b).unwrap();
+
+    let rules_cmp = compare_folders(
+        &VfsUri::from_local_path(&bin_l),
+        &VfsUri::from_local_path(&bin_r),
+        &router,
+        &router,
+        &ScanOptions::default()
+            .with_mode(ComparisonMode::RulesBasedText)
+            .with_gitignore(false),
+        |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        rules_cmp.root.find_by_path("same.bin").unwrap().status,
+        ItemStatus::Equal
+    );
+    assert_eq!(
+        rules_cmp.root.find_by_path("diff.bin").unwrap().status,
+        ItemStatus::BinaryDifferent
+    );
+}

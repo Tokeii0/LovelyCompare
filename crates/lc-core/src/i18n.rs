@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 /// Supported UI locales in LovelyCompare.
@@ -439,18 +442,30 @@ const TRANSLATIONS: &[(&str, &str, &str)] = &[
     ("watch.paused", "监听已暂停", "Watch Paused"),
 ];
 
-/// Look up a localized string for `locale` and `key`.
-/// Falls back to `key` itself (or static empty lookup helper) when unknown.
-pub fn tr(locale: Locale, key: &str) -> &'static str {
-    for &(k, zh, en) in TRANSLATIONS {
-        if k == key {
-            return match locale {
-                Locale::ZhCn => zh,
-                Locale::EnUs => en,
-            };
+static TRANSLATION_MAP: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> =
+    OnceLock::new();
+
+#[inline]
+fn translation_map() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
+    TRANSLATION_MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity(TRANSLATIONS.len());
+        for &(key, zh, en) in TRANSLATIONS {
+            map.entry(key).or_insert((zh, en));
         }
+        map
+    })
+}
+
+/// Look up a localized string for `locale` and `key` in O(1) time.
+/// Returns `""` when unknown (see [`tr_or_key`] for key fallback).
+pub fn tr(locale: Locale, key: &str) -> &'static str {
+    match translation_map().get(key) {
+        Some(&(zh, en)) => match locale {
+            Locale::ZhCn => zh,
+            Locale::EnUs => en,
+        },
+        None => "",
     }
-    ""
 }
 
 /// Look up a localized string, returning `key` itself as an owned fallback if unknown.
@@ -493,6 +508,9 @@ mod tests {
         assert_eq!(Locale::EnUs.toggle(), Locale::ZhCn);
         assert_eq!(tr(Locale::ZhCn, "session.text_merge"), "三路合并");
         assert_eq!(tr(Locale::EnUs, "session.text_merge"), "3-Way Merge");
+        assert_eq!(tr(Locale::ZhCn, "unknown.key"), "");
+        assert_eq!(tr(Locale::EnUs, "unknown.key"), "");
         assert_eq!(tr_or_key(Locale::EnUs, "unknown.key"), "unknown.key");
+        assert_eq!(translation_map().len(), TRANSLATIONS.len());
     }
 }

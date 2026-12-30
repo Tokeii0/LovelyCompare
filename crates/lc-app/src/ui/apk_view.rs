@@ -20,6 +20,8 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -41,8 +43,8 @@ use uuid::Uuid;
 use crate::state::{FocusedLineDetail, TabKind};
 use crate::theme::DiffThemeColors;
 use crate::ui::diff_scrollbar::{
-    DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
-    segments_from_diff_kinds, segments_from_statuses,
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
+    render_diff_scrollbar, segments_from_diff_kinds, segments_from_statuses,
 };
 use crate::ui::file_picker::{FileFilter, pick_file_async, pick_folder_async};
 use crate::ui::syntax_render::build_styled_code_line;
@@ -57,6 +59,7 @@ const MANIFEST_ROW_HEIGHT_PX: f32 = 22.0;
 const SMALI_ROW_HEIGHT_PX: f32 = 22.0;
 const DEX_ROW_HEIGHT_PX: f32 = 28.0;
 const FILE_ROW_HEIGHT_PX: f32 = 34.0;
+const SEARCH_DEBOUNCE_MS: u64 = 140;
 
 const APK_PICK_FILTERS: &[FileFilter] = &[
     FileFilter::new(
@@ -126,13 +129,17 @@ struct PreparedSmaliDiff {
     diff_result: DiffResult,
     left_syntax: Vec<Vec<SyntaxSpan>>,
     right_syntax: Vec<Vec<SyntaxSpan>>,
+    smali_segments: Arc<[DiffTrackSegment]>,
 }
 
 struct PreparedApkReport {
     report: ApkCompareReport,
     manifest_diff_result: DiffResult,
+    manifest_segments: Arc<[DiffTrackSegment]>,
     left_xml_syntax: Vec<Vec<SyntaxSpan>>,
     right_xml_syntax: Vec<Vec<SyntaxSpan>>,
+    default_method_diff_idx: Option<usize>,
+    initial_smali_diff: Option<PreparedSmaliDiff>,
     is_demo: bool,
     left_disk_path: Option<PathBuf>,
     right_disk_path: Option<PathBuf>,
@@ -166,19 +173,29 @@ pub struct ApkView {
 
     report: Option<ApkCompareReport>,
     manifest_diff_result: Option<DiffResult>,
+    cached_manifest_segments: Arc<[DiffTrackSegment]>,
     left_xml_syntax: Vec<Vec<SyntaxSpan>>,
     right_xml_syntax: Vec<Vec<SyntaxSpan>>,
     selected_manifest_row: Option<usize>,
 
     filtered_dex_rows: Vec<DexDisplayRow>,
+    cached_dex_segments: Arc<[DiffTrackSegment]>,
+    selected_dex_visible_ix: Option<usize>,
     filtered_file_indices: Vec<usize>,
+    cached_files_segments: Arc<[DiffTrackSegment]>,
 
     selected_method_diff_idx: Option<usize>,
     smali_panel_expanded: bool,
     smali_diff_result: Option<DiffResult>,
+    cached_smali_segments: Arc<[DiffTrackSegment]>,
     left_smali_syntax: Vec<Vec<SyntaxSpan>>,
     right_smali_syntax: Vec<Vec<SyntaxSpan>>,
     selected_smali_row: Option<usize>,
+    is_loading_smali: bool,
+
+    dex_search_gen: u64,
+    file_search_gen: u64,
+    smali_diff_gen: u64,
 
     manifest_scroll: UniformListScrollHandle,
     manifest_scrollbar_state: DiffScrollbarState,
@@ -256,21 +273,29 @@ impl ApkView {
         let sub_dex_search = cx.subscribe_in(
             &dex_search_input,
             window,
-            |this, _, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+            |this, _, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
                     this.rebuild_dex_rows(cx);
                     cx.notify();
                 }
+                InputEvent::Change => {
+                    this.schedule_dex_search_rebuild(cx);
+                }
+                _ => {}
             },
         );
         let sub_file_search = cx.subscribe_in(
             &file_search_input,
             window,
-            |this, _, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+            |this, _, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
                     this.rebuild_file_indices(cx);
                     cx.notify();
                 }
+                InputEvent::Change => {
+                    this.schedule_file_search_rebuild(cx);
+                }
+                _ => {}
             },
         );
 
@@ -298,17 +323,26 @@ impl ApkView {
             right_disk_path: None,
             report: None,
             manifest_diff_result: None,
+            cached_manifest_segments: Arc::from([]),
             left_xml_syntax: Vec::new(),
             right_xml_syntax: Vec::new(),
             selected_manifest_row: None,
             filtered_dex_rows: Vec::new(),
+            cached_dex_segments: Arc::from([]),
+            selected_dex_visible_ix: None,
             filtered_file_indices: Vec::new(),
+            cached_files_segments: Arc::from([]),
             selected_method_diff_idx: None,
             smali_panel_expanded: true,
             smali_diff_result: None,
+            cached_smali_segments: Arc::from([]),
             left_smali_syntax: Vec::new(),
             right_smali_syntax: Vec::new(),
             selected_smali_row: None,
+            is_loading_smali: false,
+            dex_search_gen: 0,
+            file_search_gen: 0,
+            smali_diff_gen: 0,
             manifest_scroll: UniformListScrollHandle::new(),
             manifest_scrollbar_state: DiffScrollbarState::new(),
             dex_scroll: UniformListScrollHandle::new(),
@@ -635,27 +669,68 @@ impl ApkView {
         });
     }
 
+    fn update_selected_dex_visible_ix(&mut self) {
+        self.selected_dex_visible_ix = self.selected_method_diff_idx.and_then(|sel| {
+            self.filtered_dex_rows.iter().position(|row| match row {
+                DexDisplayRow::ClassHeader {
+                    method_diff_idx, ..
+                }
+                | DexDisplayRow::MemberDelta {
+                    method_diff_idx, ..
+                } => *method_diff_idx == Some(sel),
+            })
+        });
+    }
+
     fn select_method_diff(&mut self, method_idx: Option<usize>, cx: &mut Context<Self>) {
+        if self.selected_method_diff_idx == method_idx
+            && (self.smali_diff_result.is_some() || self.is_loading_smali)
+        {
+            return;
+        }
         self.selected_method_diff_idx = method_idx;
         self.selected_smali_row = None;
+        self.update_selected_dex_visible_ix();
+        self.smali_diff_gen = self.smali_diff_gen.wrapping_add(1);
+        let generation = self.smali_diff_gen;
 
-        let prepared = method_idx
+        self.smali_diff_result = None;
+        self.left_smali_syntax.clear();
+        self.right_smali_syntax.clear();
+        self.cached_smali_segments = Arc::from([]);
+
+        let method = method_idx
             .and_then(|idx| self.report.as_ref()?.dex_diff.method_diffs.get(idx))
-            .map(prepare_smali_method_diff);
+            .cloned();
 
-        match prepared {
-            Some(p) => {
-                self.smali_diff_result = Some(p.diff_result);
-                self.left_smali_syntax = p.left_syntax;
-                self.right_smali_syntax = p.right_syntax;
-            }
-            None => {
-                self.smali_diff_result = None;
-                self.left_smali_syntax.clear();
-                self.right_smali_syntax.clear();
-            }
-        }
+        let Some(method) = method else {
+            self.is_loading_smali = false;
+            cx.notify();
+            return;
+        };
+
+        self.is_loading_smali = true;
         cx.notify();
+
+        let bg = cx
+            .background_executor()
+            .spawn(async move { prepare_smali_method_diff(&method) });
+
+        cx.spawn(async move |this, cx| {
+            let prepared = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.smali_diff_gen != generation {
+                    return;
+                }
+                view.is_loading_smali = false;
+                view.smali_diff_result = Some(prepared.diff_result);
+                view.left_smali_syntax = prepared.left_syntax;
+                view.right_smali_syntax = prepared.right_syntax;
+                view.cached_smali_segments = prepared.smali_segments;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_prepared_report(&mut self, prepared: PreparedApkReport, cx: &mut Context<Self>) {
@@ -665,6 +740,7 @@ impl ApkView {
         self.left_xml_syntax = prepared.left_xml_syntax;
         self.right_xml_syntax = prepared.right_xml_syntax;
         self.manifest_diff_result = Some(prepared.manifest_diff_result);
+        self.cached_manifest_segments = prepared.manifest_segments;
         let is_dex_only_pack = prepared.report.left.manifest.is_none()
             && prepared.report.right.manifest.is_none()
             && (prepared.report.dex_diff.left_class_count > 0
@@ -672,13 +748,28 @@ impl ApkView {
         if is_dex_only_pack {
             self.active_tab = ApkSubTab::DexClasses;
         }
-        let default_method_idx = pick_default_method_diff_idx(&prepared.report.dex_diff);
         self.report = Some(prepared.report);
         self.selected_manifest_row = None;
 
+        // Apply precomputed default Smali diff from background thread & cancel any stale Smali job.
+        self.smali_diff_gen = self.smali_diff_gen.wrapping_add(1);
+        self.is_loading_smali = false;
+        self.selected_method_diff_idx = prepared.default_method_diff_idx;
+        self.selected_smali_row = None;
+        if let Some(p) = prepared.initial_smali_diff {
+            self.smali_diff_result = Some(p.diff_result);
+            self.left_smali_syntax = p.left_syntax;
+            self.right_smali_syntax = p.right_syntax;
+            self.cached_smali_segments = p.smali_segments;
+        } else {
+            self.smali_diff_result = None;
+            self.left_smali_syntax.clear();
+            self.right_smali_syntax.clear();
+            self.cached_smali_segments = Arc::from([]);
+        }
+
         self.rebuild_dex_rows(cx);
         self.rebuild_file_indices(cx);
-        self.select_method_diff(default_method_idx, cx);
         self.emit_status_and_ai(cx);
 
         if let Some(report) = &self.report {
@@ -796,7 +887,44 @@ impl ApkView {
         });
     }
 
+    fn schedule_dex_search_rebuild(&mut self, cx: &mut Context<Self>) {
+        self.dex_search_gen = self.dex_search_gen.wrapping_add(1);
+        let generation = self.dex_search_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.dex_search_gen != generation {
+                    return;
+                }
+                view.rebuild_dex_rows(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_file_search_rebuild(&mut self, cx: &mut Context<Self>) {
+        self.file_search_gen = self.file_search_gen.wrapping_add(1);
+        let generation = self.file_search_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.file_search_gen != generation {
+                    return;
+                }
+                view.rebuild_file_indices(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn rebuild_dex_rows(&mut self, cx: &App) {
+        self.dex_search_gen = self.dex_search_gen.wrapping_add(1);
         let query = self
             .dex_search_input
             .read(cx)
@@ -805,12 +933,27 @@ impl ApkView {
             .to_ascii_lowercase();
         let Some(report) = &self.report else {
             self.filtered_dex_rows.clear();
+            self.cached_dex_segments = Arc::from([]);
+            self.selected_dex_visible_ix = None;
             return;
         };
         self.filtered_dex_rows = flatten_dex_rows(&report.dex_diff, self.dex_filter, &query);
+        let dex_count = self.filtered_dex_rows.len();
+        self.cached_dex_segments = segments_from_statuses(
+            dex_count,
+            self.filtered_dex_rows.iter().map(|row| match row {
+                DexDisplayRow::ClassHeader { kind, .. }
+                | DexDisplayRow::MemberDelta { kind, .. } => {
+                    DiffTrackKind::from_diff_kind(*kind)
+                }
+            }),
+        )
+        .into();
+        self.update_selected_dex_visible_ix();
     }
 
     fn rebuild_file_indices(&mut self, cx: &App) {
+        self.file_search_gen = self.file_search_gen.wrapping_add(1);
         let query = self
             .file_search_input
             .read(cx)
@@ -819,6 +962,7 @@ impl ApkView {
             .to_ascii_lowercase();
         let Some(report) = &self.report else {
             self.filtered_file_indices.clear();
+            self.cached_files_segments = Arc::from([]);
             return;
         };
         self.filtered_file_indices = report
@@ -846,11 +990,23 @@ impl ApkView {
             })
             .map(|(ix, _)| ix)
             .collect();
+
+        let file_count = self.filtered_file_indices.len();
+        self.cached_files_segments = segments_from_statuses(
+            file_count,
+            self.filtered_file_indices.iter().map(|&idx| {
+                report
+                    .entries
+                    .get(idx)
+                    .and_then(|e| DiffTrackKind::from_diff_kind(e.status))
+            }),
+        )
+        .into();
     }
 
     fn export_report(&self, format: ExportFormat, cx: &mut Context<Self>) {
         let i18n = self.rt.i18n();
-        let Some(report) = &self.report else {
+        let Some(report) = self.report.clone() else {
             cx.emit(ViewEvent::Toast {
                 is_error: true,
                 message: i18n
@@ -860,26 +1016,13 @@ impl ApkView {
             return;
         };
 
-        let (ext, content_res) = match format {
-            ExportFormat::Html => (
-                "html",
-                Ok(export_apk_html(report, self.rt.theme_id, self.rt.locale)),
-            ),
-            ExportFormat::Markdown => ("md", Ok(export_apk_markdown(report))),
-            ExportFormat::Json => ("json", export_apk_json(report)),
+        let theme_id = self.rt.theme_id;
+        let locale = self.rt.locale;
+        let ext = match format {
+            ExportFormat::Html => "html",
+            ExportFormat::Markdown => "md",
+            ExportFormat::Json => "json",
         };
-
-        let content = match content_res {
-            Ok(c) => c,
-            Err(err) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: format!("Export serialization failed: {err}"),
-                });
-                return;
-            }
-        };
-
         let pkg_slug = report
             .right
             .manifest
@@ -888,32 +1031,54 @@ impl ApkView {
             .map(|m| m.package.replace(['.', '/', '\\', ' '], "_"))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "apk_forensic".to_string());
-
         let out_path = std::env::temp_dir().join(format!(
             "lovelycompare_apk_{pkg_slug}_{}.{ext}",
             chrono::Local::now().format("%Y%m%d_%H%M%S")
         ));
 
-        match std::fs::write(&out_path, content) {
-            Ok(()) => {
-                let msg = format!(
-                    "{}: {}",
-                    i18n.pick("已导出 APK 报告", "Exported APK report"),
-                    out_path.display()
-                );
-                cx.emit(ViewEvent::LogOperation(msg.clone()));
-                cx.emit(ViewEvent::Toast {
-                    is_error: false,
-                    message: msg,
-                });
-            }
-            Err(err) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: format!("Export write failed: {err}"),
-                });
-            }
-        }
+        let bg = cx.background_executor().spawn(async move {
+            let content_res: Result<String, String> = match format {
+                ExportFormat::Html => Ok(export_apk_html(&report, theme_id, locale)),
+                ExportFormat::Markdown => Ok(export_apk_markdown(&report)),
+                ExportFormat::Json => {
+                    export_apk_json(&report).map_err(|e| format!("Export serialization failed: {e}"))
+                }
+            };
+            content_res
+                .and_then(|content| {
+                    std::fs::write(&out_path, content)
+                        .map_err(|e| format!("Export write failed: {e}"))
+                })
+                .map(|()| out_path)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                let i18n = this.rt.i18n();
+                match res {
+                    Ok(out_path) => {
+                        let msg = format!(
+                            "{}: {}",
+                            i18n.pick("已导出 APK 报告", "Exported APK report"),
+                            out_path.display()
+                        );
+                        cx.emit(ViewEvent::LogOperation(msg.clone()));
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: msg,
+                        });
+                    }
+                    Err(err) => {
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: err,
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn ensure_zip_backing_paths(&mut self) -> Result<(PathBuf, PathBuf), String> {
@@ -2115,16 +2280,6 @@ impl ApkView {
             .child(hairline_h(&c))
             // Virtualized side-by-side XML diff pane + wide diff-overview scrollbar
             .child({
-                let manifest_segments = self
-                    .manifest_diff_result
-                    .as_ref()
-                    .map(|d| {
-                        segments_from_diff_kinds(
-                            xml_row_count,
-                            d.rows.iter().map(|r| (r.kind, false)),
-                        )
-                    })
-                    .unwrap_or_default();
                 let cursor_ratio = self.selected_manifest_row.and_then(|ix| {
                     (xml_row_count > 0)
                         .then(|| ((ix as f32 + 0.5) / xml_row_count as f32).clamp(0.0, 1.0))
@@ -2156,7 +2311,7 @@ impl ApkView {
                         &self.manifest_scrollbar_state,
                         xml_row_count,
                         MANIFEST_ROW_HEIGHT_PX,
-                        manifest_segments,
+                        self.cached_manifest_segments.clone(),
                         cursor_ratio,
                         &c,
                         cx,
@@ -2504,28 +2659,9 @@ impl ApkView {
                             .into_any_element()
                     } else {
                         let dex_count = self.filtered_dex_rows.len();
-                        let dex_segments = segments_from_statuses(
-                            dex_count,
-                            self.filtered_dex_rows.iter().map(|row| match row {
-                                DexDisplayRow::ClassHeader { kind, .. }
-                                | DexDisplayRow::MemberDelta { kind, .. } => {
-                                    DiffTrackKind::from_diff_kind(*kind)
-                                }
-                            }),
-                        );
-                        let cursor_ratio = self.selected_method_diff_idx.and_then(|sel| {
-                            self.filtered_dex_rows
-                                .iter()
-                                .position(|row| match row {
-                                    DexDisplayRow::ClassHeader {
-                                        method_diff_idx, ..
-                                    }
-                                    | DexDisplayRow::MemberDelta {
-                                        method_diff_idx, ..
-                                    } => *method_diff_idx == Some(sel),
-                                })
-                                .map(|ix| ((ix as f32 + 0.5) / dex_count as f32).clamp(0.0, 1.0))
-                        });
+                        let cursor_ratio = self
+                            .selected_dex_visible_ix
+                            .map(|ix| ((ix as f32 + 0.5) / dex_count as f32).clamp(0.0, 1.0));
                         h_flex()
                             .size_full()
                             .overflow_hidden()
@@ -2550,7 +2686,7 @@ impl ApkView {
                                 &self.dex_scrollbar_state,
                                 dex_count,
                                 DEX_ROW_HEIGHT_PX,
-                                dex_segments,
+                                self.cached_dex_segments.clone(),
                                 cursor_ratio,
                                 &c,
                                 cx,
@@ -2845,22 +2981,19 @@ impl ApkView {
                                     .justify_center()
                                     .text_xs()
                                     .text_color(c.text_muted)
-                                    .child(i18n.pick(
-                                        "点击上方任意新增/删除/修改方法以查看 Smali 反汇编对比（抽象/Native 方法无字节码）",
-                                        "Select any added/removed/modified method above to view Smali disassembly diff (abstract/native methods have no bytecode)",
-                                    ))
-                                    .into_any_element()
-                            } else {
-                                let smali_segments = self
-                                    .smali_diff_result
-                                    .as_ref()
-                                    .map(|d| {
-                                        segments_from_diff_kinds(
-                                            smali_row_count,
-                                            d.rows.iter().map(|r| (r.kind, false)),
+                                    .child(if self.is_loading_smali {
+                                        i18n.pick(
+                                            "正在生成 Smali 反汇编与语法高亮对比…",
+                                            "Computing Smali disassembly & syntax diff...",
+                                        )
+                                    } else {
+                                        i18n.pick(
+                                            "点击上方任意新增/删除/修改方法以查看 Smali 反汇编对比（抽象/Native 方法无字节码）",
+                                            "Select any added/removed/modified method above to view Smali disassembly diff (abstract/native methods have no bytecode)",
                                         )
                                     })
-                                    .unwrap_or_default();
+                                    .into_any_element()
+                            } else {
                                 let cursor_ratio = self.selected_smali_row.and_then(|ix| {
                                     (smali_row_count > 0).then(|| {
                                         ((ix as f32 + 0.5) / smali_row_count as f32).clamp(0.0, 1.0)
@@ -2894,7 +3027,7 @@ impl ApkView {
                                         &self.smali_scrollbar_state,
                                         smali_row_count,
                                         SMALI_ROW_HEIGHT_PX,
-                                        smali_segments,
+                                        self.cached_smali_segments.clone(),
                                         cursor_ratio,
                                         &c,
                                         cx,
@@ -3549,15 +3682,6 @@ impl ApkView {
             // Virtualized archive entries list + wide diff-overview scrollbar
             .child({
                 let file_count = self.filtered_file_indices.len();
-                let file_segments = segments_from_statuses(
-                    file_count,
-                    self.filtered_file_indices.iter().map(|&idx| {
-                        self.report
-                            .as_ref()
-                            .and_then(|r| r.entries.get(idx))
-                            .and_then(|e| DiffTrackKind::from_diff_kind(e.status))
-                    }),
-                );
                 h_flex()
                     .flex_1()
                     .w_full()
@@ -3585,7 +3709,7 @@ impl ApkView {
                         &self.files_scrollbar_state,
                         file_count,
                         FILE_ROW_HEIGHT_PX,
-                        file_segments,
+                        self.cached_files_segments.clone(),
                         None,
                         &c,
                         cx,
@@ -3923,16 +4047,28 @@ fn prepare_apk_report(
         .unwrap_or("<!-- Right AndroidManifest.xml unavailable -->");
 
     let manifest_diff_result = diff_text_default(left_xml, right_xml);
+    let manifest_segments = segments_from_diff_kinds(
+        manifest_diff_result.rows.len(),
+        manifest_diff_result.rows.iter().map(|r| (r.kind, false)),
+    )
+    .into();
     let left_lines: Vec<&str> = left_xml.lines().collect();
     let right_lines: Vec<&str> = right_xml.lines().collect();
     let left_xml_syntax = highlight_lines("xml", &left_lines);
     let right_xml_syntax = highlight_lines("xml", &right_lines);
+    let default_method_diff_idx = pick_default_method_diff_idx(&report.dex_diff);
+    let initial_smali_diff = default_method_diff_idx
+        .and_then(|idx| report.dex_diff.method_diffs.get(idx))
+        .map(prepare_smali_method_diff);
 
     PreparedApkReport {
         report,
         manifest_diff_result,
+        manifest_segments,
         left_xml_syntax,
         right_xml_syntax,
+        default_method_diff_idx,
+        initial_smali_diff,
         is_demo,
         left_disk_path,
         right_disk_path,
@@ -3994,6 +4130,11 @@ fn prepare_smali_method_diff(method: &DexMethodDiff) -> PreparedSmaliDiff {
     let left_text = method.left_smali.as_deref().unwrap_or("");
     let right_text = method.right_smali.as_deref().unwrap_or("");
     let diff_result = diff_text_default(left_text, right_text);
+    let smali_segments = segments_from_diff_kinds(
+        diff_result.rows.len(),
+        diff_result.rows.iter().map(|r| (r.kind, false)),
+    )
+    .into();
     let left_lines: Vec<&str> = left_text.lines().collect();
     let right_lines: Vec<&str> = right_text.lines().collect();
     let left_syntax = highlight_lines("smali", &left_lines);
@@ -4002,6 +4143,7 @@ fn prepare_smali_method_diff(method: &DexMethodDiff) -> PreparedSmaliDiff {
         diff_result,
         left_syntax,
         right_syntax,
+        smali_segments,
     }
 }
 

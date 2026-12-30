@@ -81,8 +81,8 @@ pub use jar::{
 };
 pub use report::{export_binary_html, export_binary_json, export_binary_markdown};
 pub use strings::{
-    ExtractedString, IocKind, MAX_SHARED_STRINGS, StringEncoding, StringsConfig, StringsDiff,
-    StringsSummary, classify_ioc, diff_strings, extract_strings,
+    ExtractedString, IocKind, MAX_SHARED_STRINGS, StringEncoding, StringsAccumulator,
+    StringsConfig, StringsDiff, StringsSummary, classify_ioc, diff_strings, extract_strings,
 };
 
 #[cfg(test)]

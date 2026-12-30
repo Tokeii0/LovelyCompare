@@ -20,6 +20,7 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -40,7 +41,8 @@ use uuid::Uuid;
 use crate::state::{FocusedLineDetail, TabKind};
 use crate::theme::DiffThemeColors;
 use crate::ui::diff_scrollbar::{
-    DiffScrollbarState, DiffTrackKind, render_diff_scrollbar, segments_from_statuses,
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, render_diff_scrollbar,
+    segments_from_statuses,
 };
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::view_bridge::{ViewEvent, ViewRuntimeContext};
@@ -151,7 +153,9 @@ pub struct DocView {
 
     report: Option<DocCompareReport>,
     filtered_block_indices: Vec<usize>,
+    cached_blocks_segments: Arc<[DiffTrackSegment]>,
     selected_block_idx: Option<usize>,
+    selected_block_visible_ix: Option<usize>,
 
     blocks_scroll: UniformListScrollHandle,
     blocks_scrollbar_state: DiffScrollbarState,
@@ -233,7 +237,9 @@ impl DocView {
             right_disk_path: None,
             report: None,
             filtered_block_indices: Vec::new(),
+            cached_blocks_segments: Arc::from([]),
             selected_block_idx: None,
+            selected_block_visible_ix: None,
             blocks_scroll: UniformListScrollHandle::new(),
             blocks_scrollbar_state: DiffScrollbarState::new(),
             _subscriptions: vec![sub_left, sub_right],
@@ -542,9 +548,17 @@ impl DocView {
         }
     }
 
+    fn update_selected_block_visible_ix(&mut self) {
+        self.selected_block_visible_ix = self
+            .selected_block_idx
+            .and_then(|sel| self.filtered_block_indices.iter().position(|&idx| idx == sel));
+    }
+
     fn rebuild_filtered_blocks(&mut self) {
         self.filtered_block_indices.clear();
         let Some(report) = &self.report else {
+            self.cached_blocks_segments = Arc::from([]);
+            self.selected_block_visible_ix = None;
             return;
         };
         for (idx, block) in report.block_diffs.iter().enumerate() {
@@ -564,10 +578,25 @@ impl DocView {
                 self.filtered_block_indices.push(idx);
             }
         }
+        let row_count = self.filtered_block_indices.len();
+        self.cached_blocks_segments = segments_from_statuses(
+            row_count,
+            self.filtered_block_indices.iter().map(|&idx| {
+                report.block_diffs.get(idx).and_then(|bd| match bd.status {
+                    DocBlockStatus::Added => Some(DiffTrackKind::Added),
+                    DocBlockStatus::Removed => Some(DiffTrackKind::Removed),
+                    DocBlockStatus::Modified => Some(DiffTrackKind::Modified),
+                    DocBlockStatus::Equal => None,
+                })
+            }),
+        )
+        .into();
+        self.update_selected_block_visible_ix();
     }
 
     fn select_block(&mut self, block_idx: usize, cx: &mut Context<Self>) {
         self.selected_block_idx = Some(block_idx);
+        self.update_selected_block_visible_ix();
         let Some(report) = &self.report else {
             return;
         };
@@ -678,7 +707,7 @@ impl DocView {
 
     fn export_report(&self, format: ExportFormat, window: &Window, cx: &mut Context<Self>) {
         let i18n = self.rt.i18n();
-        let Some(report) = &self.report else {
+        let Some(report) = self.report.clone() else {
             cx.emit(ViewEvent::Toast {
                 is_error: true,
                 message: i18n
@@ -688,25 +717,12 @@ impl DocView {
             return;
         };
 
-        let (ext, filters, content_res) = match format {
-            ExportFormat::Html => (
-                "html",
-                HTML_SAVE_FILTERS,
-                Ok(export_doc_html(report, self.rt.theme_id, self.rt.locale)),
-            ),
-            ExportFormat::Markdown => ("md", MD_SAVE_FILTERS, Ok(export_doc_markdown(report))),
-            ExportFormat::Json => ("json", JSON_SAVE_FILTERS, export_doc_json(report)),
-        };
-
-        let content = match content_res {
-            Ok(c) => c,
-            Err(err) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: format!("Export serialization failed: {err}"),
-                });
-                return;
-            }
+        let theme_id = self.rt.theme_id;
+        let locale = self.rt.locale;
+        let (ext, filters) = match format {
+            ExportFormat::Html => ("html", HTML_SAVE_FILTERS),
+            ExportFormat::Markdown => ("md", MD_SAVE_FILTERS),
+            ExportFormat::Json => ("json", JSON_SAVE_FILTERS),
         };
 
         let default_name = format!(
@@ -721,28 +737,47 @@ impl DocView {
             filters,
             window,
             cx,
-            move |this, path, _window, cx| {
-                let i18n = this.rt.i18n();
-                match std::fs::write(&path, &content) {
-                    Ok(()) => {
-                        let msg = format!(
-                            "{}: {}",
-                            i18n.pick("已导出文档取证报告", "Exported document report"),
-                            path.display()
-                        );
-                        cx.emit(ViewEvent::LogOperation(msg.clone()));
-                        cx.emit(ViewEvent::Toast {
-                            is_error: false,
-                            message: msg,
-                        });
-                    }
-                    Err(err) => {
-                        cx.emit(ViewEvent::Toast {
-                            is_error: true,
-                            message: format!("Export write failed: {err}"),
-                        });
-                    }
-                }
+            move |_this, path, _window, cx| {
+                let bg = cx.background_executor().spawn(async move {
+                    let content_res: Result<String, String> = match format {
+                        ExportFormat::Html => Ok(export_doc_html(&report, theme_id, locale)),
+                        ExportFormat::Markdown => Ok(export_doc_markdown(&report)),
+                        ExportFormat::Json => export_doc_json(&report).map_err(|e| e.to_string()),
+                    };
+                    content_res
+                        .and_then(|content| {
+                            std::fs::write(&path, &content)
+                                .map_err(|e| format!("Export write failed: {e}"))
+                        })
+                        .map(|()| path)
+                });
+                cx.spawn(async move |this, cx| {
+                    let res = bg.await;
+                    let _ = this.update(cx, |this, cx| {
+                        let i18n = this.rt.i18n();
+                        match res {
+                            Ok(path) => {
+                                let msg = format!(
+                                    "{}: {}",
+                                    i18n.pick("已导出文档取证报告", "Exported document report"),
+                                    path.display()
+                                );
+                                cx.emit(ViewEvent::LogOperation(msg.clone()));
+                                cx.emit(ViewEvent::Toast {
+                                    is_error: false,
+                                    message: msg,
+                                });
+                            }
+                            Err(err) => {
+                                cx.emit(ViewEvent::Toast {
+                                    is_error: true,
+                                    message: err,
+                                });
+                            }
+                        }
+                    });
+                })
+                .detach();
             },
         );
     }
@@ -1455,26 +1490,9 @@ impl DocView {
                     )
                     .into_any_element()
             } else {
-                let block_segments = segments_from_statuses(
-                    row_count,
-                    self.filtered_block_indices.iter().map(|&idx| {
-                        self.report
-                            .as_ref()
-                            .and_then(|r| r.block_diffs.get(idx))
-                            .and_then(|bd| match bd.status {
-                                DocBlockStatus::Added => Some(DiffTrackKind::Added),
-                                DocBlockStatus::Removed => Some(DiffTrackKind::Removed),
-                                DocBlockStatus::Modified => Some(DiffTrackKind::Modified),
-                                DocBlockStatus::Equal => None,
-                            })
-                    }),
-                );
-                let cursor_ratio = self.selected_block_idx.and_then(|sel| {
-                    self.filtered_block_indices
-                        .iter()
-                        .position(|&idx| idx == sel)
-                        .map(|pos| ((pos as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0))
-                });
+                let cursor_ratio = self
+                    .selected_block_visible_ix
+                    .map(|pos| ((pos as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0));
                 h_flex()
                     .flex_1()
                     .min_h_0()
@@ -1502,7 +1520,7 @@ impl DocView {
                         &self.blocks_scrollbar_state,
                         row_count,
                         BLOCK_CARD_HEIGHT_PX,
-                        block_segments,
+                        self.cached_blocks_segments.clone(),
                         cursor_ratio,
                         &c,
                         cx,

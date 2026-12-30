@@ -1,5 +1,6 @@
 //! Language-aware, rename-resistant canonical tokenizer with exact 1-based line tracking.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use lc_diff::ast_diff::AstLanguage;
@@ -11,6 +12,25 @@ pub const CANON_IDENT: &str = "$ID";
 pub const CANON_STRING: &str = "$STR";
 /// Canonical placeholder substituted for numeric literals when canonicalization is enabled.
 pub const CANON_NUMBER: &str = "$NUM";
+
+/// Static ASCII printable lookup string (`0x21..=0x7E`) so single-byte operators and punctuation
+/// borrow `&'static str` with zero heap allocations.
+const ASCII_PRINTABLE: &str = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+#[inline]
+fn ascii_char_static_str(b: u8) -> Option<&'static str> {
+    if (0x21..=0x7E).contains(&b) {
+        let idx = (b - 0x21) as usize;
+        Some(&ASCII_PRINTABLE[idx..idx + 1])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn to_u32(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
 
 /// Recognized programming and markup languages for comment stripping, keyword preservation, and AST parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
@@ -265,24 +285,40 @@ pub enum TokenKind {
     Whitespace,
 }
 
-/// A single canonicalized token with exact 1-based source line coordinates.
+/// A single compact canonicalized token with exact 1-based source line coordinates.
+///
+/// Stores `canonical` as `Cow<'static, str>` (zero heap allocations for `$ID`/`$STR`/`$NUM`,
+/// keywords, operators, and ASCII punctuation) and slices raw lexemes on demand from the owning
+/// document's `source` buffer via [`SourceToken::raw`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceToken {
     /// Canonical representation used for fingerprinting (e.g. `$ID`, `$STR`, `$NUM`, or preserved keyword/op).
-    pub canonical: String,
-    /// Original raw source lexeme.
-    pub raw: String,
+    pub canonical: Cow<'static, str>,
     pub kind: TokenKind,
     /// 1-based starting line number (inclusive).
-    pub line: usize,
+    pub line: u32,
     /// 1-based ending line number (inclusive).
-    pub end_line: usize,
+    pub end_line: u32,
     /// 1-based starting column (character offset within `line`).
-    pub column: usize,
+    pub column: u32,
     /// Byte offset start in the source UTF-8 buffer.
-    pub byte_start: usize,
+    pub byte_start: u32,
     /// Byte offset end (exclusive) in the source UTF-8 buffer.
-    pub byte_end: usize,
+    pub byte_end: u32,
+}
+
+impl SourceToken {
+    /// Slice the original raw source lexeme directly from `source` with zero heap allocation.
+    #[inline]
+    pub fn raw<'a>(&self, source: &'a str) -> &'a str {
+        let start = (self.byte_start as usize).min(source.len());
+        let end = (self.byte_end as usize).min(source.len());
+        if start <= end && source.is_char_boundary(start) && source.is_char_boundary(end) {
+            &source[start..end]
+        } else {
+            ""
+        }
+    }
 }
 
 /// Options governing tokenization & canonicalization.
@@ -314,7 +350,7 @@ pub fn tokenize(
     let mut i: usize = 0;
     let mut line: usize = 1;
     let mut col: usize = 1;
-    let mut tokens = Vec::with_capacity(len / 4);
+    let mut tokens = Vec::with_capacity(len / 5);
 
     while i < len {
         let b = bytes[i];
@@ -324,8 +360,10 @@ pub fn tokenize(
             let start = i;
             let start_line = line;
             let start_col = col;
+            let mut has_newline = false;
             while i < len && bytes[i].is_ascii_whitespace() {
                 if bytes[i] == b'\n' {
+                    has_newline = true;
                     line += 1;
                     col = 1;
                 } else {
@@ -334,21 +372,19 @@ pub fn tokenize(
                 i += 1;
             }
             if !options.ignore_whitespace {
-                let raw = source[start..i].to_string();
-                let canonical = if raw.contains('\n') {
-                    "$NL".to_string()
+                let canonical = if has_newline {
+                    Cow::Borrowed("$NL")
                 } else {
-                    "$WS".to_string()
+                    Cow::Borrowed("$WS")
                 };
                 tokens.push(SourceToken {
                     canonical,
-                    raw,
                     kind: TokenKind::Whitespace,
-                    line: start_line,
-                    end_line: line,
-                    column: start_col,
-                    byte_start: start,
-                    byte_end: i,
+                    line: to_u32(start_line),
+                    end_line: to_u32(line),
+                    column: to_u32(start_col),
+                    byte_start: to_u32(start),
+                    byte_end: to_u32(i),
                 });
             }
             continue;
@@ -365,16 +401,14 @@ pub fn tokenize(
                 col += 1;
             }
             if !options.ignore_comments {
-                let raw = source[start..i].to_string();
                 tokens.push(SourceToken {
-                    canonical: normalize_comment(&raw),
-                    raw,
+                    canonical: Cow::Owned(normalize_comment(&source[start..i])),
                     kind: TokenKind::Comment,
-                    line: start_line,
-                    end_line: line,
-                    column: start_col,
-                    byte_start: start,
-                    byte_end: i,
+                    line: to_u32(start_line),
+                    end_line: to_u32(line),
+                    column: to_u32(start_col),
+                    byte_start: to_u32(start),
+                    byte_end: to_u32(i),
                 });
             }
             continue;
@@ -409,16 +443,14 @@ pub fn tokenize(
                 }
             }
             if !options.ignore_comments {
-                let raw = source[start..i].to_string();
                 tokens.push(SourceToken {
-                    canonical: normalize_comment(&raw),
-                    raw,
+                    canonical: Cow::Owned(normalize_comment(&source[start..i])),
                     kind: TokenKind::Comment,
-                    line: start_line,
-                    end_line: line,
-                    column: start_col,
-                    byte_start: start,
-                    byte_end: i,
+                    line: to_u32(start_line),
+                    end_line: to_u32(line),
+                    column: to_u32(start_col),
+                    byte_start: to_u32(start),
+                    byte_end: to_u32(i),
                 });
             }
             continue;
@@ -437,16 +469,14 @@ pub fn tokenize(
                 col += 1;
             }
             if !options.ignore_comments {
-                let raw = source[start..i].to_string();
                 tokens.push(SourceToken {
-                    canonical: normalize_comment(&raw),
-                    raw,
+                    canonical: Cow::Owned(normalize_comment(&source[start..i])),
                     kind: TokenKind::Comment,
-                    line: start_line,
-                    end_line: line,
-                    column: start_col,
-                    byte_start: start,
-                    byte_end: i,
+                    line: to_u32(start_line),
+                    end_line: to_u32(line),
+                    column: to_u32(start_col),
+                    byte_start: to_u32(start),
+                    byte_end: to_u32(i),
                 });
             }
             continue;
@@ -468,16 +498,14 @@ pub fn tokenize(
                 col += 1;
             }
             if !options.ignore_comments {
-                let raw = source[start..i].to_string();
                 tokens.push(SourceToken {
-                    canonical: normalize_comment(&raw),
-                    raw,
+                    canonical: Cow::Owned(normalize_comment(&source[start..i])),
                     kind: TokenKind::Comment,
-                    line: start_line,
-                    end_line: line,
-                    column: start_col,
-                    byte_start: start,
-                    byte_end: i,
+                    line: to_u32(start_line),
+                    end_line: to_u32(line),
+                    column: to_u32(start_col),
+                    byte_start: to_u32(start),
+                    byte_end: to_u32(i),
                 });
             }
             continue;
@@ -508,16 +536,14 @@ pub fn tokenize(
                 i += 1;
             }
             if !options.ignore_comments {
-                let raw = source[start..i].to_string();
                 tokens.push(SourceToken {
-                    canonical: normalize_comment(&raw),
-                    raw,
+                    canonical: Cow::Owned(normalize_comment(&source[start..i])),
                     kind: TokenKind::Comment,
-                    line: start_line,
-                    end_line: line,
-                    column: start_col,
-                    byte_start: start,
-                    byte_end: i,
+                    line: to_u32(start_line),
+                    end_line: to_u32(line),
+                    column: to_u32(start_col),
+                    byte_start: to_u32(start),
+                    byte_end: to_u32(i),
                 });
             }
             continue;
@@ -533,21 +559,19 @@ pub fn tokenize(
             let start_col = col;
             advance_line_col(&bytes[start..end_idx], &mut line, &mut col);
             i = end_idx;
-            let raw = source[start..i].to_string();
             let canonical = if options.canonicalize_identifiers {
-                CANON_STRING.to_string()
+                Cow::Borrowed(CANON_STRING)
             } else {
-                raw.clone()
+                Cow::Owned(source[start..i].to_string())
             };
             tokens.push(SourceToken {
                 canonical,
-                raw,
                 kind: TokenKind::StringLiteral,
-                line: start_line,
-                end_line: line,
-                column: start_col,
-                byte_start: start,
-                byte_end: i,
+                line: to_u32(start_line),
+                end_line: to_u32(line),
+                column: to_u32(start_col),
+                byte_start: to_u32(start),
+                byte_end: to_u32(i),
             });
             continue;
         }
@@ -588,21 +612,19 @@ pub fn tokenize(
                 }
                 i += 1;
             }
-            let raw = source[start..i].to_string();
             let canonical = if options.canonicalize_identifiers {
-                CANON_STRING.to_string()
+                Cow::Borrowed(CANON_STRING)
             } else {
-                raw.clone()
+                Cow::Owned(source[start..i].to_string())
             };
             tokens.push(SourceToken {
                 canonical,
-                raw,
                 kind: TokenKind::StringLiteral,
-                line: start_line,
-                end_line: line,
-                column: start_col,
-                byte_start: start,
-                byte_end: i,
+                line: to_u32(start_line),
+                end_line: to_u32(line),
+                column: to_u32(start_col),
+                byte_start: to_u32(start),
+                byte_end: to_u32(i),
             });
             continue;
         }
@@ -654,21 +676,19 @@ pub fn tokenize(
                 }
                 i += 1;
             }
-            let raw = source[start..i].to_string();
             let canonical = if options.canonicalize_identifiers {
-                CANON_STRING.to_string()
+                Cow::Borrowed(CANON_STRING)
             } else {
-                raw.clone()
+                Cow::Owned(source[start..i].to_string())
             };
             tokens.push(SourceToken {
                 canonical,
-                raw,
                 kind: TokenKind::StringLiteral,
-                line: start_line,
-                end_line: line,
-                column: start_col,
-                byte_start: start,
-                byte_end: i,
+                line: to_u32(start_line),
+                end_line: to_u32(line),
+                column: to_u32(start_col),
+                byte_start: to_u32(start),
+                byte_end: to_u32(i),
             });
             continue;
         }
@@ -682,21 +702,19 @@ pub fn tokenize(
                     let start_col = col;
                     advance_line_col(&bytes[start..end_idx], &mut line, &mut col);
                     i = end_idx;
-                    let raw = source[start..i].to_string();
                     let canonical = if options.canonicalize_identifiers {
-                        CANON_STRING.to_string()
+                        Cow::Borrowed(CANON_STRING)
                     } else {
-                        raw.clone()
+                        Cow::Owned(source[start..i].to_string())
                     };
                     tokens.push(SourceToken {
                         canonical,
-                        raw,
                         kind: TokenKind::StringLiteral,
-                        line: start_line,
-                        end_line: line,
-                        column: start_col,
-                        byte_start: start,
-                        byte_end: i,
+                        line: to_u32(start_line),
+                        end_line: to_u32(line),
+                        column: to_u32(start_col),
+                        byte_start: to_u32(start),
+                        byte_end: to_u32(i),
                     });
                     continue;
                 }
@@ -711,26 +729,24 @@ pub fn tokenize(
                         i += 1;
                         col += 1;
                     }
-                    let raw = source[start..i].to_string();
-                    let is_static = raw == "'static" || raw == "'_";
-                    let canonical = if is_static || !options.canonicalize_identifiers {
-                        raw.clone()
+                    let raw_slice = &source[start..i];
+                    let (kind, canonical) = if raw_slice == "'static" {
+                        (TokenKind::Keyword, Cow::Borrowed("'static"))
+                    } else if raw_slice == "'_" {
+                        (TokenKind::Keyword, Cow::Borrowed("'_"))
+                    } else if !options.canonicalize_identifiers {
+                        (TokenKind::Identifier, Cow::Owned(raw_slice.to_string()))
                     } else {
-                        "'$LT".to_string()
+                        (TokenKind::Identifier, Cow::Borrowed("'$LT"))
                     };
                     tokens.push(SourceToken {
                         canonical,
-                        raw,
-                        kind: if is_static {
-                            TokenKind::Keyword
-                        } else {
-                            TokenKind::Identifier
-                        },
-                        line: start_line,
-                        end_line: line,
-                        column: start_col,
-                        byte_start: start,
-                        byte_end: i,
+                        kind,
+                        line: to_u32(start_line),
+                        end_line: to_u32(line),
+                        column: to_u32(start_col),
+                        byte_start: to_u32(start),
+                        byte_end: to_u32(i),
                     });
                     continue;
                 }
@@ -760,21 +776,19 @@ pub fn tokenize(
                     i += 1;
                     col += 1;
                 }
-                let raw = source[start..i].to_string();
                 let canonical = if options.canonicalize_identifiers {
-                    CANON_STRING.to_string()
+                    Cow::Borrowed(CANON_STRING)
                 } else {
-                    raw.clone()
+                    Cow::Owned(source[start..i].to_string())
                 };
                 tokens.push(SourceToken {
                     canonical,
-                    raw,
                     kind: TokenKind::StringLiteral,
-                    line: start_line,
-                    end_line: line,
-                    column: start_col,
-                    byte_start: start,
-                    byte_end: i,
+                    line: to_u32(start_line),
+                    end_line: to_u32(line),
+                    column: to_u32(start_col),
+                    byte_start: to_u32(start),
+                    byte_end: to_u32(i),
                 });
                 continue;
             }
@@ -833,21 +847,19 @@ pub fn tokenize(
                 i += 1;
                 col += 1;
             }
-            let raw = source[start..i].to_string();
             let canonical = if options.canonicalize_identifiers {
-                CANON_NUMBER.to_string()
+                Cow::Borrowed(CANON_NUMBER)
             } else {
-                raw.clone()
+                Cow::Owned(source[start..i].to_string())
             };
             tokens.push(SourceToken {
                 canonical,
-                raw,
                 kind: TokenKind::NumberLiteral,
-                line: start_line,
-                end_line: line,
-                column: start_col,
-                byte_start: start,
-                byte_end: i,
+                line: to_u32(start_line),
+                end_line: to_u32(line),
+                column: to_u32(start_col),
+                byte_start: to_u32(start),
+                byte_end: to_u32(i),
             });
             continue;
         }
@@ -867,26 +879,22 @@ pub fn tokenize(
                 i += 1;
                 col += 1;
             }
-            let raw = source[start..i].to_string();
-            let kw = is_keyword(language, &raw);
-            let canonical = if kw || !options.canonicalize_identifiers {
-                raw.clone()
+            let raw_slice = &source[start..i];
+            let (kind, canonical) = if let Some(kw) = lookup_keyword(language, raw_slice) {
+                (TokenKind::Keyword, Cow::Borrowed(kw))
+            } else if options.canonicalize_identifiers {
+                (TokenKind::Identifier, Cow::Borrowed(CANON_IDENT))
             } else {
-                CANON_IDENT.to_string()
+                (TokenKind::Identifier, Cow::Owned(raw_slice.to_string()))
             };
             tokens.push(SourceToken {
                 canonical,
-                raw,
-                kind: if kw {
-                    TokenKind::Keyword
-                } else {
-                    TokenKind::Identifier
-                },
-                line: start_line,
-                end_line: line,
-                column: start_col,
-                byte_start: start,
-                byte_end: i,
+                kind,
+                line: to_u32(start_line),
+                end_line: to_u32(line),
+                column: to_u32(start_col),
+                byte_start: to_u32(start),
+                byte_end: to_u32(i),
             });
             continue;
         }
@@ -895,7 +903,16 @@ pub fn tokenize(
         let ch = next_char(source, i);
         let is_ident_start = ch.is_alphabetic()
             || ch == '_'
-            || (ch == '$' && matches!(language, SourceLanguage::Php | SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx | SourceLanguage::Java | SourceLanguage::Kotlin));
+            || (ch == '$'
+                && matches!(
+                    language,
+                    SourceLanguage::Php
+                        | SourceLanguage::JavaScript
+                        | SourceLanguage::TypeScript
+                        | SourceLanguage::Tsx
+                        | SourceLanguage::Java
+                        | SourceLanguage::Kotlin
+                ));
 
         if is_ident_start {
             let start = i;
@@ -908,7 +925,15 @@ pub fn tokenize(
                 let c = next_char(source, i);
                 let cont = c.is_alphanumeric()
                     || c == '_'
-                    || (c == '$' && matches!(language, SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx | SourceLanguage::Java | SourceLanguage::Kotlin))
+                    || (c == '$'
+                        && matches!(
+                            language,
+                            SourceLanguage::JavaScript
+                                | SourceLanguage::TypeScript
+                                | SourceLanguage::Tsx
+                                | SourceLanguage::Java
+                                | SourceLanguage::Kotlin
+                        ))
                     || (language == SourceLanguage::Smali
                         && matches!(c, '-' | '/')
                         && i + 1 < len
@@ -920,30 +945,23 @@ pub fn tokenize(
                 col += 1;
             }
 
-            let raw = source[start..i].to_string();
-            let kw = is_keyword(language, &raw);
-            let (kind, canonical) = if kw {
-                let norm_kw = if language == SourceLanguage::Sql {
-                    raw.to_ascii_lowercase()
-                } else {
-                    raw.clone()
-                };
-                (TokenKind::Keyword, norm_kw)
+            let raw_slice = &source[start..i];
+            let (kind, canonical) = if let Some(kw) = lookup_keyword(language, raw_slice) {
+                (TokenKind::Keyword, Cow::Borrowed(kw))
             } else if options.canonicalize_identifiers {
-                (TokenKind::Identifier, CANON_IDENT.to_string())
+                (TokenKind::Identifier, Cow::Borrowed(CANON_IDENT))
             } else {
-                (TokenKind::Identifier, raw.clone())
+                (TokenKind::Identifier, Cow::Owned(raw_slice.to_string()))
             };
 
             tokens.push(SourceToken {
                 canonical,
-                raw,
                 kind,
-                line: start_line,
-                end_line: line,
-                column: start_col,
-                byte_start: start,
-                byte_end: i,
+                line: to_u32(start_line),
+                end_line: to_u32(line),
+                column: to_u32(start_col),
+                byte_start: to_u32(start),
+                byte_end: to_u32(i),
             });
             continue;
         }
@@ -952,27 +970,43 @@ pub fn tokenize(
         let start = i;
         let start_line = line;
         let start_col = col;
-        let (tok_len, kind) = scan_operator_or_punct(bytes, i, ch);
+        let (tok_len, kind, static_repr) = scan_operator_or_punct(bytes, i, ch);
         i += tok_len;
-        col += source[start..i].chars().count();
-        let raw = source[start..i].to_string();
+        col += if tok_len == 1 && bytes[start] < 0x80 {
+            1
+        } else {
+            source[start..i].chars().count()
+        };
+        let canonical = match static_repr {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(source[start..i].to_string()),
+        };
         tokens.push(SourceToken {
-            canonical: raw.clone(),
-            raw,
+            canonical,
             kind,
-            line: start_line,
-            end_line: line,
-            column: start_col,
-            byte_start: start,
-            byte_end: i,
+            line: to_u32(start_line),
+            end_line: to_u32(line),
+            column: to_u32(start_col),
+            byte_start: to_u32(start),
+            byte_end: to_u32(i),
         });
+    }
+
+    if tokens.capacity() > tokens.len().saturating_add(64) {
+        tokens.shrink_to_fit();
     }
 
     tokens
 }
 
+#[inline]
 fn next_char(source: &str, byte_idx: usize) -> char {
-    source[byte_idx..].chars().next().unwrap_or('\0')
+    let b = source.as_bytes()[byte_idx];
+    if b < 0x80 {
+        b as char
+    } else {
+        source[byte_idx..].chars().next().unwrap_or('\0')
+    }
 }
 
 fn advance_line_col(slice: &[u8], line: &mut usize, col: &mut usize) {
@@ -1098,52 +1132,65 @@ fn try_scan_rust_char_literal(bytes: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
-fn scan_operator_or_punct(bytes: &[u8], pos: usize, ch: char) -> (usize, TokenKind) {
+fn scan_operator_or_punct(
+    bytes: &[u8],
+    pos: usize,
+    ch: char,
+) -> (usize, TokenKind, Option<&'static str>) {
     let rem = &bytes[pos..];
     if rem.len() >= 3 {
-        let tri = &rem[..3];
-        if matches!(
-            tri,
-            b"===" | b"!==" | b"..=" | b"..." | b"<<=" | b">>=" | b"**=" | b"??=" | b"<=>" | b"->*"
-        ) {
-            return (3, TokenKind::Operator);
+        let tri = match &rem[..3] {
+            b"===" => Some("==="),
+            b"!==" => Some("!=="),
+            b"..=" => Some("..="),
+            b"..." => Some("..."),
+            b"<<=" => Some("<<="),
+            b">>=" => Some(">>="),
+            b"**=" => Some("**="),
+            b"??=" => Some("??="),
+            b"<=>" => Some("<=>"),
+            b"->*" => Some("->*"),
+            _ => None,
+        };
+        if let Some(s) = tri {
+            return (3, TokenKind::Operator, Some(s));
         }
     }
     if rem.len() >= 2 {
-        let bi = &rem[..2];
-        if matches!(
-            bi,
-            b"=="
-                | b"!="
-                | b"<="
-                | b">="
-                | b"&&"
-                | b"||"
-                | b"->"
-                | b"=>"
-                | b"::"
-                | b".."
-                | b"<<"
-                | b">>"
-                | b"+="
-                | b"-="
-                | b"*="
-                | b"/="
-                | b"%="
-                | b"&="
-                | b"|="
-                | b"^="
-                | b"++"
-                | b"--"
-                | b"**"
-                | b"??"
-                | b"?."
-                | b":="
-                | b"<-"
-                | b"<>"
-                | b"//"
-        ) {
-            return (2, TokenKind::Operator);
+        let bi = match &rem[..2] {
+            b"==" => Some("=="),
+            b"!=" => Some("!="),
+            b"<=" => Some("<="),
+            b">=" => Some(">="),
+            b"&&" => Some("&&"),
+            b"||" => Some("||"),
+            b"->" => Some("->"),
+            b"=>" => Some("=>"),
+            b"::" => Some("::"),
+            b".." => Some(".."),
+            b"<<" => Some("<<"),
+            b">>" => Some(">>"),
+            b"+=" => Some("+="),
+            b"-=" => Some("-="),
+            b"*=" => Some("*="),
+            b"/=" => Some("/="),
+            b"%=" => Some("%="),
+            b"&=" => Some("&="),
+            b"|=" => Some("|="),
+            b"^=" => Some("^="),
+            b"++" => Some("++"),
+            b"--" => Some("--"),
+            b"**" => Some("**"),
+            b"??" => Some("??"),
+            b"?." => Some("?."),
+            b":=" => Some(":="),
+            b"<-" => Some("<-"),
+            b"<>" => Some("<>"),
+            b"//" => Some("//"),
+            _ => None,
+        };
+        if let Some(s) = bi {
+            return (2, TokenKind::Operator, Some(s));
         }
     }
     let kind = if matches!(
@@ -1154,1003 +1201,217 @@ fn scan_operator_or_punct(bytes: &[u8], pos: usize, ch: char) -> (usize, TokenKi
     } else {
         TokenKind::Punctuation
     };
-    (ch.len_utf8(), kind)
+    let static_s = if ch.is_ascii() {
+        ascii_char_static_str(ch as u8)
+    } else {
+        None
+    };
+    (ch.len_utf8(), kind, static_s)
+}
+
+macro_rules! kw_table {
+    ($word:expr, $( $kw:literal ),+ $(,)?) => {
+        match $word {
+            $( $kw => Some($kw), )+
+            _ => None,
+        }
+    };
+}
+
+/// Returns the static canonical keyword string if `word` is a preserved structural keyword or
+/// primitive type for `language` (with zero heap allocations, even for case-insensitive SQL).
+fn lookup_keyword(language: SourceLanguage, word: &str) -> Option<&'static str> {
+    match language {
+        SourceLanguage::Rust => kw_table!(
+            word,
+            "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+            "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+            "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+            "trait", "true", "type", "unsafe", "use", "where", "while", "bool", "char", "str",
+            "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128",
+            "usize", "f32", "f64", "Option", "Result", "Some", "None", "Ok", "Err", "Vec",
+            "String"
+        ),
+        SourceLanguage::C => kw_table!(
+            word,
+            "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
+            "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
+            "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct",
+            "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool", "true",
+            "false", "NULL", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t",
+            "int16_t", "int32_t", "int64_t", "include", "define", "ifdef", "ifndef", "endif",
+            "pragma"
+        ),
+        SourceLanguage::Cpp => {
+            if let Some(kw) = lookup_keyword(SourceLanguage::C, word) {
+                return Some(kw);
+            }
+            kw_table!(
+                word,
+                "alignas", "alignof", "and", "asm", "catch", "class", "co_await", "co_return",
+                "co_yield", "concept", "consteval", "constexpr", "constinit", "const_cast",
+                "decltype", "delete", "dynamic_cast", "explicit", "export", "friend", "mutable",
+                "namespace", "new", "noexcept", "not", "nullptr", "operator", "or", "override",
+                "final", "private", "protected", "public", "reinterpret_cast", "requires",
+                "static_assert", "static_cast", "template", "this", "throw", "try", "typeid",
+                "typename", "using", "virtual", "wchar_t", "std"
+            )
+        }
+        SourceLanguage::Java => kw_table!(
+            word,
+            "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+            "const", "continue", "default", "do", "double", "else", "enum", "extends", "final",
+            "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int",
+            "interface", "long", "native", "new", "null", "package", "private", "protected",
+            "public", "record", "return", "sealed", "short", "static", "strictfp", "super",
+            "switch", "synchronized", "this", "throw", "throws", "transient", "true", "false",
+            "try", "var", "void", "volatile", "while", "yield", "String", "Object", "List", "Map",
+            "Set"
+        ),
+        SourceLanguage::Kotlin => kw_table!(
+            word,
+            "abstract", "annotation", "as", "break", "catch", "class", "companion", "const",
+            "constructor", "continue", "crossinline", "do", "else", "enum", "external", "false",
+            "final", "finally", "for", "fun", "if", "import", "in", "infix", "inline", "interface",
+            "internal", "is", "lateinit", "noinline", "null", "object", "operator", "override",
+            "package", "private", "protected", "public", "reified", "return", "sealed", "super",
+            "suspend", "tailrec", "this", "throw", "true", "try", "typealias", "typeof", "val",
+            "var", "vararg", "when", "where", "while", "Int", "Long", "Double", "Float", "Boolean",
+            "String", "Unit", "Any", "Nothing"
+        ),
+        SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx => {
+            kw_table!(
+                word,
+                "abstract", "any", "as", "asserts", "async", "await", "bigint", "boolean",
+                "break", "case", "catch", "class", "const", "constructor", "continue", "debugger",
+                "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false",
+                "finally", "for", "from", "function", "get", "if", "implements", "import", "in",
+                "infer", "instanceof", "interface", "is", "keyof", "let", "module", "namespace",
+                "never", "new", "null", "number", "object", "of", "override", "package", "private",
+                "protected", "public", "readonly", "return", "satisfies", "set", "static",
+                "string", "super", "switch", "symbol", "this", "throw", "true", "try", "type",
+                "typeof", "undefined", "unique", "unknown", "var", "void", "while", "with", "yield"
+            )
+        }
+        SourceLanguage::Python => kw_table!(
+            word,
+            "False", "None", "True", "and", "as", "assert", "async", "await", "break", "case",
+            "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from",
+            "global", "if", "import", "in", "is", "lambda", "match", "nonlocal", "not", "or",
+            "pass", "raise", "return", "try", "while", "with", "yield", "self", "cls", "int",
+            "float", "str", "bool", "list", "dict", "set", "tuple", "bytes", "range", "len"
+        ),
+        SourceLanguage::Go => kw_table!(
+            word,
+            "break", "case", "chan", "const", "continue", "default", "defer", "else",
+            "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map",
+            "package", "range", "return", "select", "struct", "switch", "type", "var", "bool",
+            "byte", "complex64", "complex128", "float32", "float64", "int", "int8", "int16",
+            "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64",
+            "uintptr", "true", "false", "nil"
+        ),
+        SourceLanguage::CSharp => kw_table!(
+            word,
+            "abstract", "as", "async", "await", "base", "bool", "break", "byte", "case", "catch",
+            "char", "checked", "class", "const", "continue", "decimal", "default", "delegate",
+            "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally",
+            "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "init", "int",
+            "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object",
+            "operator", "out", "override", "params", "partial", "private", "protected", "public",
+            "readonly", "record", "ref", "required", "return", "sbyte", "sealed", "short",
+            "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw",
+            "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using",
+            "var", "virtual", "void", "volatile", "where", "while", "yield"
+        ),
+        SourceLanguage::Php => kw_table!(
+            word,
+            "abstract", "and", "array", "as", "break", "callable", "case", "catch", "class",
+            "clone", "const", "continue", "declare", "default", "do", "echo", "else", "elseif",
+            "empty", "enddeclare", "endfor", "endforeach", "endif", "endswitch", "endwhile",
+            "enum", "eval", "exit", "extends", "false", "final", "finally", "fn", "for", "foreach",
+            "function", "global", "goto", "if", "implements", "include", "include_once",
+            "instanceof", "insteadof", "interface", "isset", "list", "match", "namespace", "new",
+            "null", "or", "print", "private", "protected", "public", "readonly", "require",
+            "require_once", "return", "static", "switch", "throw", "trait", "true", "try", "unset",
+            "use", "var", "while", "xor", "yield", "int", "float", "string", "bool", "void",
+            "mixed"
+        ),
+        SourceLanguage::Swift => kw_table!(
+            word,
+            "actor", "any", "as", "associatedtype", "async", "await", "break", "case", "catch",
+            "class", "continue", "default", "defer", "deinit", "do", "else", "enum", "extension",
+            "fallthrough", "false", "fileprivate", "for", "func", "guard", "if", "import", "in",
+            "indirect", "infix", "init", "inout", "internal", "is", "let", "mutating", "nil",
+            "nonmutating", "open", "operator", "override", "prefix", "private", "protocol",
+            "public", "repeat", "rethrows", "return", "self", "Self", "some", "static", "struct",
+            "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias", "var",
+            "where", "while", "Int", "Double", "Float", "Bool", "String", "Void"
+        ),
+        SourceLanguage::Smali => kw_table!(
+            word,
+            ".class", ".super", ".source", ".implements", ".field", ".method", ".end", ".locals",
+            ".registers", ".param", ".prologue", ".line", ".local", ".restart", ".catch",
+            ".catchall", ".annotation", ".subannotation", ".array-data", ".packed-switch",
+            ".sparse-switch", "public", "private", "protected", "static", "final", "abstract",
+            "synthetic", "constructor", "nop", "move", "move/from16", "move/16", "move-wide",
+            "move-object", "move-object/from16", "move-result", "move-result-wide",
+            "move-result-object", "move-exception", "return-void", "return", "return-wide",
+            "return-object", "const/4", "const/16", "const", "const/high16", "const-wide/16",
+            "const-wide/32", "const-wide", "const-string", "const-string/jumbo", "const-class",
+            "monitor-enter", "monitor-exit", "check-cast", "instance-of", "array-length",
+            "new-instance", "new-array", "filled-new-array", "fill-array-data", "throw", "goto",
+            "goto/16", "goto/32", "packed-switch", "sparse-switch", "cmpl-float", "cmpg-float",
+            "cmpl-double", "cmpg-double", "cmp-long", "if-eq", "if-ne", "if-lt", "if-ge", "if-gt",
+            "if-le", "if-eqz", "if-nez", "if-ltz", "if-gez", "if-gtz", "if-lez", "aget",
+            "aget-wide", "aget-object", "aget-boolean", "aget-byte", "aget-char", "aget-short",
+            "aput", "aput-wide", "aput-object", "aput-boolean", "aput-byte", "aput-char",
+            "aput-short", "iget", "iget-wide", "iget-object", "iget-boolean", "iget-byte",
+            "iget-char", "iget-short", "iput", "iput-wide", "iput-object", "iput-boolean",
+            "iput-byte", "iput-char", "iput-short", "sget", "sget-wide", "sget-object",
+            "sget-boolean", "sget-byte", "sget-char", "sget-short", "sput", "sput-wide",
+            "sput-object", "sput-boolean", "sput-byte", "sput-char", "sput-short",
+            "invoke-virtual", "invoke-super", "invoke-direct", "invoke-static",
+            "invoke-interface", "invoke-virtual/range", "invoke-super/range",
+            "invoke-direct/range", "invoke-static/range", "invoke-interface/range", "add-int",
+            "sub-int", "mul-int", "div-int", "rem-int", "and-int", "or-int", "xor-int", "shl-int",
+            "shr-int", "ushr-int", "add-int/2addr", "sub-int/2addr", "mul-int/2addr",
+            "div-int/2addr", "add-int/lit8", "add-int/lit16"
+        ),
+        SourceLanguage::Json => kw_table!(word, "true", "false", "null"),
+        SourceLanguage::Sql => {
+            if word.len() > 8 || !word.is_ascii() {
+                return None;
+            }
+            let mut buf = [0u8; 8];
+            for (dst, &src) in buf.iter_mut().zip(word.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let lower = std::str::from_utf8(&buf[..word.len()]).ok()?;
+            kw_table!(
+                lower,
+                "select", "from", "where", "join", "inner", "left", "right", "outer", "on",
+                "group", "by", "order", "having", "limit", "offset", "insert", "into", "values",
+                "update", "set", "delete", "create", "table", "index", "view", "drop", "alter",
+                "and", "or", "not", "in", "is", "null", "as", "distinct", "union", "all", "case",
+                "when", "then", "else", "end"
+            )
+        }
+        SourceLanguage::Shell => kw_table!(
+            word,
+            "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until",
+            "case", "esac", "function", "return", "local", "export", "unset", "shift", "exit",
+            "break", "continue", "true", "false"
+        ),
+        SourceLanguage::XmlHtml | SourceLanguage::PlainText => kw_table!(
+            word,
+            "if", "else", "for", "while", "return", "function", "class", "struct", "enum", "fn",
+            "def", "let", "var", "const", "true", "false", "null", "import", "export", "public",
+            "private", "static", "void", "int", "bool", "string"
+        ),
+    }
 }
 
 /// Returns `true` if `word` is a preserved structural keyword or primitive type for `language`.
 pub fn is_keyword(language: SourceLanguage, word: &str) -> bool {
-    match language {
-        SourceLanguage::Rust => matches!(
-            word,
-            "as" | "async"
-                | "await"
-                | "break"
-                | "const"
-                | "continue"
-                | "crate"
-                | "dyn"
-                | "else"
-                | "enum"
-                | "extern"
-                | "false"
-                | "fn"
-                | "for"
-                | "if"
-                | "impl"
-                | "in"
-                | "let"
-                | "loop"
-                | "match"
-                | "mod"
-                | "move"
-                | "mut"
-                | "pub"
-                | "ref"
-                | "return"
-                | "self"
-                | "Self"
-                | "static"
-                | "struct"
-                | "super"
-                | "trait"
-                | "true"
-                | "type"
-                | "unsafe"
-                | "use"
-                | "where"
-                | "while"
-                | "bool"
-                | "char"
-                | "str"
-                | "i8"
-                | "i16"
-                | "i32"
-                | "i64"
-                | "i128"
-                | "isize"
-                | "u8"
-                | "u16"
-                | "u32"
-                | "u64"
-                | "u128"
-                | "usize"
-                | "f32"
-                | "f64"
-                | "Option"
-                | "Result"
-                | "Some"
-                | "None"
-                | "Ok"
-                | "Err"
-                | "Vec"
-                | "String"
-        ),
-        SourceLanguage::C => matches!(
-            word,
-            "auto"
-                | "break"
-                | "case"
-                | "char"
-                | "const"
-                | "continue"
-                | "default"
-                | "do"
-                | "double"
-                | "else"
-                | "enum"
-                | "extern"
-                | "float"
-                | "for"
-                | "goto"
-                | "if"
-                | "inline"
-                | "int"
-                | "long"
-                | "register"
-                | "restrict"
-                | "return"
-                | "short"
-                | "signed"
-                | "sizeof"
-                | "static"
-                | "struct"
-                | "switch"
-                | "typedef"
-                | "union"
-                | "unsigned"
-                | "void"
-                | "volatile"
-                | "while"
-                | "bool"
-                | "true"
-                | "false"
-                | "NULL"
-                | "size_t"
-                | "uint8_t"
-                | "uint16_t"
-                | "uint32_t"
-                | "uint64_t"
-                | "int8_t"
-                | "int16_t"
-                | "int32_t"
-                | "int64_t"
-                | "include"
-                | "define"
-                | "ifdef"
-                | "ifndef"
-                | "endif"
-                | "pragma"
-        ),
-        SourceLanguage::Cpp => {
-            is_keyword(SourceLanguage::C, word)
-                || matches!(
-                    word,
-                    "alignas"
-                        | "alignof"
-                        | "and"
-                        | "asm"
-                        | "catch"
-                        | "class"
-                        | "co_await"
-                        | "co_return"
-                        | "co_yield"
-                        | "concept"
-                        | "consteval"
-                        | "constexpr"
-                        | "constinit"
-                        | "const_cast"
-                        | "decltype"
-                        | "delete"
-                        | "dynamic_cast"
-                        | "explicit"
-                        | "export"
-                        | "friend"
-                        | "mutable"
-                        | "namespace"
-                        | "new"
-                        | "noexcept"
-                        | "not"
-                        | "nullptr"
-                        | "operator"
-                        | "or"
-                        | "override"
-                        | "final"
-                        | "private"
-                        | "protected"
-                        | "public"
-                        | "reinterpret_cast"
-                        | "requires"
-                        | "static_assert"
-                        | "static_cast"
-                        | "template"
-                        | "this"
-                        | "throw"
-                        | "try"
-                        | "typeid"
-                        | "typename"
-                        | "using"
-                        | "virtual"
-                        | "wchar_t"
-                        | "std"
-                )
-        }
-        SourceLanguage::Java => matches!(
-            word,
-            "abstract"
-                | "assert"
-                | "boolean"
-                | "break"
-                | "byte"
-                | "case"
-                | "catch"
-                | "char"
-                | "class"
-                | "const"
-                | "continue"
-                | "default"
-                | "do"
-                | "double"
-                | "else"
-                | "enum"
-                | "extends"
-                | "final"
-                | "finally"
-                | "float"
-                | "for"
-                | "goto"
-                | "if"
-                | "implements"
-                | "import"
-                | "instanceof"
-                | "int"
-                | "interface"
-                | "long"
-                | "native"
-                | "new"
-                | "null"
-                | "package"
-                | "private"
-                | "protected"
-                | "public"
-                | "record"
-                | "return"
-                | "sealed"
-                | "short"
-                | "static"
-                | "strictfp"
-                | "super"
-                | "switch"
-                | "synchronized"
-                | "this"
-                | "throw"
-                | "throws"
-                | "transient"
-                | "true"
-                | "false"
-                | "try"
-                | "var"
-                | "void"
-                | "volatile"
-                | "while"
-                | "yield"
-                | "String"
-                | "Object"
-                | "List"
-                | "Map"
-                | "Set"
-        ),
-        SourceLanguage::Kotlin => matches!(
-            word,
-            "abstract"
-                | "annotation"
-                | "as"
-                | "break"
-                | "catch"
-                | "class"
-                | "companion"
-                | "const"
-                | "constructor"
-                | "continue"
-                | "crossinline"
-                | "do"
-                | "else"
-                | "enum"
-                | "external"
-                | "false"
-                | "final"
-                | "finally"
-                | "for"
-                | "fun"
-                | "if"
-                | "import"
-                | "in"
-                | "infix"
-                | "inline"
-                | "interface"
-                | "internal"
-                | "is"
-                | "lateinit"
-                | "noinline"
-                | "null"
-                | "object"
-                | "operator"
-                | "override"
-                | "package"
-                | "private"
-                | "protected"
-                | "public"
-                | "reified"
-                | "return"
-                | "sealed"
-                | "super"
-                | "suspend"
-                | "tailrec"
-                | "this"
-                | "throw"
-                | "true"
-                | "try"
-                | "typealias"
-                | "typeof"
-                | "val"
-                | "var"
-                | "vararg"
-                | "when"
-                | "where"
-                | "while"
-                | "Int"
-                | "Long"
-                | "Double"
-                | "Float"
-                | "Boolean"
-                | "String"
-                | "Unit"
-                | "Any"
-                | "Nothing"
-        ),
-        SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx => matches!(
-            word,
-            "abstract"
-                | "any"
-                | "as"
-                | "asserts"
-                | "async"
-                | "await"
-                | "bigint"
-                | "boolean"
-                | "break"
-                | "case"
-                | "catch"
-                | "class"
-                | "const"
-                | "constructor"
-                | "continue"
-                | "debugger"
-                | "declare"
-                | "default"
-                | "delete"
-                | "do"
-                | "else"
-                | "enum"
-                | "export"
-                | "extends"
-                | "false"
-                | "finally"
-                | "for"
-                | "from"
-                | "function"
-                | "get"
-                | "if"
-                | "implements"
-                | "import"
-                | "in"
-                | "infer"
-                | "instanceof"
-                | "interface"
-                | "is"
-                | "keyof"
-                | "let"
-                | "module"
-                | "namespace"
-                | "never"
-                | "new"
-                | "null"
-                | "number"
-                | "object"
-                | "of"
-                | "override"
-                | "package"
-                | "private"
-                | "protected"
-                | "public"
-                | "readonly"
-                | "return"
-                | "satisfies"
-                | "set"
-                | "static"
-                | "string"
-                | "super"
-                | "switch"
-                | "symbol"
-                | "this"
-                | "throw"
-                | "true"
-                | "try"
-                | "type"
-                | "typeof"
-                | "undefined"
-                | "unique"
-                | "unknown"
-                | "var"
-                | "void"
-                | "while"
-                | "with"
-                | "yield"
-        ),
-        SourceLanguage::Python => matches!(
-            word,
-            "False"
-                | "None"
-                | "True"
-                | "and"
-                | "as"
-                | "assert"
-                | "async"
-                | "await"
-                | "break"
-                | "case"
-                | "class"
-                | "continue"
-                | "def"
-                | "del"
-                | "elif"
-                | "else"
-                | "except"
-                | "finally"
-                | "for"
-                | "from"
-                | "global"
-                | "if"
-                | "import"
-                | "in"
-                | "is"
-                | "lambda"
-                | "match"
-                | "nonlocal"
-                | "not"
-                | "or"
-                | "pass"
-                | "raise"
-                | "return"
-                | "try"
-                | "while"
-                | "with"
-                | "yield"
-                | "self"
-                | "cls"
-                | "int"
-                | "float"
-                | "str"
-                | "bool"
-                | "list"
-                | "dict"
-                | "set"
-                | "tuple"
-                | "bytes"
-                | "range"
-                | "len"
-        ),
-        SourceLanguage::Go => matches!(
-            word,
-            "break"
-                | "case"
-                | "chan"
-                | "const"
-                | "continue"
-                | "default"
-                | "defer"
-                | "else"
-                | "fallthrough"
-                | "for"
-                | "func"
-                | "go"
-                | "goto"
-                | "if"
-                | "import"
-                | "interface"
-                | "map"
-                | "package"
-                | "range"
-                | "return"
-                | "select"
-                | "struct"
-                | "switch"
-                | "type"
-                | "var"
-                | "bool"
-                | "byte"
-                | "complex64"
-                | "complex128"
-                | "float32"
-                | "float64"
-                | "int"
-                | "int8"
-                | "int16"
-                | "int32"
-                | "int64"
-                | "rune"
-                | "string"
-                | "uint"
-                | "uint8"
-                | "uint16"
-                | "uint32"
-                | "uint64"
-                | "uintptr"
-                | "true"
-                | "false"
-                | "nil"
-        ),
-        SourceLanguage::CSharp => matches!(
-            word,
-            "abstract"
-                | "as"
-                | "async"
-                | "await"
-                | "base"
-                | "bool"
-                | "break"
-                | "byte"
-                | "case"
-                | "catch"
-                | "char"
-                | "checked"
-                | "class"
-                | "const"
-                | "continue"
-                | "decimal"
-                | "default"
-                | "delegate"
-                | "do"
-                | "double"
-                | "else"
-                | "enum"
-                | "event"
-                | "explicit"
-                | "extern"
-                | "false"
-                | "finally"
-                | "fixed"
-                | "float"
-                | "for"
-                | "foreach"
-                | "goto"
-                | "if"
-                | "implicit"
-                | "in"
-                | "init"
-                | "int"
-                | "interface"
-                | "internal"
-                | "is"
-                | "lock"
-                | "long"
-                | "namespace"
-                | "new"
-                | "null"
-                | "object"
-                | "operator"
-                | "out"
-                | "override"
-                | "params"
-                | "partial"
-                | "private"
-                | "protected"
-                | "public"
-                | "readonly"
-                | "record"
-                | "ref"
-                | "required"
-                | "return"
-                | "sbyte"
-                | "sealed"
-                | "short"
-                | "sizeof"
-                | "stackalloc"
-                | "static"
-                | "string"
-                | "struct"
-                | "switch"
-                | "this"
-                | "throw"
-                | "true"
-                | "try"
-                | "typeof"
-                | "uint"
-                | "ulong"
-                | "unchecked"
-                | "unsafe"
-                | "ushort"
-                | "using"
-                | "var"
-                | "virtual"
-                | "void"
-                | "volatile"
-                | "where"
-                | "while"
-                | "yield"
-        ),
-        SourceLanguage::Php => matches!(
-            word,
-            "abstract"
-                | "and"
-                | "array"
-                | "as"
-                | "break"
-                | "callable"
-                | "case"
-                | "catch"
-                | "class"
-                | "clone"
-                | "const"
-                | "continue"
-                | "declare"
-                | "default"
-                | "do"
-                | "echo"
-                | "else"
-                | "elseif"
-                | "empty"
-                | "enddeclare"
-                | "endfor"
-                | "endforeach"
-                | "endif"
-                | "endswitch"
-                | "endwhile"
-                | "enum"
-                | "eval"
-                | "exit"
-                | "extends"
-                | "false"
-                | "final"
-                | "finally"
-                | "fn"
-                | "for"
-                | "foreach"
-                | "function"
-                | "global"
-                | "goto"
-                | "if"
-                | "implements"
-                | "include"
-                | "include_once"
-                | "instanceof"
-                | "insteadof"
-                | "interface"
-                | "isset"
-                | "list"
-                | "match"
-                | "namespace"
-                | "new"
-                | "null"
-                | "or"
-                | "print"
-                | "private"
-                | "protected"
-                | "public"
-                | "readonly"
-                | "require"
-                | "require_once"
-                | "return"
-                | "static"
-                | "switch"
-                | "throw"
-                | "trait"
-                | "true"
-                | "try"
-                | "unset"
-                | "use"
-                | "var"
-                | "while"
-                | "xor"
-                | "yield"
-                | "int"
-                | "float"
-                | "string"
-                | "bool"
-                | "void"
-                | "mixed"
-        ),
-        SourceLanguage::Swift => matches!(
-            word,
-            "actor"
-                | "any"
-                | "as"
-                | "associatedtype"
-                | "async"
-                | "await"
-                | "break"
-                | "case"
-                | "catch"
-                | "class"
-                | "continue"
-                | "default"
-                | "defer"
-                | "deinit"
-                | "do"
-                | "else"
-                | "enum"
-                | "extension"
-                | "fallthrough"
-                | "false"
-                | "fileprivate"
-                | "for"
-                | "func"
-                | "guard"
-                | "if"
-                | "import"
-                | "in"
-                | "indirect"
-                | "infix"
-                | "init"
-                | "inout"
-                | "internal"
-                | "is"
-                | "let"
-                | "mutating"
-                | "nil"
-                | "nonmutating"
-                | "open"
-                | "operator"
-                | "override"
-                | "prefix"
-                | "private"
-                | "protocol"
-                | "public"
-                | "repeat"
-                | "rethrows"
-                | "return"
-                | "self"
-                | "Self"
-                | "some"
-                | "static"
-                | "struct"
-                | "subscript"
-                | "super"
-                | "switch"
-                | "throw"
-                | "throws"
-                | "true"
-                | "try"
-                | "typealias"
-                | "var"
-                | "where"
-                | "while"
-                | "Int"
-                | "Double"
-                | "Float"
-                | "Bool"
-                | "String"
-                | "Void"
-        ),
-        SourceLanguage::Smali => matches!(
-            word,
-            ".class"
-                | ".super"
-                | ".source"
-                | ".implements"
-                | ".field"
-                | ".method"
-                | ".end"
-                | ".locals"
-                | ".registers"
-                | ".param"
-                | ".prologue"
-                | ".line"
-                | ".local"
-                | ".restart"
-                | ".catch"
-                | ".catchall"
-                | ".annotation"
-                | ".subannotation"
-                | ".array-data"
-                | ".packed-switch"
-                | ".sparse-switch"
-                | "public"
-                | "private"
-                | "protected"
-                | "static"
-                | "final"
-                | "abstract"
-                | "synthetic"
-                | "constructor"
-                | "nop"
-                | "move"
-                | "move/from16"
-                | "move/16"
-                | "move-wide"
-                | "move-object"
-                | "move-object/from16"
-                | "move-result"
-                | "move-result-wide"
-                | "move-result-object"
-                | "move-exception"
-                | "return-void"
-                | "return"
-                | "return-wide"
-                | "return-object"
-                | "const/4"
-                | "const/16"
-                | "const"
-                | "const/high16"
-                | "const-wide/16"
-                | "const-wide/32"
-                | "const-wide"
-                | "const-string"
-                | "const-string/jumbo"
-                | "const-class"
-                | "monitor-enter"
-                | "monitor-exit"
-                | "check-cast"
-                | "instance-of"
-                | "array-length"
-                | "new-instance"
-                | "new-array"
-                | "filled-new-array"
-                | "fill-array-data"
-                | "throw"
-                | "goto"
-                | "goto/16"
-                | "goto/32"
-                | "packed-switch"
-                | "sparse-switch"
-                | "cmpl-float"
-                | "cmpg-float"
-                | "cmpl-double"
-                | "cmpg-double"
-                | "cmp-long"
-                | "if-eq"
-                | "if-ne"
-                | "if-lt"
-                | "if-ge"
-                | "if-gt"
-                | "if-le"
-                | "if-eqz"
-                | "if-nez"
-                | "if-ltz"
-                | "if-gez"
-                | "if-gtz"
-                | "if-lez"
-                | "aget"
-                | "aget-wide"
-                | "aget-object"
-                | "aget-boolean"
-                | "aget-byte"
-                | "aget-char"
-                | "aget-short"
-                | "aput"
-                | "aput-wide"
-                | "aput-object"
-                | "aput-boolean"
-                | "aput-byte"
-                | "aput-char"
-                | "aput-short"
-                | "iget"
-                | "iget-wide"
-                | "iget-object"
-                | "iget-boolean"
-                | "iget-byte"
-                | "iget-char"
-                | "iget-short"
-                | "iput"
-                | "iput-wide"
-                | "iput-object"
-                | "iput-boolean"
-                | "iput-byte"
-                | "iput-char"
-                | "iput-short"
-                | "sget"
-                | "sget-wide"
-                | "sget-object"
-                | "sget-boolean"
-                | "sget-byte"
-                | "sget-char"
-                | "sget-short"
-                | "sput"
-                | "sput-wide"
-                | "sput-object"
-                | "sput-boolean"
-                | "sput-byte"
-                | "sput-char"
-                | "sput-short"
-                | "invoke-virtual"
-                | "invoke-super"
-                | "invoke-direct"
-                | "invoke-static"
-                | "invoke-interface"
-                | "invoke-virtual/range"
-                | "invoke-super/range"
-                | "invoke-direct/range"
-                | "invoke-static/range"
-                | "invoke-interface/range"
-                | "add-int"
-                | "sub-int"
-                | "mul-int"
-                | "div-int"
-                | "rem-int"
-                | "and-int"
-                | "or-int"
-                | "xor-int"
-                | "shl-int"
-                | "shr-int"
-                | "ushr-int"
-                | "add-int/2addr"
-                | "sub-int/2addr"
-                | "mul-int/2addr"
-                | "div-int/2addr"
-                | "add-int/lit8"
-                | "add-int/lit16"
-        ),
-        SourceLanguage::Json => matches!(word, "true" | "false" | "null"),
-        SourceLanguage::Sql => {
-            let lower = word.to_ascii_lowercase();
-            matches!(
-                lower.as_str(),
-                "select"
-                    | "from"
-                    | "where"
-                    | "join"
-                    | "inner"
-                    | "left"
-                    | "right"
-                    | "outer"
-                    | "on"
-                    | "group"
-                    | "by"
-                    | "order"
-                    | "having"
-                    | "limit"
-                    | "offset"
-                    | "insert"
-                    | "into"
-                    | "values"
-                    | "update"
-                    | "set"
-                    | "delete"
-                    | "create"
-                    | "table"
-                    | "index"
-                    | "view"
-                    | "drop"
-                    | "alter"
-                    | "and"
-                    | "or"
-                    | "not"
-                    | "in"
-                    | "is"
-                    | "null"
-                    | "as"
-                    | "distinct"
-                    | "union"
-                    | "all"
-                    | "case"
-                    | "when"
-                    | "then"
-                    | "else"
-                    | "end"
-            )
-        }
-        SourceLanguage::Shell => matches!(
-            word,
-            "if" | "then"
-                | "else"
-                | "elif"
-                | "fi"
-                | "for"
-                | "in"
-                | "do"
-                | "done"
-                | "while"
-                | "until"
-                | "case"
-                | "esac"
-                | "function"
-                | "return"
-                | "local"
-                | "export"
-                | "unset"
-                | "shift"
-                | "exit"
-                | "break"
-                | "continue"
-                | "true"
-                | "false"
-        ),
-        SourceLanguage::XmlHtml | SourceLanguage::PlainText => matches!(
-            word,
-            "if" | "else"
-                | "for"
-                | "while"
-                | "return"
-                | "function"
-                | "class"
-                | "struct"
-                | "enum"
-                | "fn"
-                | "def"
-                | "let"
-                | "var"
-                | "const"
-                | "true"
-                | "false"
-                | "null"
-                | "import"
-                | "export"
-                | "public"
-                | "private"
-                | "static"
-                | "void"
-                | "int"
-                | "bool"
-                | "string"
-        ),
-    }
+    lookup_keyword(language, word).is_some()
 }

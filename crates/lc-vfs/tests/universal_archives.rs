@@ -11,8 +11,8 @@ use flate2::Compression as GzCompression;
 use flate2::write::GzEncoder;
 use lc_core::{ComparisonMode, ItemStatus, VfsScheme, VfsUri};
 use lc_vfs::{
-    DeletePolicy, RarFs, ScanOptions, TarFs, VfsError, VfsProvider, VfsRouter, ZipFs,
-    compare_folders_with_router, decode_zip_entry_name, decompress_single_stream,
+    DeletePolicy, RarFs, ScanOptions, SevenZFs, TarFs, VfsError, VfsProvider, VfsRouter, ZipFs,
+    ZipMutation, compare_folders_with_router, decode_zip_entry_name, decompress_single_stream,
     detect_archive_uri_by_magic, hash_vfs_file_blake3, promote_archive_uri,
 };
 use lzma_rust2::{XzOptions, XzWriter};
@@ -778,7 +778,7 @@ fn real_forensics_corpus_smoke_and_benchmarks() {
         assert!(!note_bytes.is_empty());
     }
 
-    // 3. Large 798 MB uncompressed Docker/OCI tar indexing: YB-db-1.0.tar
+    // 3. Large 798 MB uncompressed Docker/OCI tar indexing & full BinaryBlake3 compare: YB-db-1.0.tar vs JC-db-1.0.tar
     if yb_db.exists() {
         let root = VfsUri::tar(yb_db, "");
         let t_cold = Instant::now();
@@ -814,6 +814,33 @@ fn real_forensics_corpus_smoke_and_benchmarks() {
             "YB-db-1.0.tar warm indexing took {} ms (budget < 250 ms in debug)",
             warm_ms
         );
+
+        let jc_db = Path::new(r"E:\相似性\检材\JC-db-1.0.tar");
+        if jc_db.exists() {
+            let t_db = Instant::now();
+            let opts = ScanOptions::default()
+                .with_mode(ComparisonMode::BinaryBlake3)
+                .with_gitignore(false);
+            let cmp = compare_folders_with_router(
+                &VfsUri::from_local_path(yb_db),
+                &VfsUri::from_local_path(jc_db),
+                &router,
+                &opts,
+                |_| {},
+                &cancel,
+            )
+            .unwrap();
+            let db_ms = t_db.elapsed().as_millis();
+            eprintln!(
+                "[BENCH] YB-db-1.0.tar vs JC-db-1.0.tar: {} ms | total_files={} | same={} diff={} left_only={} right_only={}",
+                db_ms,
+                cmp.counts.total_files,
+                cmp.counts.same,
+                cmp.counts.different + cmp.counts.left_newer + cmp.counts.right_newer,
+                cmp.counts.left_only,
+                cmp.counts.right_only,
+            );
+        }
     }
 
     // 4. 78 MB JAR cached TOC indexing: app.jar
@@ -829,4 +856,449 @@ fn real_forensics_corpus_smoke_and_benchmarks() {
             top.len()
         );
     }
+}
+
+#[test]
+fn lazy_vfs_router_defers_remote_provider_init_across_clones() {
+    let dir = tempdir().unwrap();
+    let sample_file = dir.path().join("hello.txt");
+    fs::write(&sample_file, b"hello lazy router").unwrap();
+
+    let router = VfsRouter::new();
+    let cloned = router.clone();
+
+    // Neither router nor its clone should eagerly construct SFTP/WebDAV/S3 on creation.
+    assert!(!router.is_sftp_initialized());
+    assert!(!router.is_webdav_initialized());
+    assert!(!router.is_s3_initialized());
+
+    // Local & archive operations must NOT trigger remote provider initialization.
+    let data = router
+        .read_bytes(&VfsUri::from_local_path(&sample_file))
+        .unwrap();
+    assert_eq!(data, b"hello lazy router");
+    assert!(!router.is_sftp_initialized());
+    assert!(!router.is_webdav_initialized());
+    assert!(!router.is_s3_initialized());
+
+    // Accessing `webdav()` on one clone lazily initializes ONLY WebDAV and shares it via Arc.
+    let wd_a = router.webdav();
+    assert!(router.is_webdav_initialized());
+    assert!(cloned.is_webdav_initialized());
+    assert!(Arc::ptr_eq(wd_a, cloned.webdav()));
+    assert!(!router.is_sftp_initialized());
+    assert!(!router.is_s3_initialized());
+
+    // Same for S3 and SFTP independently.
+    let s3_a = cloned.s3();
+    assert!(router.is_s3_initialized());
+    assert!(Arc::ptr_eq(s3_a, router.s3()));
+    assert!(!router.is_sftp_initialized());
+
+    let sftp_a = router.sftp();
+    assert!(cloned.is_sftp_initialized());
+    assert!(Arc::ptr_eq(sftp_a, cloned.sftp()));
+}
+
+#[test]
+fn single_pass_batch_hash_blake3_on_tar_gz_sevenz_and_rar() {
+    let dir = tempdir().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. Compressed `.tar.gz` with 200 pseudo-random payloads (verifies single-pass batch hashing
+    //    both via direct `batch_hash_blake3` and full `compare_folders_with_router`).
+    let mut tar_left = Vec::new();
+    let mut tar_right = Vec::new();
+    let mut expected_left: std::collections::HashMap<String, [u8; 32]> =
+        std::collections::HashMap::new();
+    let mut rel_paths: Vec<String> = Vec::new();
+    {
+        let mut bl = tar::Builder::new(&mut tar_left);
+        let mut br = tar::Builder::new(&mut tar_right);
+        for i in 0..200u32 {
+            let rel = format!("pkg/mod_{:02}/file_{:03}.bin", i % 10, i);
+            let mut payload = vec![0u8; 4096];
+            let mut state = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            for b in &mut payload {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (state >> 56) as u8;
+            }
+            expected_left.insert(rel.clone(), *blake3::hash(&payload).as_bytes());
+            rel_paths.push(rel.clone());
+            add_tar_bytes(&mut bl, &rel, &payload);
+            if i == 42 || i == 150 {
+                payload[100] ^= 0xFF; // same size, different bytes!
+            }
+            add_tar_bytes(&mut br, &rel, &payload);
+        }
+        bl.finish().unwrap();
+        br.finish().unwrap();
+    }
+
+    let left_tgz = dir.path().join("left_200.tar.gz");
+    let right_tgz = dir.path().join("right_200.tar.gz");
+    for (path, raw) in [(&left_tgz, &tar_left), (&right_tgz, &tar_right)] {
+        let mut enc = GzEncoder::new(File::create(path).unwrap(), GzCompression::fast());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let tar_fs = TarFs::new();
+    let tgz_root = VfsUri::tar(&left_tgz, "");
+    let batch = tar_fs
+        .batch_hash_blake3(&tgz_root, &rel_paths, &cancel)
+        .expect("compressed TAR must use batch_hash_blake3")
+        .unwrap();
+    assert_eq!(batch.len(), 200);
+    for (k, expected) in &expected_left {
+        assert_eq!(batch.get(k), Some(expected), "hash mismatch for {k}");
+    }
+
+    let router = VfsRouter::new();
+    let t0 = Instant::now();
+    let cmp = compare_folders_with_router(
+        &VfsUri::from_local_path(&left_tgz),
+        &VfsUri::from_local_path(&right_tgz),
+        &router,
+        &ScanOptions::default()
+            .with_mode(ComparisonMode::BinaryBlake3)
+            .with_gitignore(false),
+        |_| {},
+        &cancel,
+    )
+    .unwrap();
+    let tgz_ms = t0.elapsed().as_millis();
+    assert_eq!(cmp.counts.total_files, 200);
+    assert_eq!(cmp.counts.same, 198);
+    assert_eq!(cmp.counts.different, 2);
+    eprintln!("[BENCH] 200-file .tar.gz vs .tar.gz single-pass compare: {tgz_ms} ms");
+
+    // 2. Solid `.7z` single-pass `batch_hash_blake3`
+    let sz_left = dir.path().join("left_solid.7z");
+    let sz_right = dir.path().join("right_solid.7z");
+    let mut sz_expected: std::collections::HashMap<String, [u8; 32]> =
+        std::collections::HashMap::new();
+    let mut sz_rels = Vec::new();
+    {
+        let mut wl = ArchiveWriter::create(&sz_left).unwrap();
+        let mut wr = ArchiveWriter::create(&sz_right).unwrap();
+        for i in 0..40u32 {
+            let rel = format!("src/f_{i:02}.txt");
+            let mut data = format!("7z solid payload #{i:02} — repeated content block!\n")
+                .repeat(16)
+                .into_bytes();
+            sz_expected.insert(rel.clone(), *blake3::hash(&data).as_bytes());
+            sz_rels.push(rel.clone());
+            wl.push_archive_entry(ArchiveEntry::new_file(&rel), Some(Cursor::new(data.clone())))
+                .unwrap();
+            if i == 17 {
+                data[0] ^= 0x01;
+            }
+            wr.push_archive_entry(ArchiveEntry::new_file(&rel), Some(Cursor::new(data)))
+                .unwrap();
+        }
+        wl.finish().unwrap();
+        wr.finish().unwrap();
+    }
+    let sz_fs = SevenZFs::new();
+    let sz_batch = sz_fs
+        .batch_hash_blake3(&VfsUri::seven_z(&sz_left, ""), &sz_rels, &cancel)
+        .expect("SevenZFs must implement batch_hash_blake3")
+        .unwrap();
+    assert_eq!(sz_batch, sz_expected);
+
+    let sz_cmp = compare_folders_with_router(
+        &VfsUri::from_local_path(&sz_left),
+        &VfsUri::from_local_path(&sz_right),
+        &router,
+        &ScanOptions::default()
+            .with_mode(ComparisonMode::BinaryBlake3)
+            .with_gitignore(false),
+        |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(sz_cmp.counts.same, 39);
+    assert_eq!(sz_cmp.counts.different, 1);
+
+    // 3. `.rar` ascending-index single-pass `batch_hash_blake3`
+    let rar_path = dir.path().join("multi.rar");
+    let rar_bytes = build_minimal_rar5_archive(&[
+        ("z_last.txt", b"rar member one"),
+        ("a_first.txt", b"rar member two"),
+        ("nested/m_mid.txt", b"rar member three"),
+    ]);
+    fs::write(&rar_path, rar_bytes).unwrap();
+    let rar_fs = RarFs::new();
+    let rar_rels = vec![
+        "nested/m_mid.txt".to_string(),
+        "a_first.txt".to_string(),
+        "z_last.txt".to_string(),
+    ];
+    let rar_batch = rar_fs
+        .batch_hash_blake3(&VfsUri::rar(&rar_path, ""), &rar_rels, &cancel)
+        .expect("RarFs must implement batch_hash_blake3")
+        .unwrap();
+    assert_eq!(
+        rar_batch.get("z_last.txt"),
+        Some(blake3::hash(b"rar member one").as_bytes())
+    );
+    assert_eq!(
+        rar_batch.get("a_first.txt"),
+        Some(blake3::hash(b"rar member two").as_bytes())
+    );
+    assert_eq!(
+        rar_batch.get("nested/m_mid.txt"),
+        Some(blake3::hash(b"rar member three").as_bytes())
+    );
+}
+
+#[test]
+fn zip_streaming_open_read_multi_method_and_3000_entry_compare() {
+    use std::io::Read as _;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let dir = tempdir().unwrap();
+    let mixed_zip = dir.path().join("mixed_methods.zip");
+    let stored_payload = b"stored ZIP content without deflate compression!".repeat(200);
+    let deflated_payload = b"deflated ZIP streaming content repeated many times!\n".repeat(400);
+    let bzip2_payload = b"bzip2 fallback ZIP entry verified via ZipArchive!\n".repeat(100);
+    {
+        let mut w = ZipWriter::new(File::create(&mixed_zip).unwrap());
+        w.start_file(
+            "stored.bin",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        w.write_all(&stored_payload).unwrap();
+
+        w.start_file(
+            "dir/deflated.txt",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+        w.write_all(&deflated_payload).unwrap();
+
+        w.start_file(
+            "dir/empty.txt",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+
+        w.start_file(
+            "fallback/bzip2.txt",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Bzip2),
+        )
+        .unwrap();
+        w.write_all(&bzip2_payload).unwrap();
+        w.finish().unwrap();
+    }
+
+    let zip_fs = ZipFs::new();
+    assert!(zip_fs.capabilities().supports_streaming_read);
+
+    for (inner, expected) in [
+        ("stored.bin", stored_payload.as_slice()),
+        ("dir/deflated.txt", deflated_payload.as_slice()),
+        ("dir/empty.txt", b"".as_slice()),
+        ("fallback/bzip2.txt", bzip2_payload.as_slice()),
+    ] {
+        let uri = VfsUri::zip(&mixed_zip, inner);
+        let mut streamed = Vec::new();
+        zip_fs
+            .open_read(&uri)
+            .unwrap()
+            .read_to_end(&mut streamed)
+            .unwrap();
+        assert_eq!(streamed, expected, "open_read mismatch for {inner}");
+        assert_eq!(zip_fs.read_bytes(&uri).unwrap(), expected);
+    }
+
+    // Synthetic 3,000-entry ZIP compare (audit #226 `syn_3000.zip` took 1,176 ms before O(1) seek!)
+    let left_3000 = dir.path().join("syn_3000_l.zip");
+    let right_3000 = dir.path().join("syn_3000_r.zip");
+    {
+        let mut wl = ZipWriter::new(File::create(&left_3000).unwrap());
+        let mut wr = ZipWriter::new(File::create(&right_3000).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for i in 0..3000u32 {
+            let name = format!("d{:02}/item_{:04}.txt", i % 30, i);
+            let mut body = format!("entry #{i:04} payload ").repeat(48).into_bytes();
+            wl.start_file(&name, opts).unwrap();
+            wl.write_all(&body).unwrap();
+            if i % 500 == 0 {
+                body[0] = b'X';
+            }
+            wr.start_file(&name, opts).unwrap();
+            wr.write_all(&body).unwrap();
+        }
+        wl.finish().unwrap();
+        wr.finish().unwrap();
+    }
+
+    let router = VfsRouter::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let t0 = Instant::now();
+    let cmp = compare_folders_with_router(
+        &VfsUri::from_local_path(&left_3000),
+        &VfsUri::from_local_path(&right_3000),
+        &router,
+        &ScanOptions::default()
+            .with_mode(ComparisonMode::BinaryBlake3)
+            .with_gitignore(false),
+        |_| {},
+        &cancel,
+    )
+    .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(cmp.counts.total_files, 3000);
+    assert_eq!(cmp.counts.same, 2994);
+    assert_eq!(cmp.counts.different, 6);
+    eprintln!("[BENCH] syn_3000.zip (3,000 entries x 2) BinaryBlake3 compare: {elapsed_ms} ms");
+}
+
+#[test]
+fn archive_lru_cache_eviction_single_flight_and_zip_apply_batch() {
+    use chrono::TimeZone;
+    use rayon::prelude::*;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let dir = tempdir().unwrap();
+
+    // 1. Entry-count LRU eviction (retains MRU `a`, evicts LRU `b` when `c` arrives — no clear() cliff!)
+    let tar_bytes = build_sample_tar_bytes();
+    let tar_a = dir.path().join("a.tar");
+    let tar_b = dir.path().join("b.tar");
+    let tar_c = dir.path().join("c.tar");
+    fs::write(&tar_a, &tar_bytes).unwrap();
+    fs::write(&tar_b, &tar_bytes).unwrap();
+    fs::write(&tar_c, &tar_bytes).unwrap();
+
+    let tar_fs = TarFs::with_cache_limits(2, 64 * 1024 * 1024);
+    let _ = tar_fs.list_dir(&VfsUri::tar(&tar_a, "")).unwrap();
+    let _ = tar_fs.list_dir(&VfsUri::tar(&tar_b, "")).unwrap();
+    assert_eq!(tar_fs.cached_archive_count(), 2);
+    // Touch `a` so `b` becomes least-recently-used.
+    let _ = tar_fs.stat(&VfsUri::tar(&tar_a, "README.md")).unwrap();
+    // Insert `c` -> must evict `b` ONLY and keep both `a` and `c`!
+    let _ = tar_fs.list_dir(&VfsUri::tar(&tar_c, "")).unwrap();
+    assert_eq!(tar_fs.cached_archive_count(), 2);
+    assert!(tar_fs.is_cached(&tar_a));
+    assert!(!tar_fs.is_cached(&tar_b));
+    assert!(tar_fs.is_cached(&tar_c));
+
+    // 2. Byte-weighted eviction keeps footprint bounded when max_bytes is tiny.
+    let tiny_byte_fs = TarFs::with_cache_limits(16, 1);
+    let _ = tiny_byte_fs.list_dir(&VfsUri::tar(&tar_a, "")).unwrap();
+    assert_eq!(tiny_byte_fs.cached_archive_count(), 1);
+    let _ = tiny_byte_fs.list_dir(&VfsUri::tar(&tar_b, "")).unwrap();
+    assert_eq!(tiny_byte_fs.cached_archive_count(), 1);
+    assert!(!tiny_byte_fs.is_cached(&tar_a));
+    assert!(tiny_byte_fs.is_cached(&tar_b));
+
+    // 3. Concurrent single-flight indexing + reads on a cold archive across 8 threads.
+    let cold_tar = TarFs::new();
+    (0..8).into_par_iter().for_each(|_| {
+        let data = cold_tar
+            .read_bytes(&VfsUri::tar(&tar_a, "src/nested/util.rs"))
+            .unwrap();
+        assert_eq!(data, b"pub const ANSWER: u32 = 42;\n");
+    });
+    assert_eq!(cold_tar.cached_archive_count(), 1);
+
+    // 4. `ZipFs::apply_batch` executes EnsureDir + UpsertFile + Rename + SetMtime + Delete in ONE repack!
+    let batch_zip = dir.path().join("batch_ops.zip");
+    {
+        let mut w = ZipWriter::new(File::create(&batch_zip).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("keep.txt", opts).unwrap();
+        w.write_all(b"keep me verbatim").unwrap();
+        w.start_file("old_name.txt", opts).unwrap();
+        w.write_all(b"will be renamed").unwrap();
+        w.start_file("drop_dir/obsolete.txt", opts).unwrap();
+        w.write_all(b"delete me").unwrap();
+        w.start_file("replace.txt", opts).unwrap();
+        w.write_all(b"v1").unwrap();
+        w.finish().unwrap();
+    }
+
+    let zip_fs = ZipFs::new();
+    // Prime cache first to verify cache invalidation before Windows atomic_replace_file!
+    assert_eq!(
+        zip_fs
+            .read_bytes(&VfsUri::zip(&batch_zip, "keep.txt"))
+            .unwrap(),
+        b"keep me verbatim"
+    );
+    let ts = chrono::Utc.with_ymd_and_hms(2025, 8, 20, 10, 30, 0).unwrap();
+    zip_fs
+        .apply_batch(
+            &batch_zip,
+            vec![
+                ZipMutation::EnsureDir {
+                    path: "added_dir".into(),
+                    mtime: ts,
+                },
+                ZipMutation::UpsertFile {
+                    path: "added_dir/new.txt".into(),
+                    data: b"fresh payload".to_vec(),
+                    mtime: ts,
+                },
+                ZipMutation::UpsertFile {
+                    path: "replace.txt".into(),
+                    data: b"v2 updated".to_vec(),
+                    mtime: ts,
+                },
+                ZipMutation::Rename {
+                    from: "old_name.txt".into(),
+                    to: "renamed.txt".into(),
+                },
+                ZipMutation::SetMtime {
+                    path: "keep.txt".into(),
+                    mtime: ts,
+                },
+                ZipMutation::Delete {
+                    path: "drop_dir".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(
+        zip_fs
+            .read_bytes(&VfsUri::zip(&batch_zip, "keep.txt"))
+            .unwrap(),
+        b"keep me verbatim"
+    );
+    assert_eq!(
+        zip_fs
+            .stat(&VfsUri::zip(&batch_zip, "keep.txt"))
+            .unwrap()
+            .modified
+            .unwrap()
+            .timestamp(),
+        ts.timestamp()
+    );
+    assert_eq!(
+        zip_fs
+            .read_bytes(&VfsUri::zip(&batch_zip, "renamed.txt"))
+            .unwrap(),
+        b"will be renamed"
+    );
+    assert_eq!(
+        zip_fs
+            .read_bytes(&VfsUri::zip(&batch_zip, "added_dir/new.txt"))
+            .unwrap(),
+        b"fresh payload"
+    );
+    assert_eq!(
+        zip_fs
+            .read_bytes(&VfsUri::zip(&batch_zip, "replace.txt"))
+            .unwrap(),
+        b"v2 updated"
+    );
+    assert!(!zip_fs.exists(&VfsUri::zip(&batch_zip, "old_name.txt")).unwrap());
+    assert!(!zip_fs.exists(&VfsUri::zip(&batch_zip, "drop_dir/obsolete.txt")).unwrap());
 }

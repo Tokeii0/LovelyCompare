@@ -14,21 +14,20 @@ use crate::model::{
     RevisionKind, TrackedChange, count_words,
 };
 use crate::ooxml::{
-    attr_local, compute_hashes, has_tag, open_ooxml_zip, parse_ooxml_metadata,
-    read_zip_text_optional,
+    OoxmlZipIndex, attr_local, compute_hashes, has_tag, open_ooxml_zip,
+    parse_ooxml_metadata_indexed, read_zip_text_indexed, with_mapped_file,
 };
 use crate::{DocsError, DocsResult};
 
 /// Read and extract a Word `.docx` file from disk.
 pub fn extract_docx_file(path: impl AsRef<Path>) -> DocsResult<ExtractedDocument> {
     let path_ref = path.as_ref();
-    let bytes = std::fs::read(path_ref)?;
     let file_name = path_ref
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("document.docx")
         .to_string();
-    let mut doc = extract_docx_bytes(&file_name, &bytes)?;
+    let mut doc = with_mapped_file(path_ref, |bytes| extract_docx_bytes(&file_name, bytes))?;
     doc.file_path = Some(path_ref.to_string_lossy().into_owned());
     Ok(doc)
 }
@@ -37,16 +36,17 @@ pub fn extract_docx_file(path: impl AsRef<Path>) -> DocsResult<ExtractedDocument
 pub fn extract_docx_bytes(file_name: &str, bytes: &[u8]) -> DocsResult<ExtractedDocument> {
     let (sha256, blake3) = compute_hashes(bytes);
     let mut archive = open_ooxml_zip(bytes)?;
+    let zip_index = OoxmlZipIndex::build(&archive);
     let mut warnings = Vec::new();
 
-    let Some(document_xml) = read_zip_text_optional(&mut archive, "word/document.xml")? else {
+    let Some(document_xml) = read_zip_text_indexed(&mut archive, &zip_index, "word/document.xml")? else {
         return Err(DocsError::InvalidDocument(format!(
             "DOCX archive '{file_name}' is missing required part 'word/document.xml'"
         )));
     };
 
-    let metadata = parse_ooxml_metadata(&mut archive, &mut warnings)?;
-    let comments = parse_comments_part(&mut archive, &mut warnings)?;
+    let metadata = parse_ooxml_metadata_indexed(&mut archive, &zip_index, &mut warnings)?;
+    let comments = parse_comments_part(&mut archive, &zip_index, &mut warnings)?;
 
     let xml_doc = roxmltree::Document::parse(&document_xml)
         .map_err(|e| DocsError::Parse(format!("failed to parse word/document.xml: {e}")))?;
@@ -374,9 +374,10 @@ fn parse_table(
 
 fn parse_comments_part(
     archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    zip_index: &OoxmlZipIndex,
     warnings: &mut Vec<String>,
 ) -> DocsResult<Vec<DocComment>> {
-    let Some(comments_xml) = read_zip_text_optional(archive, "word/comments.xml")? else {
+    let Some(comments_xml) = read_zip_text_indexed(archive, zip_index, "word/comments.xml")? else {
         return Ok(Vec::new());
     };
 

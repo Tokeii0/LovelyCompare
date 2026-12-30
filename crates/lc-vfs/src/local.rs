@@ -1,5 +1,5 @@
-use std::fs::{self, FileTimes, OpenOptions};
-use std::io::Read;
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -153,8 +153,7 @@ impl VfsProvider for LocalFs {
             b.metadata
                 .is_dir()
                 .cmp(&a.metadata.is_dir())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| crate::archive::cmp_name_case_insensitive(&a.name, &b.name))
         });
 
         Ok(entries)
@@ -197,6 +196,32 @@ impl VfsProvider for LocalFs {
             }
         }
         fs::write(path, data).map_err(|e| VfsError::from_io(path.display().to_string(), e))
+    }
+
+    fn write_stream(&self, uri: &VfsUri, reader: &mut dyn Read) -> VfsResult<u64> {
+        let path = Self::extract_path(uri)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| VfsError::from_io(parent.display().to_string(), e))?;
+            }
+        }
+        let mut out =
+            File::create(path).map_err(|e| VfsError::from_io(path.display().to_string(), e))?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(VfsError::from_io(path.display().to_string(), e)),
+            };
+            out.write_all(&buf[..n])
+                .map_err(|e| VfsError::from_io(path.display().to_string(), e))?;
+            total += n as u64;
+        }
+        Ok(total)
     }
 
     fn create_dir_all(&self, uri: &VfsUri) -> VfsResult<()> {

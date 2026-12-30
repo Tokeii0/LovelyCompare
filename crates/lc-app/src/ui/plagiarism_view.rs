@@ -36,7 +36,8 @@ use crate::i18n::I18n;
 use crate::state::TabKind;
 use crate::theme::DiffThemeColors;
 use crate::ui::diff_scrollbar::{
-    DiffScrollbarState, DiffTrackKind, render_diff_scrollbar, segments_from_statuses,
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, render_diff_scrollbar,
+    segments_from_statuses,
 };
 use crate::ui::file_picker::{FileFilter, pick_file_async, pick_folder_async};
 use crate::ui::syntax_render::build_styled_code_line;
@@ -47,6 +48,8 @@ use crate::ui::{
 };
 
 const MATCH_ROW_HEIGHT_PX: f32 = 84.0;
+const MAX_RENDERED_PASSAGES: usize = 24;
+const MAX_RENDERED_PASSAGE_LINES: usize = 160;
 
 const PLAG_FILE_FILTERS: &[FileFilter] = &[
     FileFilter::new(
@@ -141,6 +144,8 @@ const THRESHOLD_PRESETS: [(u32, f64); 5] = [
 struct CachedPassageSyntax {
     left_lines: Vec<String>,
     right_lines: Vec<String>,
+    left_total_lines: usize,
+    right_total_lines: usize,
     left_spans: Vec<Vec<SyntaxSpan>>,
     right_spans: Vec<Vec<SyntaxSpan>>,
 }
@@ -170,8 +175,10 @@ pub struct PlagiarismView {
 
     // Scan results & selection
     last_report: Option<BatchSimilarityReport>,
+    cached_matches_segments: Arc<[DiffTrackSegment]>,
     selected_match_ix: Option<usize>,
     cached_passage_syntax: Vec<CachedPassageSyntax>,
+    passage_syntax_gen: u64,
     is_demo_result: bool,
 
     // Virtualized match list scroll handle
@@ -293,8 +300,10 @@ impl PlagiarismView {
             right_roots_input,
             peer_roots_input,
             last_report: None,
+            cached_matches_segments: Arc::from([]),
             selected_match_ix: None,
             cached_passage_syntax: Vec::new(),
+            passage_syntax_gen: 0,
             is_demo_result: false,
             matches_scroll: UniformListScrollHandle::new(),
             matches_scrollbar_state: DiffScrollbarState::new(),
@@ -614,7 +623,7 @@ impl PlagiarismView {
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
-            match job {
+            let report = match job {
                 ScanJob::Snippet {
                     name,
                     code,
@@ -629,21 +638,28 @@ impl PlagiarismView {
                     &config,
                     None,
                     Some(cancel.as_ref()),
-                ),
+                )?,
                 ScanJob::Batch { left, right, .. } => compare_batch_directories(
                     &left,
                     &right,
                     &config,
                     None,
                     Some(cancel.as_ref()),
-                ),
+                )?,
                 ScanJob::Peer { roots, .. } => compare_corpus_all_pairs(
                     &roots,
                     &config,
                     None,
                     Some(cancel.as_ref()),
-                ),
-            }
+                )?,
+            };
+            let matches_segments = compute_matches_segments(&report.matches);
+            let initial_syntax = report
+                .matches
+                .first()
+                .map(build_passage_syntax_cache)
+                .unwrap_or_default();
+            Ok::<_, PlagiarismError>((report, matches_segments, initial_syntax))
         });
 
         cx.spawn(async move |this, cx| {
@@ -655,12 +671,14 @@ impl PlagiarismView {
                 view.is_scanning = false;
                 let i18n = view.rt.i18n();
                 match result {
-                    Ok(report) => {
+                    Ok((report, matches_segments, initial_syntax)) => {
                         view.is_demo_result = is_demo;
                         let first_sel = (!report.matches.is_empty()).then_some(0);
                         view.selected_match_ix = first_sel;
                         view.last_report = Some(report);
-                        view.rebuild_selected_passage_syntax();
+                        view.cached_matches_segments = matches_segments;
+                        view.passage_syntax_gen = view.passage_syntax_gen.wrapping_add(1);
+                        view.cached_passage_syntax = initial_syntax;
                         view.emit_status(cx);
                         view.emit_ai_context(cx);
 
@@ -714,7 +732,7 @@ impl PlagiarismView {
             return;
         }
         self.selected_match_ix = Some(index);
-        self.rebuild_selected_passage_syntax();
+        self.rebuild_selected_passage_syntax(cx);
         self.emit_ai_context(cx);
         cx.notify();
     }
@@ -725,11 +743,30 @@ impl PlagiarismView {
         rep.matches.get(ix)
     }
 
-    fn rebuild_selected_passage_syntax(&mut self) {
-        self.cached_passage_syntax = match self.selected_match() {
-            Some(m) => build_passage_syntax_cache(m),
-            None => Vec::new(),
+    fn rebuild_selected_passage_syntax(&mut self, cx: &mut Context<Self>) {
+        self.passage_syntax_gen = self.passage_syntax_gen.wrapping_add(1);
+        let generation = self.passage_syntax_gen;
+        self.cached_passage_syntax.clear();
+
+        let Some(pair) = self.selected_match().cloned() else {
+            return;
         };
+
+        let bg = cx
+            .background_executor()
+            .spawn(async move { build_passage_syntax_cache(&pair) });
+
+        cx.spawn(async move |this, cx| {
+            let syntax = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.passage_syntax_gen != generation {
+                    return;
+                }
+                view.cached_passage_syntax = syntax;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_text_compare(&self, pair: &PairSimilarityMatch, cx: &mut Context<Self>) {
@@ -767,7 +804,7 @@ impl PlagiarismView {
 
     fn export_report(&self, format: ExportFormat, cx: &mut Context<Self>) {
         let i18n = self.rt.i18n();
-        let Some(report) = &self.last_report else {
+        let Some(report) = self.last_report.clone() else {
             cx.emit(ViewEvent::Toast {
                 is_error: true,
                 message: i18n
@@ -777,30 +814,8 @@ impl PlagiarismView {
             return;
         };
 
-        let content_res: Result<String, String> = match format {
-            ExportFormat::Html => Ok(export_forensic_html(
-                report,
-                self.rt.theme_id,
-                self.rt.locale,
-            )),
-            ExportFormat::Markdown => Ok(export_forensic_markdown(report, self.rt.locale)),
-            ExportFormat::Json => {
-                export_forensic_json(report).map_err(|e| format!("JSON serialization failed: {e}"))
-            }
-            ExportFormat::Csv => Ok(export_forensic_csv(report)),
-        };
-
-        let content = match content_res {
-            Ok(c) => c,
-            Err(err) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: err,
-                });
-                return;
-            }
-        };
-
+        let theme_id = self.rt.theme_id;
+        let locale = self.rt.locale;
         let safe_id = report
             .report_id
             .chars()
@@ -813,32 +828,52 @@ impl PlagiarismView {
         );
         let out_path = std::env::temp_dir().join(filename);
 
-        match std::fs::write(&out_path, content) {
-            Ok(()) => {
-                let msg = format!(
-                    "{} ({}): {}",
-                    i18n.pick("已导出取证报告", "Exported forensic report"),
-                    format.label(),
-                    out_path.display()
-                );
-                cx.emit(ViewEvent::LogOperation(msg.clone()));
-                cx.emit(ViewEvent::Toast {
-                    is_error: false,
-                    message: msg,
-                });
-            }
-            Err(err) => {
-                let msg = format!(
-                    "{}: {err}",
-                    i18n.pick("导出取证报告失败", "Failed to write forensic report")
-                );
-                cx.emit(ViewEvent::LogOperation(msg.clone()));
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: msg,
-                });
-            }
-        }
+        let bg = cx.background_executor().spawn(async move {
+            let content_res: Result<String, String> = match format {
+                ExportFormat::Html => Ok(export_forensic_html(&report, theme_id, locale)),
+                ExportFormat::Markdown => Ok(export_forensic_markdown(&report, locale)),
+                ExportFormat::Json => export_forensic_json(&report)
+                    .map_err(|e| format!("JSON serialization failed: {e}")),
+                ExportFormat::Csv => Ok(export_forensic_csv(&report)),
+            };
+            content_res
+                .and_then(|content| std::fs::write(&out_path, content).map_err(|e| e.to_string()))
+                .map(|()| out_path)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                let i18n = this.rt.i18n();
+                match res {
+                    Ok(out_path) => {
+                        let msg = format!(
+                            "{} ({}): {}",
+                            i18n.pick("已导出取证报告", "Exported forensic report"),
+                            format.label(),
+                            out_path.display()
+                        );
+                        cx.emit(ViewEvent::LogOperation(msg.clone()));
+                        cx.emit(ViewEvent::Toast {
+                            is_error: false,
+                            message: msg,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "{}: {err}",
+                            i18n.pick("导出取证报告失败", "Failed to write forensic report")
+                        );
+                        cx.emit(ViewEvent::LogOperation(msg.clone()));
+                        cx.emit(ViewEvent::Toast {
+                            is_error: true,
+                            message: msg,
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn emit_status(&self, cx: &mut Context<Self>) {
@@ -1842,21 +1877,6 @@ impl PlagiarismView {
                     )
                     .into_any_element()
             } else {
-                let match_segments = self
-                    .last_report
-                    .as_ref()
-                    .map(|rep| {
-                        segments_from_statuses(
-                            match_count,
-                            rep.matches.iter().map(|p| match p.risk {
-                                PlagiarismRisk::Critical => Some(DiffTrackKind::Removed),
-                                PlagiarismRisk::High => Some(DiffTrackKind::Warning),
-                                PlagiarismRisk::Moderate => Some(DiffTrackKind::Moved),
-                                PlagiarismRisk::Low => Some(DiffTrackKind::Added),
-                            }),
-                        )
-                    })
-                    .unwrap_or_default();
                 let cursor_ratio = self.selected_match_ix.and_then(|ix| {
                     (match_count > 0)
                         .then(|| ((ix as f32 + 0.5) / match_count as f32).clamp(0.0, 1.0))
@@ -2046,7 +2066,7 @@ impl PlagiarismView {
                         &self.matches_scrollbar_state,
                         match_count,
                         MATCH_ROW_HEIGHT_PX,
-                        match_segments,
+                        self.cached_matches_segments.clone(),
                         cursor_ratio,
                         &c,
                         cx,
@@ -2320,13 +2340,43 @@ impl PlagiarismView {
                             ))
                             .into_any_element()
                     } else {
+                        let omitted_passages =
+                            pair.passages.len().saturating_sub(MAX_RENDERED_PASSAGES);
                         v_flex()
                             .w_full()
                             .gap(px(12.))
-                            .children(pair.passages.iter().enumerate().map(|(p_ix, passage)| {
-                                let cached = self.cached_passage_syntax.get(p_ix);
-                                self.render_passage_card(p_ix, pair, passage, cached)
-                            }))
+                            .children(
+                                pair.passages
+                                    .iter()
+                                    .take(MAX_RENDERED_PASSAGES)
+                                    .enumerate()
+                                    .map(|(p_ix, passage)| {
+                                        let cached = self.cached_passage_syntax.get(p_ix);
+                                        self.render_passage_card(p_ix, pair, passage, cached)
+                                    }),
+                            )
+                            .when(omitted_passages > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(c.surface_panel)
+                                        .border_1()
+                                        .border_color(c.border_default)
+                                        .text_xs()
+                                        .text_color(c.text_muted)
+                                        .child(if i18n.locale() == Locale::ZhCn {
+                                            format!(
+                                                "已显示前 {MAX_RENDERED_PASSAGES} 段匹配代码（其余 {omitted_passages} 段已省略以保持流畅，可导出报告或打开文本对比查看全部）"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Showing first {MAX_RENDERED_PASSAGES} matched passages ({omitted_passages} more omitted for smooth rendering — export report or open Text Diff to inspect all)"
+                                            )
+                                        }),
+                                )
+                            })
                             .into_any_element()
                     }),
             )
@@ -2348,27 +2398,40 @@ impl PlagiarismView {
         let fallback_left: Vec<String>;
         let fallback_right: Vec<String>;
         let empty_spans: &[Vec<SyntaxSpan>] = &[];
-        let (left_lines, right_lines, left_spans, right_spans) = if let Some(cache) = cached {
-            (
-                cache.left_lines.as_slice(),
-                cache.right_lines.as_slice(),
-                cache.left_spans.as_slice(),
-                cache.right_spans.as_slice(),
-            )
-        } else {
-            fallback_left = passage.left_excerpt.lines().map(ToString::to_string).collect();
-            fallback_right = passage
-                .right_excerpt
-                .lines()
-                .map(ToString::to_string)
-                .collect();
-            (
-                fallback_left.as_slice(),
-                fallback_right.as_slice(),
-                empty_spans,
-                empty_spans,
-            )
-        };
+        let (left_lines, right_lines, left_total, right_total, left_spans, right_spans) =
+            if let Some(cache) = cached {
+                (
+                    cache.left_lines.as_slice(),
+                    cache.right_lines.as_slice(),
+                    cache.left_total_lines,
+                    cache.right_total_lines,
+                    cache.left_spans.as_slice(),
+                    cache.right_spans.as_slice(),
+                )
+            } else {
+                let l_total = passage.left_excerpt.lines().count();
+                let r_total = passage.right_excerpt.lines().count();
+                fallback_left = passage
+                    .left_excerpt
+                    .lines()
+                    .take(MAX_RENDERED_PASSAGE_LINES)
+                    .map(ToString::to_string)
+                    .collect();
+                fallback_right = passage
+                    .right_excerpt
+                    .lines()
+                    .take(MAX_RENDERED_PASSAGE_LINES)
+                    .map(ToString::to_string)
+                    .collect();
+                (
+                    fallback_left.as_slice(),
+                    fallback_right.as_slice(),
+                    l_total,
+                    r_total,
+                    empty_spans,
+                    empty_spans,
+                )
+            };
 
         v_flex()
             .w_full()
@@ -2462,8 +2525,10 @@ impl PlagiarismView {
                         passage.left_start_line,
                         passage.left_end_line,
                         left_lines,
+                        left_total,
                         left_spans,
                         code_font_size,
+                        i18n,
                         &c,
                     ))
                     .child(hairline_v(&c))
@@ -2474,8 +2539,10 @@ impl PlagiarismView {
                         passage.right_start_line,
                         passage.right_end_line,
                         right_lines,
+                        right_total,
                         right_spans,
                         code_font_size,
+                        i18n,
                         &c,
                     )),
             )
@@ -2523,11 +2590,14 @@ fn render_code_excerpt_pane(
     start_line: usize,
     end_line: usize,
     lines: &[String],
+    total_lines: usize,
     syntax_spans: &[Vec<SyntaxSpan>],
     font_size: Pixels,
+    i18n: I18n,
     c: &DiffThemeColors,
 ) -> impl IntoElement {
     let empty_spans: &[SyntaxSpan] = &[];
+    let omitted_lines = total_lines.saturating_sub(lines.len());
     v_flex()
         .flex_1()
         .min_w(px(0.))
@@ -2609,7 +2679,22 @@ fn render_code_excerpt_pane(
                                 .overflow_hidden()
                                 .child(styled),
                         )
-                })),
+                }))
+                .when(omitted_lines > 0, |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .text_size(px(11.))
+                            .text_color(c.text_muted)
+                            .child(if i18n.locale() == Locale::ZhCn {
+                                format!("… 已省略其余 {omitted_lines} 行（点击「打开文本对比」查看完整内容）")
+                            } else {
+                                format!("… +{omitted_lines} more lines omitted (click 'Open Text Diff' to inspect full file)")
+                            }),
+                    )
+                }),
         )
 }
 
@@ -2931,18 +3016,36 @@ fn source_language_to_syntax_id(lang: SourceLanguage, path_hint: &str, first_lin
     }
 }
 
+fn compute_matches_segments(matches: &[PairSimilarityMatch]) -> Arc<[DiffTrackSegment]> {
+    segments_from_statuses(
+        matches.len(),
+        matches.iter().map(|p| match p.risk {
+            PlagiarismRisk::Critical => Some(DiffTrackKind::Removed),
+            PlagiarismRisk::High => Some(DiffTrackKind::Warning),
+            PlagiarismRisk::Moderate => Some(DiffTrackKind::Moved),
+            PlagiarismRisk::Low => Some(DiffTrackKind::Added),
+        }),
+    )
+    .into()
+}
+
 fn build_passage_syntax_cache(pair: &PairSimilarityMatch) -> Vec<CachedPassageSyntax> {
     pair.passages
         .iter()
+        .take(MAX_RENDERED_PASSAGES)
         .map(|passage| {
+            let left_total_lines = passage.left_excerpt.lines().count();
+            let right_total_lines = passage.right_excerpt.lines().count();
             let left_lines: Vec<String> = passage
                 .left_excerpt
                 .lines()
+                .take(MAX_RENDERED_PASSAGE_LINES)
                 .map(ToString::to_string)
                 .collect();
             let right_lines: Vec<String> = passage
                 .right_excerpt
                 .lines()
+                .take(MAX_RENDERED_PASSAGE_LINES)
                 .map(ToString::to_string)
                 .collect();
 
@@ -2965,6 +3068,8 @@ fn build_passage_syntax_cache(pair: &PairSimilarityMatch) -> Vec<CachedPassageSy
                 right_spans: highlight_lines(&r_lang, &r_refs),
                 left_lines,
                 right_lines,
+                left_total_lines,
+                right_total_lines,
             }
         })
         .collect()

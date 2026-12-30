@@ -930,3 +930,104 @@ fn covers_all_remaining_extended_languages() {
     }
 }
 
+#[test]
+fn smali_pathological_bracket_run_is_linear_and_instant() {
+    let evil = "[".repeat(64 * 1024);
+    let t0 = Instant::now();
+    let res = highlight_lines("smali", &[evil.as_str()]);
+    let elapsed = t0.elapsed();
+
+    assert_span_invariants(&[evil.as_str()], &res);
+    assert_eq!(res[0].len(), 1);
+    assert_eq!(res[0][0].role, SyntaxRole::Punctuation);
+    assert_eq!(res[0][0].range, 0..evil.len());
+    assert!(
+        elapsed.as_millis() < 250,
+        "64 KiB `[[[[` Smali line took {:?} (expected O(L) < 250ms)",
+        elapsed
+    );
+
+    // Valid nested Dalvik array descriptor still highlights as TypeName.
+    let valid = "    check-cast v0, [[[Ljava/lang/String;";
+    let vres = highlight_lines("smali", &[valid]);
+    assert_span_invariants(&[valid], &vres);
+    assert!(has_token_with_role(
+        &[valid],
+        &vres,
+        "[[[Ljava/lang/String;",
+        SyntaxRole::TypeName
+    ));
+}
+
+#[test]
+fn native_routed_mainstream_languages_highlight_fast_with_rich_roles() {
+    let samples: &[(&str, &str, &[SyntaxRole])] = &[
+        (
+            "javascript",
+            "// bundle\nexport async function fetchItem(id) {\n  const msg = `item:${id}`;\n  if (!id) return null;\n  return 42;\n}",
+            &[
+                SyntaxRole::Comment,
+                SyntaxRole::ControlFlow,
+                SyntaxRole::Keyword,
+                SyntaxRole::Function,
+                SyntaxRole::String,
+                SyntaxRole::Constant,
+                SyntaxRole::Number,
+            ],
+        ),
+        (
+            "c",
+            "#include <stdint.h>\n/* fast */\nstatic uint32_t sum(const int *xs, size_t n) {\n  if (n == 0) return 0;\n  return 1;\n}",
+            &[
+                SyntaxRole::Attribute,
+                SyntaxRole::String,
+                SyntaxRole::Comment,
+                SyntaxRole::Keyword,
+                SyntaxRole::TypeName,
+                SyntaxRole::ControlFlow,
+                SyntaxRole::Number,
+            ],
+        ),
+        (
+            "sql",
+            "/* report */\nSELECT COUNT(id), 'active''s' FROM users WHERE deleted_at IS NULL AND score >= 100;",
+            &[
+                SyntaxRole::Comment,
+                SyntaxRole::Keyword,
+                SyntaxRole::Function,
+                SyntaxRole::String,
+                SyntaxRole::Constant,
+                SyntaxRole::Number,
+            ],
+        ),
+        (
+            "python",
+            "@dataclass\nclass Item:\n    def render(self):\n        s = rf\"\"\"raw {1}\"\"\"\n        return True if s else None",
+            &[
+                SyntaxRole::Attribute,
+                SyntaxRole::Keyword,
+                SyntaxRole::TypeName,
+                SyntaxRole::Function,
+                SyntaxRole::String,
+                SyntaxRole::ControlFlow,
+                SyntaxRole::Constant,
+            ],
+        ),
+    ];
+
+    for &(lang, code, expected_roles) in samples {
+        let lines: Vec<&str> = code.lines().collect();
+        let res = highlight_lines(lang, &lines);
+        assert_span_invariants(&lines, &res);
+        let found = collect_roles(&res);
+        for &role in expected_roles {
+            assert!(
+                found.contains(&role),
+                "native language `{lang}` missing role {:?}, got {:?}",
+                role,
+                found
+            );
+        }
+    }
+}
+

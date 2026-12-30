@@ -203,9 +203,13 @@ pub fn compare_apk_files(
     left: impl AsRef<Path>,
     right: impl AsRef<Path>,
 ) -> ApkResult<ApkCompareReport> {
-    let left_analysis = analyze_apk_file(left)?;
-    let right_analysis = analyze_apk_file(right)?;
-    Ok(compare_apk_analyses(left_analysis, right_analysis))
+    let left_ref = left.as_ref();
+    let right_ref = right.as_ref();
+    let (left_res, right_res) = rayon::join(
+        || analyze_apk_file(left_ref),
+        || analyze_apk_file(right_ref),
+    );
+    Ok(compare_apk_analyses(left_res?, right_res?))
 }
 
 /// Compare two in-memory APK buffers and produce an [`ApkCompareReport`].
@@ -215,9 +219,13 @@ pub fn compare_apk_bytes(
     right_name: impl Into<String>,
     right_bytes: &[u8],
 ) -> ApkResult<ApkCompareReport> {
-    let left_analysis = analyze_apk_bytes(left_name, left_bytes)?;
-    let right_analysis = analyze_apk_bytes(right_name, right_bytes)?;
-    Ok(compare_apk_analyses(left_analysis, right_analysis))
+    let left_name = left_name.into();
+    let right_name = right_name.into();
+    let (left_res, right_res) = rayon::join(
+        || analyze_apk_bytes(left_name, left_bytes),
+        || analyze_apk_bytes(right_name, right_bytes),
+    );
+    Ok(compare_apk_analyses(left_res?, right_res?))
 }
 
 /// Compare two pre-analyzed [`ApkAnalysis`] structures into an [`ApkCompareReport`].

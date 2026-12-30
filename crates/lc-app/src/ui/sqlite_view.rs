@@ -19,6 +19,8 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -41,8 +43,8 @@ use uuid::Uuid;
 use crate::state::FocusedLineDetail;
 use crate::theme::DiffThemeColors;
 use crate::ui::diff_scrollbar::{
-    DiffScrollbarState, DiffTrackKind, diff_scrollbar_header_cap, render_diff_scrollbar,
-    segments_from_diff_kinds, segments_from_statuses,
+    DiffScrollbarState, DiffTrackKind, DiffTrackSegment, diff_scrollbar_header_cap,
+    render_diff_scrollbar, segments_from_diff_kinds, segments_from_statuses,
 };
 use crate::ui::file_picker::{FileFilter, pick_file_async, save_file_async};
 use crate::ui::syntax_render::build_styled_code_line;
@@ -57,6 +59,7 @@ const ROW_GRID_HEIGHT_PX: f32 = 30.0;
 const DDL_ROW_HEIGHT_PX: f32 = 22.0;
 const SQL_PATCH_ROW_HEIGHT_PX: f32 = 21.0;
 const MAX_VISIBLE_GRID_COLUMNS: usize = 6;
+const SEARCH_DEBOUNCE_MS: u64 = 140;
 
 const SQLITE_FILE_FILTERS: &[FileFilter] = &[
     FileFilter::new("SQLite Database", &["db", "sqlite", "sqlite3", "db3"]),
@@ -98,11 +101,21 @@ struct SchemaTarget {
     name: String,
 }
 
+struct PreparedDdlDiff {
+    diff_result: DiffResult,
+    left_syntax: Vec<Vec<SyntaxSpan>>,
+    right_syntax: Vec<Vec<SyntaxSpan>>,
+    ddl_segments: Arc<[DiffTrackSegment]>,
+}
+
 struct PreparedSqliteReport {
     report: SqliteCompareReport,
     migration_sql: String,
     migration_lines: Vec<String>,
     migration_syntax: Vec<Vec<SyntaxSpan>>,
+    patch_segments: Arc<[DiffTrackSegment]>,
+    initial_schema_target: Option<SchemaTarget>,
+    initial_ddl_diff: Option<PreparedDdlDiff>,
     is_demo: bool,
 }
 
@@ -128,17 +141,24 @@ pub struct SqliteView {
     report: Option<SqliteCompareReport>,
     selected_table_idx: usize,
     filtered_row_indices: Vec<usize>,
+    cached_rows_segments: Arc<[DiffTrackSegment]>,
     selected_row_pos: Option<usize>,
 
     selected_schema_target: Option<SchemaTarget>,
     ddl_diff_result: Option<DiffResult>,
     left_ddl_syntax: Vec<Vec<SyntaxSpan>>,
     right_ddl_syntax: Vec<Vec<SyntaxSpan>>,
+    cached_ddl_segments: Arc<[DiffTrackSegment]>,
     selected_ddl_row: Option<usize>,
+    is_loading_ddl: bool,
 
     migration_sql: String,
     migration_lines: Vec<String>,
     migration_syntax: Vec<Vec<SyntaxSpan>>,
+    cached_patch_segments: Arc<[DiffTrackSegment]>,
+
+    row_search_gen: u64,
+    ddl_diff_gen: u64,
 
     rows_scroll: UniformListScrollHandle,
     rows_scrollbar_state: DiffScrollbarState,
@@ -210,11 +230,15 @@ impl SqliteView {
         let sub_search = cx.subscribe_in(
             &row_search_input,
             window,
-            |this, _, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+            |this, _, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
                     this.rebuild_filtered_rows(cx);
                     cx.notify();
                 }
+                InputEvent::Change => {
+                    this.schedule_row_search_rebuild(cx);
+                }
+                _ => {}
             },
         );
 
@@ -237,15 +261,21 @@ impl SqliteView {
             report: None,
             selected_table_idx: 0,
             filtered_row_indices: Vec::new(),
+            cached_rows_segments: Arc::from([]),
             selected_row_pos: None,
             selected_schema_target: None,
             ddl_diff_result: None,
             left_ddl_syntax: Vec::new(),
             right_ddl_syntax: Vec::new(),
+            cached_ddl_segments: Arc::from([]),
             selected_ddl_row: None,
+            is_loading_ddl: false,
             migration_sql: String::new(),
             migration_lines: Vec::new(),
             migration_syntax: Vec::new(),
+            cached_patch_segments: Arc::from([]),
+            row_search_gen: 0,
+            ddl_diff_gen: 0,
             rows_scroll: UniformListScrollHandle::new(),
             rows_scrollbar_state: DiffScrollbarState::new(),
             ddl_scroll: UniformListScrollHandle::new(),
@@ -531,6 +561,7 @@ impl SqliteView {
         self.migration_sql = prepared.migration_sql;
         self.migration_lines = prepared.migration_lines;
         self.migration_syntax = prepared.migration_syntax;
+        self.cached_patch_segments = prepared.patch_segments;
         self.report = Some(prepared.report);
 
         // Pick first table with data diffs as default focus, falling back to table 0.
@@ -547,9 +578,22 @@ impl SqliteView {
         self.selected_row_pos = None;
         self.rebuild_filtered_rows(cx);
 
-        // Pick first changed schema object (preferring modified/added table), falling back to first table.
-        self.selected_schema_target = self.report.as_ref().and_then(pick_initial_schema_target);
-        self.rebuild_ddl_diff();
+        // Apply precomputed initial DDL diff (built on background thread) and cancel any stale DDL job.
+        self.ddl_diff_gen = self.ddl_diff_gen.wrapping_add(1);
+        self.is_loading_ddl = false;
+        self.selected_schema_target = prepared.initial_schema_target;
+        self.selected_ddl_row = None;
+        if let Some(ddl) = prepared.initial_ddl_diff {
+            self.ddl_diff_result = Some(ddl.diff_result);
+            self.left_ddl_syntax = ddl.left_syntax;
+            self.right_ddl_syntax = ddl.right_syntax;
+            self.cached_ddl_segments = ddl.ddl_segments;
+        } else {
+            self.ddl_diff_result = None;
+            self.left_ddl_syntax.clear();
+            self.right_ddl_syntax.clear();
+            self.cached_ddl_segments = Arc::from([]);
+        }
         self.emit_status_and_ai(cx);
 
         if let Some(report) = &self.report {
@@ -670,12 +714,33 @@ impl SqliteView {
         });
     }
 
+    fn schedule_row_search_rebuild(&mut self, cx: &mut Context<Self>) {
+        self.row_search_gen = self.row_search_gen.wrapping_add(1);
+        let generation = self.row_search_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.row_search_gen != generation {
+                    return;
+                }
+                view.rebuild_filtered_rows(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn rebuild_filtered_rows(&mut self, cx: &App) {
+        self.row_search_gen = self.row_search_gen.wrapping_add(1);
         self.filtered_row_indices.clear();
         let Some(report) = &self.report else {
+            self.cached_rows_segments = Arc::from([]);
             return;
         };
         let Some(td) = report.table_diffs.get(self.selected_table_idx) else {
+            self.cached_rows_segments = Arc::from([]);
             return;
         };
         let query = self.row_search_input.read(cx).value().trim().to_ascii_lowercase();
@@ -714,6 +779,19 @@ impl SqliteView {
         {
             self.selected_row_pos = None;
         }
+        let row_count = self.filtered_row_indices.len();
+        self.cached_rows_segments = segments_from_statuses(
+            row_count,
+            self.filtered_row_indices.iter().map(|&r_idx| {
+                td.rows.get(r_idx).and_then(|r| match r.status {
+                    RowDiffStatus::Added => Some(DiffTrackKind::Added),
+                    RowDiffStatus::Removed => Some(DiffTrackKind::Removed),
+                    RowDiffStatus::Modified => Some(DiffTrackKind::Modified),
+                    RowDiffStatus::Unchanged => None,
+                })
+            }),
+        )
+        .into();
     }
 
     fn select_table(&mut self, table_idx: usize, cx: &mut Context<Self>) {
@@ -726,28 +804,51 @@ impl SqliteView {
     }
 
     fn select_schema_target(&mut self, target: SchemaTarget, cx: &mut Context<Self>) {
+        if self.selected_schema_target.as_ref() == Some(&target)
+            && (self.ddl_diff_result.is_some() || self.is_loading_ddl)
+        {
+            return;
+        }
         self.selected_schema_target = Some(target);
         self.selected_ddl_row = None;
-        self.rebuild_ddl_diff();
+        self.rebuild_ddl_diff(cx);
         cx.notify();
     }
 
-    fn rebuild_ddl_diff(&mut self) {
+    fn rebuild_ddl_diff(&mut self, cx: &mut Context<Self>) {
+        self.ddl_diff_gen = self.ddl_diff_gen.wrapping_add(1);
+        let generation = self.ddl_diff_gen;
         self.ddl_diff_result = None;
         self.left_ddl_syntax.clear();
         self.right_ddl_syntax.clear();
+        self.cached_ddl_segments = Arc::from([]);
 
         let (Some(report), Some(target)) = (&self.report, &self.selected_schema_target) else {
+            self.is_loading_ddl = false;
             return;
         };
 
         let (left_sql, right_sql) = lookup_schema_ddl(report, target);
-        let diff = diff_text_default(&left_sql, &right_sql);
-        let left_lines: Vec<&str> = left_sql.lines().collect();
-        let right_lines: Vec<&str> = right_sql.lines().collect();
-        self.left_ddl_syntax = highlight_lines("sql", &left_lines);
-        self.right_ddl_syntax = highlight_lines("sql", &right_lines);
-        self.ddl_diff_result = Some(diff);
+        self.is_loading_ddl = true;
+        let bg = cx
+            .background_executor()
+            .spawn(async move { compute_ddl_diff(&left_sql, &right_sql) });
+
+        cx.spawn(async move |this, cx| {
+            let prepared = bg.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.ddl_diff_gen != generation {
+                    return;
+                }
+                view.is_loading_ddl = false;
+                view.ddl_diff_result = Some(prepared.diff_result);
+                view.left_ddl_syntax = prepared.left_syntax;
+                view.right_ddl_syntax = prepared.right_syntax;
+                view.cached_ddl_segments = prepared.ddl_segments;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn emit_selected_row_detail(&self, filtered_pos: usize, cx: &mut Context<Self>) {
@@ -884,57 +985,60 @@ impl SqliteView {
             ),
         };
 
-        let content_res: Result<String, String> = match fmt {
-            ExportFormat::SqlMigration => Ok(export_sql_migration_patch(&report)),
-            ExportFormat::Html => Ok(export_sqlite_html(&report, theme, locale)),
-            ExportFormat::Markdown => Ok(export_sqlite_markdown(&report)),
-            ExportFormat::Json => export_sqlite_json(&report).map_err(|e| e.to_string()),
-        };
-
-        let content = match content_res {
-            Ok(c) => c,
-            Err(err) => {
-                cx.emit(ViewEvent::Toast {
-                    is_error: true,
-                    message: err,
-                });
-                return;
-            }
-        };
-
         save_file_async(
             title,
             default_name,
             filters,
             window,
             cx,
-            move |this, path, _window, cx| {
-                let i18n = this.rt.i18n();
-                match std::fs::write(&path, content.as_bytes()) {
-                    Ok(()) => {
-                        let msg = format!(
-                            "{}: {}",
-                            i18n.pick("已导出文件", "Exported file"),
-                            path.display()
-                        );
-                        cx.emit(ViewEvent::LogOperation(msg.clone()));
-                        cx.emit(ViewEvent::Toast {
-                            is_error: false,
-                            message: msg,
-                        });
-                    }
-                    Err(err) => {
-                        let msg = format!(
-                            "{}: {err}",
-                            i18n.pick("写入导出文件失败", "Failed to write exported file")
-                        );
-                        cx.emit(ViewEvent::LogOperation(msg.clone()));
-                        cx.emit(ViewEvent::Toast {
-                            is_error: true,
-                            message: msg,
-                        });
-                    }
-                }
+            move |_this, path, _window, cx| {
+                let bg = cx.background_executor().spawn(async move {
+                    let content_res: Result<String, String> = match fmt {
+                        ExportFormat::SqlMigration => Ok(export_sql_migration_patch(&report)),
+                        ExportFormat::Html => Ok(export_sqlite_html(&report, theme, locale)),
+                        ExportFormat::Markdown => Ok(export_sqlite_markdown(&report)),
+                        ExportFormat::Json => {
+                            export_sqlite_json(&report).map_err(|e| e.to_string())
+                        }
+                    };
+                    content_res
+                        .and_then(|content| {
+                            std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())
+                        })
+                        .map(|()| path)
+                });
+                cx.spawn(async move |this, cx| {
+                    let res = bg.await;
+                    let _ = this.update(cx, |this, cx| {
+                        let i18n = this.rt.i18n();
+                        match res {
+                            Ok(path) => {
+                                let msg = format!(
+                                    "{}: {}",
+                                    i18n.pick("已导出文件", "Exported file"),
+                                    path.display()
+                                );
+                                cx.emit(ViewEvent::LogOperation(msg.clone()));
+                                cx.emit(ViewEvent::Toast {
+                                    is_error: false,
+                                    message: msg,
+                                });
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "{}: {err}",
+                                    i18n.pick("写入导出文件失败", "Failed to write exported file")
+                                );
+                                cx.emit(ViewEvent::LogOperation(msg.clone()));
+                                cx.emit(ViewEvent::Toast {
+                                    is_error: true,
+                                    message: msg,
+                                });
+                            }
+                        }
+                    });
+                })
+                .detach();
             },
         );
     }
@@ -1871,17 +1975,6 @@ impl SqliteView {
                     )
                     .into_any_element()
             } else {
-                let row_segments = segments_from_statuses(
-                    row_count,
-                    self.filtered_row_indices.iter().map(|&r_idx| {
-                        td.rows.get(r_idx).and_then(|r| match r.status {
-                            RowDiffStatus::Added => Some(DiffTrackKind::Added),
-                            RowDiffStatus::Removed => Some(DiffTrackKind::Removed),
-                            RowDiffStatus::Modified => Some(DiffTrackKind::Modified),
-                            RowDiffStatus::Unchanged => None,
-                        })
-                    }),
-                );
                 let cursor_ratio = self
                     .selected_row_pos
                     .map(|pos| ((pos as f32 + 0.5) / row_count as f32).clamp(0.0, 1.0));
@@ -1911,7 +2004,7 @@ impl SqliteView {
                         &self.rows_scrollbar_state,
                         row_count,
                         ROW_GRID_HEIGHT_PX,
-                        row_segments,
+                        self.cached_rows_segments.clone(),
                         cursor_ratio,
                         &c,
                         cx,
@@ -2381,20 +2474,14 @@ impl SqliteView {
                                 div()
                                     .text_xs()
                                     .text_color(c.text_muted)
-                                    .child(i18n.pick("选择左侧 Schema 对象以查看 SQL DDL 对比", "Select a schema object to inspect SQL DDL diff")),
+                                    .child(if self.is_loading_ddl {
+                                        i18n.pick("正在生成 SQL DDL 对比…", "Computing SQL DDL diff...")
+                                    } else {
+                                        i18n.pick("选择左侧 Schema 对象以查看 SQL DDL 对比", "Select a schema object to inspect SQL DDL diff")
+                                    }),
                             )
                             .into_any_element()
                     } else {
-                        let ddl_segments = self
-                            .ddl_diff_result
-                            .as_ref()
-                            .map(|d| {
-                                segments_from_diff_kinds(
-                                    ddl_row_count,
-                                    d.rows.iter().map(|r| (r.kind, false)),
-                                )
-                            })
-                            .unwrap_or_default();
                         let cursor_ratio = self
                             .selected_ddl_row
                             .map(|ix| ((ix as f32 + 0.5) / ddl_row_count as f32).clamp(0.0, 1.0));
@@ -2424,7 +2511,7 @@ impl SqliteView {
                                 &self.ddl_scrollbar_state,
                                 ddl_row_count,
                                 DDL_ROW_HEIGHT_PX,
-                                ddl_segments,
+                                self.cached_ddl_segments.clone(),
                                 cursor_ratio,
                                 &c,
                                 cx,
@@ -2776,22 +2863,7 @@ impl SqliteView {
                     ),
             )
             .child(hairline_h(&c))
-            .child({
-                let patch_segments = segments_from_statuses(
-                    line_count,
-                    self.migration_lines.iter().map(|line| {
-                        let trimmed = line.trim_start();
-                        if trimmed.starts_with("INSERT") || trimmed.starts_with("CREATE") {
-                            Some(DiffTrackKind::Added)
-                        } else if trimmed.starts_with("DELETE") || trimmed.starts_with("DROP") {
-                            Some(DiffTrackKind::Removed)
-                        } else if trimmed.starts_with("UPDATE") || trimmed.starts_with("ALTER") {
-                            Some(DiffTrackKind::Modified)
-                        } else {
-                            None
-                        }
-                    }),
-                );
+            .child(
                 h_flex()
                     .flex_1()
                     .w_full()
@@ -2818,12 +2890,12 @@ impl SqliteView {
                         &self.patch_scrollbar_state,
                         line_count,
                         SQL_PATCH_ROW_HEIGHT_PX,
-                        patch_segments,
+                        self.cached_patch_segments.clone(),
                         None,
                         &c,
                         cx,
-                    ))
-            })
+                    )),
+            )
     }
 
     fn render_patch_sql_line(&self, line_ix: usize) -> AnyElement {
@@ -3004,16 +3076,63 @@ impl Render for SqliteView {
 // Helper Functions
 // ============================================================================
 
+fn compute_ddl_diff(left_sql: &str, right_sql: &str) -> PreparedDdlDiff {
+    let diff_result = diff_text_default(left_sql, right_sql);
+    let left_lines: Vec<&str> = left_sql.lines().collect();
+    let right_lines: Vec<&str> = right_sql.lines().collect();
+    let left_syntax = highlight_lines("sql", &left_lines);
+    let right_syntax = highlight_lines("sql", &right_lines);
+    let ddl_segments = segments_from_diff_kinds(
+        diff_result.rows.len(),
+        diff_result.rows.iter().map(|r| (r.kind, false)),
+    )
+    .into();
+    PreparedDdlDiff {
+        diff_result,
+        left_syntax,
+        right_syntax,
+        ddl_segments,
+    }
+}
+
+fn compute_patch_segments(migration_lines: &[String]) -> Arc<[DiffTrackSegment]> {
+    segments_from_statuses(
+        migration_lines.len(),
+        migration_lines.iter().map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("INSERT") || trimmed.starts_with("CREATE") {
+                Some(DiffTrackKind::Added)
+            } else if trimmed.starts_with("DELETE") || trimmed.starts_with("DROP") {
+                Some(DiffTrackKind::Removed)
+            } else if trimmed.starts_with("UPDATE") || trimmed.starts_with("ALTER") {
+                Some(DiffTrackKind::Modified)
+            } else {
+                None
+            }
+        }),
+    )
+    .into()
+}
+
 fn prepare_sqlite_report(report: SqliteCompareReport, is_demo: bool) -> PreparedSqliteReport {
     let migration_sql = export_sql_migration_patch(&report);
     let migration_lines: Vec<String> = migration_sql.lines().map(ToString::to_string).collect();
     let line_refs: Vec<&str> = migration_lines.iter().map(String::as_str).collect();
     let migration_syntax = highlight_lines("sql", &line_refs);
+    let patch_segments = compute_patch_segments(&migration_lines);
+    let initial_schema_target = pick_initial_schema_target(&report);
+    let initial_ddl_diff = initial_schema_target.as_ref().map(|target| {
+        let (left_sql, right_sql) = lookup_schema_ddl(&report, target);
+        compute_ddl_diff(&left_sql, &right_sql)
+    });
     PreparedSqliteReport {
         report,
         migration_sql,
         migration_lines,
         migration_syntax,
+        patch_segments,
+        initial_schema_target,
+        initial_ddl_diff,
         is_demo,
     }
 }
